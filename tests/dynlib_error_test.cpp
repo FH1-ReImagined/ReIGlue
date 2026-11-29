@@ -20,14 +20,21 @@ int main() {
 
   // FormatMessage's text ends in a period and CRLF: one line, the code first, then the advice.
   const std::string denied = DescribeWindowsLoadError(5, "Access is denied.\r\n");
-  check(denied.rfind("Windows error 5: Access is denied. Security software", 0) == 0,
-        "5: code, text, advice");
+  check(denied ==
+            "Windows error 5: Access is denied. Security software may be blocking the file, or the "
+            "file's or folder's permissions do not allow reading or running it. Look in the "
+            "security software's quarantine or protection history and allow the file, check the "
+            "permissions, then rebuild the game.",
+        "5: code, text, advice (security software and permissions)");
   check(!contains(denied, "\r") && !contains(denied, "\n"), "5: one line");
   check(denied.back() == '.', "5: ends a sentence");
 
-  check(contains(DescribeWindowsLoadError(126, "The specified module could not be found.\r\n"),
-                 "Windows error 126: The specified module could not be found. A file it needs is "
-                 "missing"),
+  // 126: Windows does not say which file is missing, and the file named is the library itself.
+  check(DescribeWindowsLoadError(126, "The specified module could not be found.\r\n") ==
+            "Windows error 126: The specified module could not be found. Windows does not say "
+            "which file is missing: if the file named here exists, a file it needs is missing, "
+            "not that one (security software may have removed it). Rebuild the game, and install "
+            "the current Microsoft Visual C++ Redistributable (x64).",
         "126");
   check(contains(DescribeWindowsLoadError(193, "%1 is not a valid Win32 application.\r\n",
                                           "rexgpu-xenos.dll"),
@@ -67,8 +74,10 @@ int main() {
   for (uint32_t code : {8u, 14u, 1455u}) {
     check(contains(DescribeWindowsLoadError(code, ""), "ran out of memory"), "memory codes");
   }
-  check(contains(DescribeWindowsLoadError(225, "x"), "Security software") &&
-            contains(DescribeWindowsLoadError(226, "x"), "Security software"),
+  check(DescribeWindowsLoadError(225, "x") ==
+                "Windows error 225: x. Security software may be blocking the file: look in its "
+                "quarantine or protection history, allow the file, then rebuild the game." &&
+            contains(DescribeWindowsLoadError(226, "x"), "Security software may be blocking"),
         "virus codes");
 
   // A code without advice: the code and the text alone; no text at all: the code alone.
