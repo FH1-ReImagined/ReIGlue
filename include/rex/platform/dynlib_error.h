@@ -17,14 +17,18 @@ namespace rex::platform {
 // common codes; empty for the others.
 inline std::string_view WindowsLoadErrorAdvice(uint32_t code) {
   switch (code) {
-    case 5:    // ERROR_ACCESS_DENIED
+    case 5:  // ERROR_ACCESS_DENIED
+      return "Security software may be blocking the file, or the file's or folder's permissions do "
+             "not allow reading it: check the security software's quarantine or protection "
+             "history and allow the file, check the permissions, then rebuild the game.";
     case 225:  // ERROR_VIRUS_INFECTED
     case 226:  // ERROR_VIRUS_DELETED
       return "Security software may be blocking the file: look in its quarantine or protection "
              "history, allow the file, then rebuild the game.";
     case 126:  // ERROR_MOD_NOT_FOUND
-      return "A file it needs is missing (security software may have removed it): rebuild the "
-             "game, and install the latest Microsoft Visual C++ Redistributable (x64).";
+      return "Windows does not say which file is missing: if the file named here exists, a file it "
+             "needs is missing, not that one (security software may have removed it). Rebuild the "
+             "game, and install the current Microsoft Visual C++ Redistributable (x64).";
     case 127:  // ERROR_PROC_NOT_FOUND
       return "A file it needs is out of date: rebuild the game, and install the latest Microsoft "
              "Visual C++ Redistributable (x64).";

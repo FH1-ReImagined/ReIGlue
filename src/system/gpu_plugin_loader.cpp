@@ -12,6 +12,7 @@
 #include <rex/system/gpu_plugin.h>
 
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,20 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
   return plugins;
 }
 
+// FH1 (1190, #980): a game that loads its plugin in OnPreSetup and then lets ReXApp try again
+// would log the same failure twice; the second identical line is dropped.
+void LogLoadFailure(std::string line) {
+  static std::mutex mutex;
+  static std::string last;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (line == last)
+      return;
+    last = line;
+  }
+  REXSYS_ERROR("{}", line);
+}
+
 }  // namespace
 
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
@@ -69,10 +84,13 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
     return nullptr;
   };
   if (!std::filesystem::exists(path)) {
-    REXSYS_ERROR(
-        "GPU plugin '{}' not found at {}. Stage it next to the executable "
-        "(GPU_PLUGINS {} in rexglue_configure_target).",
-        name, path.string(), name);
+    // Player wording first; the developer hint (how a game stages the plugin) is debug only.
+    LogLoadFailure(fmt::format(
+        "GPU plugin '{}' not found at {}: {} is missing next to the executable. Rebuild the "
+        "game; if it goes missing again, look in your security software's quarantine.",
+        name, path.string(), file));
+    REXSYS_DEBUG("GPU plugin '{}': a game stages it with GPU_PLUGINS {} in rexglue_configure_target",
+                 name, name);
     return fail(
         fmt::format("{} is not next to the executable. Rebuild the game; if it goes "
                     "missing again, look in your security software's quarantine.",
@@ -85,24 +103,25 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
     // dlerror()'s text starts with the path already; Windows' does not name the file.
     const std::string where = path.string();
     const bool named = load_error.find(where) != std::string::npos;
-    REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name,
-                 named ? load_error : fmt::format("{}: {}", where, load_error));
+    LogLoadFailure(fmt::format("GPU plugin '{}' failed to load: {}", name,
+                               named ? load_error : fmt::format("{}: {}", where, load_error)));
     return fail(fmt::format("{} did not load. {}", file, load_error));
   }
 
   auto abi_version_fn = library.GetSymbol<GpuAbiVersionFn>(kGpuAbiVersionSymbol);
   auto create_fn = library.GetSymbol<GpuCreateFn>(kGpuCreateSymbol);
   if (!abi_version_fn || !create_fn) {
-    REXSYS_ERROR("GPU plugin '{}' is not a rexglue GPU plugin (missing {} / {} exports): {}", name,
-                 kGpuAbiVersionSymbol, kGpuCreateSymbol, path.string());
+    LogLoadFailure(fmt::format(
+        "GPU plugin '{}' is not a rexglue GPU plugin (missing {} / {} exports): {}", name,
+        kGpuAbiVersionSymbol, kGpuCreateSymbol, path.string()));
     return fail(fmt::format("{} is not a rexglue GPU plugin (missing {} / {} exports).", file,
                             kGpuAbiVersionSymbol, kGpuCreateSymbol));
   }
 
   uint32_t plugin_abi = abi_version_fn();
   if (plugin_abi != kGpuPluginAbiVersion) {
-    REXSYS_ERROR("GPU plugin '{}' has ABI version {}, host expects {}: {}", name, plugin_abi,
-                 kGpuPluginAbiVersion, path.string());
+    LogLoadFailure(fmt::format("GPU plugin '{}' has ABI version {}, host expects {}: {}", name,
+                               plugin_abi, kGpuPluginAbiVersion, path.string()));
     return fail(fmt::format("{} has ABI version {}, the runtime expects {}: rebuild the game.",
                             file, plugin_abi, kGpuPluginAbiVersion));
   }
@@ -114,14 +133,15 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
 
   IGraphicsSystem* graphics_system = create_fn(kGpuPluginAbiVersion, &info);
   if (!graphics_system) {
-    REXSYS_ERROR("GPU plugin '{}' factory returned no graphics system (backend '{}')", name,
-                 backend_str);
+    LogLoadFailure(fmt::format("GPU plugin '{}' factory returned no graphics system (backend '{}')",
+                               name, backend_str));
     return fail(
         fmt::format("{} could not make a graphics system (backend '{}').", file, backend_str));
   }
 
+  // FH1 (1190, #980): say so when it loads, so a log can tell "loaded" from "not reached".
+  REXSYS_INFO("GPU plugin '{}' loaded: {}", name, path.string());
   LoadedPlugins().push_back(std::move(library));
-  REXSYS_DEBUG("GPU plugin '{}' loaded ({})", name, path.filename().string());
   return std::unique_ptr<IGraphicsSystem>(graphics_system);
 }
 
