@@ -10,6 +10,7 @@
 #include <string>
 
 #include <rex/cvar.h>
+#include <rex/graphics/vulkan/fh1_host_memory.h>
 #include <rex/logging.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -436,13 +437,16 @@ void State::ReportFailure(Use use, const char* what, uint64_t size, uint32_t all
     if (!types.empty()) types += " ";
     types += fmt::format("{}{}", i, IsDeviceLocalType(i) ? "(device-local)" : "");
   }
+  // FH1 (#983): every type can refuse while the budgets above still have room; the host's own
+  // RAM and commit tell a host shortage from a driver limit.
+  const std::string host = fh1_host_memory::Describe(fh1_host_memory::Query());
   REXGPU_ERROR(
       "Vulkan memory: could not allocate {} MB ({} bytes) for {} in any memory type it accepts "
-      "(types {}): {} ({}); device-local memory {} of {} MB used, system memory {} of {} MB. "
-      "It is left out (a texture reads black). Later failures are counted in the memory "
+      "(types {}): {} ({}); device-local memory {} of {} MB used, system memory {} of {} MB; "
+      "{}. It is left out (a texture reads black). Later failures are counted in the memory "
       "summary",
-      Mb(size), size, what, types.empty() ? "none" : types, ResultName(result), result,
-      Mb(b.usage), Mb(b.budget), Mb(b.system_usage), Mb(b.system_budget));
+      Mb(size), size, what, types.empty() ? "none" : types, ResultName(result), result, Mb(b.usage),
+      Mb(b.budget), Mb(b.system_usage), Mb(b.system_budget), host);
 }
 
 namespace {

@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 
 #include <rex/system/interfaces/graphics.h>
@@ -52,5 +53,11 @@ using GpuCreateFn = IGraphicsSystem* (*)(uint32_t abi_version, const GpuCreateIn
 // handle is retained for process lifetime; plugins are never unloaded.
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name,
                                                std::string_view backend = "any");
+// As above; on failure *error says why in one or two sentences for the player's error message
+// (FH1 #980): the file missing, the operating system's reason the library did not load (the
+// Windows error code and its text, or dlerror()'s), missing exports, an ABI mismatch or a
+// factory failure. The log line has the same reason.
+std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend,
+                                               std::string* error);
 
 }  // namespace rex::system

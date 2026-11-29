@@ -55,19 +55,39 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
 }  // namespace
 
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
+  return LoadGpuPlugin(name, backend, nullptr);
+}
+
+std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend,
+                                               std::string* error) {
   auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
+  const std::string file = path.filename().string();
+  // FH1 (#980): the reason also goes to the caller, for the message the player sees.
+  auto fail = [error](std::string reason) {
+    if (error)
+      *error = std::move(reason);
+    return nullptr;
+  };
   if (!std::filesystem::exists(path)) {
     REXSYS_ERROR(
         "GPU plugin '{}' not found at {}. Stage it next to the executable "
         "(GPU_PLUGINS {} in rexglue_configure_target).",
         name, path.string(), name);
-    return nullptr;
+    return fail(
+        fmt::format("{} is not next to the executable. Rebuild the game; if it goes "
+                    "missing again, look in your security software's quarantine.",
+                    file));
   }
 
   platform::DynamicLibrary library;
-  if (!library.Load(path, platform::SymbolResolution::kImmediate)) {
-    REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name, path.string());
-    return nullptr;
+  std::string load_error;
+  if (!library.Load(path, platform::SymbolResolution::kImmediate, &load_error)) {
+    // dlerror()'s text starts with the path already; Windows' does not name the file.
+    const std::string where = path.string();
+    const bool named = load_error.find(where) != std::string::npos;
+    REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name,
+                 named ? load_error : fmt::format("{}: {}", where, load_error));
+    return fail(fmt::format("{} did not load. {}", file, load_error));
   }
 
   auto abi_version_fn = library.GetSymbol<GpuAbiVersionFn>(kGpuAbiVersionSymbol);
@@ -75,14 +95,16 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   if (!abi_version_fn || !create_fn) {
     REXSYS_ERROR("GPU plugin '{}' is not a rexglue GPU plugin (missing {} / {} exports): {}", name,
                  kGpuAbiVersionSymbol, kGpuCreateSymbol, path.string());
-    return nullptr;
+    return fail(fmt::format("{} is not a rexglue GPU plugin (missing {} / {} exports).", file,
+                            kGpuAbiVersionSymbol, kGpuCreateSymbol));
   }
 
   uint32_t plugin_abi = abi_version_fn();
   if (plugin_abi != kGpuPluginAbiVersion) {
     REXSYS_ERROR("GPU plugin '{}' has ABI version {}, host expects {}: {}", name, plugin_abi,
                  kGpuPluginAbiVersion, path.string());
-    return nullptr;
+    return fail(fmt::format("{} has ABI version {}, the runtime expects {}: rebuild the game.",
+                            file, plugin_abi, kGpuPluginAbiVersion));
   }
 
   std::string backend_str(backend);
@@ -94,7 +116,8 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   if (!graphics_system) {
     REXSYS_ERROR("GPU plugin '{}' factory returned no graphics system (backend '{}')", name,
                  backend_str);
-    return nullptr;
+    return fail(
+        fmt::format("{} could not make a graphics system (backend '{}').", file, backend_str));
   }
 
   LoadedPlugins().push_back(std::move(library));
