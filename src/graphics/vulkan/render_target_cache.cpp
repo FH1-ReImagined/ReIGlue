@@ -6993,25 +6993,25 @@ bool VulkanRenderTargetCache::Fh1ResolveWithoutCopy(const memory::Memory& memory
   }
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8)
     return true;
-  // As a copy would: the render pass ends (the next draw enters it again).
-  command_processor_.SubmitBarriers(true);
   // As Resolve: the destination's memory is there and the textures read from it load again
-  // (scaled: its scaled memory committed first). The FH1 tile move of a fractional raster
-  // (#785) is not followed: the range is the unmoved one.
+  // (scaled: its scaled memory committed first), and as a copy would, the render pass ends (the
+  // next draw enters it again). The FH1 tile move of a fractional raster (#785) is not followed:
+  // the range is the unmoved one.
   if (resolve_info.copy_dest_extent_length) {
     draw_util::ResolveCopyShaderConstants constants;
     uint32_t groups_x, groups_y;
     const draw_util::ResolveCopyShaderIndex shader = resolve_info.GetCopyShader(
         draw_resolution_scale_x(), draw_resolution_scale_y(), constants, groups_x, groups_y);
-    bool there;
-    if (IsDrawResolutionScaled()) {
-      there = shader != draw_util::ResolveCopyShaderIndex::kUnknown &&
-              texture_cache.CommitScaledResolveRange(
+    if (shader != draw_util::ResolveCopyShaderIndex::kUnknown)
+      command_processor_.SubmitBarriers(true);
+    bool there = shader != draw_util::ResolveCopyShaderIndex::kUnknown;
+    if (there && IsDrawResolutionScaled()) {
+      there = texture_cache.CommitScaledResolveRange(
                   resolve_info.copy_dest_base,
                   resolve_info.copy_dest_extent_start - resolve_info.copy_dest_base +
                       resolve_info.copy_dest_extent_length,
                   draw_util::resolve_copy_shader_info[size_t(shader)].dest_bpe_log2);
-    } else {
+    } else if (there) {
       there = shared_memory.RequestRange(resolve_info.copy_dest_extent_start,
                                          resolve_info.copy_dest_extent_length);
     }

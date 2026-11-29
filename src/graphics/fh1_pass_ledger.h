@@ -215,6 +215,8 @@ struct Totals {
   // The deletion switch (0680): draws (and resolves, with `copies`) skipped although their
   // segment's final label is not one it names, and kept although it is.
   uint64_t skip_wrong_skipped = 0, skip_wrong_kept = 0;
+  // FORZA_TEST_SKIP_PASS as read (not summed): kSwitch*.
+  uint32_t skip_switch = 0;
   void Add(const Totals& o) {
     frames += o.frames;
     frame_draws += o.frame_draws;
@@ -226,6 +228,8 @@ struct Totals {
     stale_marks += o.stale_marks;
     skip_wrong_skipped += o.skip_wrong_skipped;
     skip_wrong_kept += o.skip_wrong_kept;
+    if (o.skip_switch)
+      skip_switch = o.skip_switch;
   }
 };
 
@@ -348,7 +352,7 @@ inline std::string CsvHeader() {
     h += ",stage_same_";
     h += StageName(s);
   }
-  h += ",rec_skipped,rec_skipped_copies,rec_skip_ms,skip_wrong_skipped,skip_wrong_kept";
+  h += ",rec_skipped,rec_skipped_copies,rec_skip_ms,skip_wrong_skipped,skip_wrong_kept,skip_switch";
   return h + "\n";
 }
 
@@ -400,9 +404,10 @@ inline std::string CsvLines(uint64_t window, double epoch, bool split, const Row
       n = std::snprintf(text, sizeof(text), ",%" PRIu64, c.stage_same[s]);
       out.append(text, size_t(n > 0 ? n : 0));
     }
-    n = std::snprintf(text, sizeof(text), ",%" PRIu64 ",%" PRIu64 ",%.4f,%" PRIu64 ",%" PRIu64,
+    n = std::snprintf(text, sizeof(text), ",%" PRIu64 ",%" PRIu64 ",%.4f,%" PRIu64 ",%" PRIu64 ",%u",
                       c.rec_skipped, c.rec_skipped_copies, ms(c.rec_skip_ns),
-                      frame ? totals.skip_wrong_skipped : 0, frame ? totals.skip_wrong_kept : 0);
+                      frame ? totals.skip_wrong_skipped : 0, frame ? totals.skip_wrong_kept : 0,
+                      frame ? totals.skip_switch : 0u);
     out.append(text, size_t(n > 0 ? n : 0));
     out.push_back('\n');
   };
@@ -490,6 +495,10 @@ inline void CompareGroups(const uint32_t* now, uint32_t* then, uint64_t* unchang
   for (uint32_t i = rg::kConstantsFirst; i < rg::kConstantsEnd; ++i)
     then[i] = now[i];
 }
+
+// FORZA_TEST_SKIP_PASS as the ledger read it, in the CSV's frame rows (the report fails a run whose
+// switch was set but could not be read, or skipped nothing).
+enum SkipSwitch : uint32_t { kSwitchUnset = 0, kSwitchNone = 1, kSwitchOn = 2, kSwitchInvalid = 3 };
 
 // FORZA_TEST_SKIP_PASS (0680): which segment labels the deletion switch skips. Parts separated
 // by commas: a pass kind by name (the pass numbers of the FH1 track, docs/rendering.md "Pass

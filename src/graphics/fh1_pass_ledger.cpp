@@ -216,6 +216,8 @@ struct CommandProcessor::Fh1PassLedger {
   std::string skip_text;
   uint64_t skip_warned_ns = 0, skip_warned_draws = 0, skip_warned_copies = 0;
   uint64_t skip_frames = 0;
+  uint32_t skip_switch = pl::kSwitchUnset;  // FORZA_TEST_SKIP_PASS as read
+  uint32_t skip_frames_seen = 0;            // frames folded with the switch on
 
   // The window (recorder).
   pl::Rows window_rows;
@@ -312,7 +314,9 @@ void CommandProcessor::Fh1PassPacket(const uint32_t* words, uint32_t count) {
             "FORZA_TEST_SKIP_PASS={}: {}; nothing is skipped (docs/rendering.md \"Pass "
             "deletion\")",
             skip, bad.empty() ? std::string("no pass kind") : "not a pass kind: " + bad);
+        ledger->skip_switch = pl::kSwitchInvalid;
       } else {
+        ledger->skip_switch = spec.none() ? pl::kSwitchNone : pl::kSwitchOn;
         ledger->skip = std::make_unique<pl::SkipTracker>(spec);
         ledger->skip_text = skip;
         ledger->skip_warned_ns = SteadyNs();
@@ -453,8 +457,14 @@ void CommandProcessor::Fh1LedgerDecoderSwap() {
     }
     pl::Totals totals = decoded->totals;
     totals.frames = 1;
-    if (r.skip)
+    totals.skip_switch = r.skip_switch;
+    if (r.skip) {
+      // The first full frame has no prediction from a previous one (the game's first frame with
+      // the switch on was a part of one): its wrong decisions are dropped too.
+      if (++r.skip_frames_seen == 1)
+        r.skip->DropWrong();
       Fh1LedgerSkipFrame(&totals.skip_wrong_skipped, &totals.skip_wrong_kept);
+    }
     totals.frame_draws = fh1_frame_cost::Current().draws;
     if (r.split) {
       const uint64_t cpu = ThreadCpuNs();
@@ -486,7 +496,8 @@ bool CommandProcessor::Fh1LedgerIssueDraw(xenos::PrimitiveType prim_type, uint32
   if (l.skip && l.skip->Draw(copy)) [[unlikely]] {
     // FORZA_TEST_SKIP_PASS (0680): nothing of the draw (or resolve) is recorded.
     pl::Cell& c = l.rec_pending[l.rec_slot];
-    if (!copy && l.skip->spec().copies()) {
+    // With `copies`, or a draw IssueDraw would drop before binding anything (no vertices).
+    if (!copy && (l.skip->spec().copies() || index_count == 0)) {
       ++c.rec_skipped;
       return true;
     }
@@ -671,6 +682,15 @@ bool CommandProcessor::Fh1PassLedgerSkippedDraw() {
   }
   return true;
 }
-bool CommandProcessor::Fh1PassLedgerSkippedCopy() { return true; }
+bool CommandProcessor::Fh1PassLedgerSkippedCopy() {
+  static bool warned = false;
+  if (!warned) {
+    warned = true;
+    REXGPU_WARN(
+        "FORZA_TEST_SKIP_PASS: this GPU backend neither clears nor marks resolved for skipped "
+        "resolves (the passes after them draw on uncleared surfaces)");
+  }
+  return true;
+}
 
 }  // namespace rex::graphics
