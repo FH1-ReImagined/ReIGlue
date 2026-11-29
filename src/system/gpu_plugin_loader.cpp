@@ -12,7 +12,6 @@
 #include <rex/system/gpu_plugin.h>
 
 #include <filesystem>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -20,6 +19,7 @@
 
 #include <rex/filesystem.h>
 #include <rex/logging.h>
+#include <rex/logging/repeat_filter.h>
 #include <rex/platform.h>
 #include <rex/platform/dynlib.h>
 
@@ -54,17 +54,16 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
 }
 
 // FH1 (1190, #980): a game that loads its plugin in OnPreSetup and then lets ReXApp try again
-// would log the same failure twice; the second identical line is dropped.
-void LogLoadFailure(std::string line) {
-  static std::mutex mutex;
-  static std::string last;
-  {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (line == last)
-      return;
-    last = line;
-  }
-  REXSYS_ERROR("{}", line);
+// would log the same failure twice; an identical line right after the last one is dropped, and
+// a successful load forgets it.
+rex::log::RepeatFilter& LoadFailureFilter() {
+  static rex::log::RepeatFilter filter;
+  return filter;
+}
+
+void LogLoadFailure(const std::string& line) {
+  if (LoadFailureFilter().ShouldLog(line))
+    REXSYS_ERROR("{}", line);
 }
 
 }  // namespace
@@ -76,7 +75,8 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend,
                                                std::string* error) {
   auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
-  const std::string file = path.filename().string();
+  const std::string where = rex::path_to_utf8(path);
+  const std::string file = rex::path_to_utf8(path.filename());
   // FH1 (#980): the reason also goes to the caller, for the message the player sees.
   auto fail = [error](std::string reason) {
     if (error)
@@ -86,9 +86,9 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   if (!std::filesystem::exists(path)) {
     // Player wording first; the developer hint (how a game stages the plugin) is debug only.
     LogLoadFailure(fmt::format(
-        "GPU plugin '{}' not found at {}: {} is missing next to the executable. Rebuild the "
-        "game; if it goes missing again, look in your security software's quarantine.",
-        name, path.string(), file));
+        "GPU plugin '{}' not found at {}. Rebuild the game; if it goes missing again, look in "
+        "your security software's quarantine.",
+        name, where));
     REXSYS_DEBUG("GPU plugin '{}': a game stages it with GPU_PLUGINS {} in rexglue_configure_target",
                  name, name);
     return fail(
@@ -101,7 +101,6 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   std::string load_error;
   if (!library.Load(path, platform::SymbolResolution::kImmediate, &load_error)) {
     // dlerror()'s text starts with the path already; Windows' does not name the file.
-    const std::string where = path.string();
     const bool named = load_error.find(where) != std::string::npos;
     LogLoadFailure(fmt::format("GPU plugin '{}' failed to load: {}", name,
                                named ? load_error : fmt::format("{}: {}", where, load_error)));
@@ -113,7 +112,7 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   if (!abi_version_fn || !create_fn) {
     LogLoadFailure(fmt::format(
         "GPU plugin '{}' is not a rexglue GPU plugin (missing {} / {} exports): {}", name,
-        kGpuAbiVersionSymbol, kGpuCreateSymbol, path.string()));
+        kGpuAbiVersionSymbol, kGpuCreateSymbol, where));
     return fail(fmt::format("{} is not a rexglue GPU plugin (missing {} / {} exports).", file,
                             kGpuAbiVersionSymbol, kGpuCreateSymbol));
   }
@@ -121,7 +120,7 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   uint32_t plugin_abi = abi_version_fn();
   if (plugin_abi != kGpuPluginAbiVersion) {
     LogLoadFailure(fmt::format("GPU plugin '{}' has ABI version {}, host expects {}: {}", name,
-                               plugin_abi, kGpuPluginAbiVersion, path.string()));
+                               plugin_abi, kGpuPluginAbiVersion, where));
     return fail(fmt::format("{} has ABI version {}, the runtime expects {}: rebuild the game.",
                             file, plugin_abi, kGpuPluginAbiVersion));
   }
@@ -140,7 +139,8 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   }
 
   // FH1 (1190, #980): say so when it loads, so a log can tell "loaded" from "not reached".
-  REXSYS_INFO("GPU plugin '{}' loaded: {}", name, path.string());
+  LoadFailureFilter().Reset();
+  REXSYS_INFO("GPU plugin '{}' loaded: {}", name, where);
   LoadedPlugins().push_back(std::move(library));
   return std::unique_ptr<IGraphicsSystem>(graphics_system);
 }

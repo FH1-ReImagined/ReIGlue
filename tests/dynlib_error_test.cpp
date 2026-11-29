@@ -22,8 +22,8 @@ int main() {
   const std::string denied = DescribeWindowsLoadError(5, "Access is denied.\r\n");
   check(denied ==
             "Windows error 5: Access is denied. Security software may be blocking the file, or the "
-            "file's or folder's permissions do not allow reading it: check the security "
-            "software's quarantine or protection history and allow the file, check the "
+            "file's or folder's permissions do not allow reading or running it. Look in the "
+            "security software's quarantine or protection history and allow the file, check the "
             "permissions, then rebuild the game.",
         "5: code, text, advice (security software and permissions)");
   check(!contains(denied, "\r") && !contains(denied, "\n"), "5: one line");
