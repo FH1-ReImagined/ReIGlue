@@ -40,6 +40,12 @@ target_include_directories(log_rate_limit_test PRIVATE ${PROJECT_SOURCE_DIR}/inc
 target_link_libraries(log_rate_limit_test PRIVATE Threads::Threads)
 add_test(NAME core.log_rate_limit COMMAND log_rate_limit_test)
 
+# FH1 (1190, #980): the filter that drops a repeated plugin load failure line, header only.
+add_executable(log_repeat_filter_test log_repeat_filter_test.cpp)
+target_include_directories(log_repeat_filter_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(log_repeat_filter_test PRIVATE Threads::Threads)
+add_test(NAME core.log_repeat_filter COMMAND log_repeat_filter_test)
+
 # FH1 (1170, #983): the host memory in a Vulkan allocation failure report: /proc/meminfo parsing
 # and the text (header only), and the plugin's query on this machine.
 add_executable(fh1_host_memory_test fh1_host_memory_test.cpp
