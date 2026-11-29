@@ -23,6 +23,25 @@ target_include_directories(fh1_pass_ledger_test PRIVATE ${PROJECT_SOURCE_DIR}/in
 add_test(NAME fh1.pass_ledger COMMAND fh1_pass_ledger_test)
 
 find_package(Threads REQUIRED)
+
+# FH1 (1170, #980): why a library did not load (Windows error codes, dlerror), header only.
+add_executable(dynlib_error_test dynlib_error_test.cpp)
+target_include_directories(dynlib_error_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME core.dynlib_error COMMAND dynlib_error_test)
+
+# FH1 (1170, #983): the log rate limiter, header only, with threads.
+add_executable(log_rate_limit_test log_rate_limit_test.cpp)
+target_include_directories(log_rate_limit_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(log_rate_limit_test PRIVATE Threads::Threads)
+add_test(NAME core.log_rate_limit COMMAND log_rate_limit_test)
+
+# FH1 (1170, #983): the host memory in a Vulkan allocation failure report: /proc/meminfo parsing
+# and the text (header only), and the plugin's query on this machine.
+add_executable(fh1_host_memory_test fh1_host_memory_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/vulkan/fh1_host_memory.cpp)
+target_include_directories(fh1_host_memory_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME vulkan.fh1_host_memory COMMAND fh1_host_memory_test)
+
 add_executable(pipeline_retirement_test pipeline_retirement_test.cpp)
 target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)

@@ -314,11 +314,16 @@ bool ReXApp::SetupPresentation() {
   OnPreSetup(config_);
 
   if (!config_.graphics && !config_.gpu_plugin.empty()) {
-    config_.graphics = rex::system::LoadGpuPlugin(config_.gpu_plugin);
+    std::string reason;
+    config_.graphics = rex::system::LoadGpuPlugin(config_.gpu_plugin, "any", &reason);
     if (!config_.graphics) {
-      // Fatal by design: no silent headless fallback.
-      auto msg =
-          fmt::format("Failed to load GPU plugin '{}'. See log for details.", config_.gpu_plugin);
+      // Fatal by design: no silent headless fallback. FH1 (#980): the reason is in the message
+      // (and so in the crash report), not only in the log.
+      auto msg = reason.empty()
+                     ? fmt::format("Failed to load GPU plugin '{}'. See log for details.",
+                                   config_.gpu_plugin)
+                     : fmt::format("Failed to load GPU plugin '{}': {} See log for details.",
+                                   config_.gpu_plugin, reason);
       REXLOG_ERROR("{}", msg);
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
       return false;
