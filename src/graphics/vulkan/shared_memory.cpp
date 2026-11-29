@@ -22,6 +22,7 @@
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
 #include <rex/graphics/vulkan/shared_memory.h>
 #include <rex/logging.h>
+#include <rex/logging/rate_limit.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
 
@@ -255,7 +256,11 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_alloca
           vulkan_device, fh1_device_memory::Use::kSharedMemory,
           buffer_memory_requirements.memoryTypeBits, buffer_memory_type_, allocation_size, memory,
           memory_type) != VK_SUCCESS) {
-    REXGPU_ERROR("Shared memory: Failed to allocate sparse buffer memory");
+    // FH1 (#983): out of memory this fails on nearly every draw; the first few, then a count.
+    static rex::log::RateLimiter failure_log(3, std::chrono::seconds(5));
+    if (const auto line = failure_log.Admit(); line.log) {
+      REXGPU_ERROR("Shared memory: Failed to allocate sparse buffer memory{}", line.Suffix());
+    }
     return false;
   }
   buffer_memory_.push_back(memory);

@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include <rex/logging.h>
+#include <rex/logging/rate_limit.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/upload_buffer_pool.h>
 #include <rex/ui/vulkan/util.h>
@@ -183,7 +184,12 @@ GraphicsUploadBufferPool::Page* VulkanUploadBufferPool::CreatePageImplementation
     allocate_result = dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory);
   }
   if (allocate_result != VK_SUCCESS) {
-    REXLOG_ERROR("Failed to allocate {} bytes of Vulkan upload buffer memory", allocation_size_);
+    // FH1 (#983): out of memory this fails on nearly every draw; the first few, then a count.
+    static rex::log::RateLimiter failure_log(3, std::chrono::seconds(5));
+    if (const auto line = failure_log.Admit(); line.log) {
+      REXLOG_ERROR("Failed to allocate {} bytes of Vulkan upload buffer memory{}", allocation_size_,
+                   line.Suffix());
+    }
     dfn.vkDestroyBuffer(device, buffer, nullptr);
     return nullptr;
   }

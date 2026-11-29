@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 #include <rex/platform.h>
 
@@ -31,6 +32,9 @@ class DynamicLibrary {
   DynamicLibrary& operator=(DynamicLibrary&& other) noexcept;
 
   bool Load(const std::filesystem::path& path, SymbolResolution mode = SymbolResolution::kLazy);
+  // As Load; on failure *error says why (FH1 #980): the Windows error code, its system text
+  // and what a player can do about the common ones (dynlib_error.h), or dlerror()'s text.
+  bool Load(const std::filesystem::path& path, SymbolResolution mode, std::string* error);
   // Acquire an owned reference only if the library is already in this process.
   // Never load a library from disk. Close releases the acquired reference.
   bool LoadIfLoaded(const std::filesystem::path& path);
