@@ -444,10 +444,8 @@ void CommandProcessor::Fh1LedgerDecoderSwap() {
     if (!r.first_frame_done) {
       // The ledger started in this frame (the game turns its marks on mid-frame): dropped.
       r.first_frame_done = true;
-      if (r.skip) {
-        uint64_t dropped[2] = {};
-        r.skip->TakeWrong(&dropped[0], &dropped[1]);  // the dropped frame's (a partial one)
-      }
+      if (r.skip)
+        r.skip->DropWrong();  // the dropped frame's (a partial one)
       r.rec_frame.Clear();
       r.rec_idle_ns = 0;
       r.rec_frame_cpu = ThreadCpuNs();

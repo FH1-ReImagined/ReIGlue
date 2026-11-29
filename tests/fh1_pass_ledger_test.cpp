@@ -283,6 +283,8 @@ void Skip() {
   }
   CHECK(spec.Parse("copies", &bad) && spec.empty());  // nothing to skip: the ledger refuses it
   CHECK(spec.Parse("none", &bad) && spec.empty() && spec.none());  // the baseline
+  CHECK(!spec.Parse("none,shadow", &bad) && !spec.none() && spec.empty());
+  CHECK(!spec.Parse("copies,none", &bad));
   CHECK(!spec.Matches(P(6, 0, 0), false));
   CHECK(spec.Parse("shadow", &bad) && !spec.none());
 

@@ -6983,6 +6983,7 @@ bool VulkanRenderTargetCache::CopyHdrScene(VkImage destination, uint32_t width, 
 
 // FH1 (0680): see the header.
 bool VulkanRenderTargetCache::Fh1ResolveWithoutCopy(const memory::Memory& memory,
+                                                    VulkanSharedMemory& shared_memory,
                                                     VulkanTextureCache& texture_cache) {
   draw_util::ResolveInfo resolve_info;
   if (!draw_util::GetResolveInfo(register_file(), memory, draw_resolution_scale_x(),
@@ -6992,14 +6993,44 @@ bool VulkanRenderTargetCache::Fh1ResolveWithoutCopy(const memory::Memory& memory
   }
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8)
     return true;
-  // As Resolve: the textures read from the destination load again (not on a scaled resolve,
-  // whose scaled memory a skipped copy never committed).
-  if (resolve_info.copy_dest_extent_length && !IsDrawResolutionScaled())
-    texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
-                                      resolve_info.copy_dest_extent_length);
-  if (GetPath() != Path::kHostRenderTargets ||
-      !(resolve_info.IsClearingDepth() || resolve_info.IsClearingColor()))
+  // As a copy would: the render pass ends (the next draw enters it again).
+  command_processor_.SubmitBarriers(true);
+  // As Resolve: the destination's memory is there and the textures read from it load again
+  // (scaled: its scaled memory committed first). The FH1 tile move of a fractional raster
+  // (#785) is not followed: the range is the unmoved one.
+  if (resolve_info.copy_dest_extent_length) {
+    draw_util::ResolveCopyShaderConstants constants;
+    uint32_t groups_x, groups_y;
+    const draw_util::ResolveCopyShaderIndex shader = resolve_info.GetCopyShader(
+        draw_resolution_scale_x(), draw_resolution_scale_y(), constants, groups_x, groups_y);
+    bool there;
+    if (IsDrawResolutionScaled()) {
+      there = shader != draw_util::ResolveCopyShaderIndex::kUnknown &&
+              texture_cache.CommitScaledResolveRange(
+                  resolve_info.copy_dest_base,
+                  resolve_info.copy_dest_extent_start - resolve_info.copy_dest_base +
+                      resolve_info.copy_dest_extent_length,
+                  draw_util::resolve_copy_shader_info[size_t(shader)].dest_bpe_log2);
+    } else {
+      there = shared_memory.RequestRange(resolve_info.copy_dest_extent_start,
+                                         resolve_info.copy_dest_extent_length);
+    }
+    if (there)
+      texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                        resolve_info.copy_dest_extent_length);
+  }
+  if (!(resolve_info.IsClearingDepth() || resolve_info.IsClearingColor()))
     return true;
+  if (GetPath() != Path::kHostRenderTargets) {
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      REXGPU_WARN(
+          "FORZA_TEST_SKIP_PASS: skipped resolves do not clear on this render target path (only "
+          "on host render targets): the passes after them draw on uncleared surfaces");
+    }
+    return true;
+  }
   // As Resolve's clearing, on the host render target path.
   Transfer::Rectangle clear_rectangle;
   RenderTarget* clear_render_targets[2];

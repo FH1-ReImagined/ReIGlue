@@ -508,6 +508,7 @@ inline void CompareGroups(const uint32_t* now, uint32_t* then, uint64_t* unchang
 class SkipSpec {
  public:
   // False (and `bad` the first part it does not know) if a part is not one of the above.
+  // `none` alone only (a baseline that skips nothing).
   bool Parse(const std::string& text, std::string* bad) {
     rules_.clear();
     copies_ = none_ = false;
@@ -529,6 +530,13 @@ class SkipSpec {
         return false;
       }
       at = end + 1;
+    }
+    if (none_ && (copies_ || !rules_.empty())) {
+      if (bad)
+        *bad = "none with other parts";
+      rules_.clear();
+      copies_ = none_ = false;
+      return false;
     }
     return true;
   }
@@ -651,6 +659,8 @@ class SkipTracker {
       current_ = false;
   }
   const SkipSpec& spec() const { return spec_; }
+  // The wrong decisions so far, dropped (the frame the ledger started in).
+  void DropWrong() { wrong_skipped_ = wrong_kept_ = 0; }
   // Since the previous call: the wrong decisions (into a window's totals).
   void TakeWrong(uint64_t* wrong_skipped, uint64_t* wrong_kept) {
     *wrong_skipped += wrong_skipped_;

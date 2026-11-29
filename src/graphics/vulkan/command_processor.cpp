@@ -8342,6 +8342,8 @@ bool VulkanCommandProcessor::Fh1PassLedgerSkippedDraw() {
                    : 0;
   if (!BeginSubmission(true))
     return false;
+  // Counted as a draw for the integrated GPUs' submission split (#268), as IssueDraw counts it.
+  ++fh1_draws_in_submission;
   Fh1GpuZoneScope zone(deferred_command_buffer_, Fh1GpuProfile::kTransfer);
   return render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                       normalized_color_mask, *vertex_shader);
@@ -8354,7 +8356,7 @@ bool VulkanCommandProcessor::Fh1PassLedgerSkippedCopy() {
   if (!BeginSubmission(true))
     return false;
   Fh1GpuZoneScope gpu_zone(deferred_command_buffer_, Fh1GpuProfile::kResolve);
-  return render_target_cache_->Fh1ResolveWithoutCopy(*memory_, *texture_cache_);
+  return render_target_cache_->Fh1ResolveWithoutCopy(*memory_, *shared_memory_, *texture_cache_);
 }
 
 bool VulkanCommandProcessor::IssueCopy() {
