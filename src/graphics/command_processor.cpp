@@ -2702,8 +2702,9 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
   // As a workaround report some fixed amount of passed samples.
   auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
   if (fake_sample_count >= 0) {
-    auto* pSampleCounts = memory_->TranslatePhysical<xe_gpu_depth_sample_counts*>(
-        register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR]);
+    const uint32_t sample_count_addr = register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
+    auto* pSampleCounts =
+        memory_->TranslatePhysical<xe_gpu_depth_sample_counts*>(sample_count_addr);
     if (!pSampleCounts) {
       return true;
     }
@@ -2714,8 +2715,13 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
     // Older versions of D3D also checks for ZFail (4D5307D5).
     bool is_end_via_z_fail =
         pSampleCounts->ZFail_A == kQueryFinished || pSampleCounts->ZFail_B == kQueryFinished;
+    // FH1 (#995, patch 1200): in a tiled frame the marker is in the last tile's end report
+    // only; the other tiles' end reports end their tile's query too, so every pair the game
+    // sums is answered (occlusion_query_ends.h).
+    const bool is_end =
+        zpd_query_ends_.Classify(is_end_via_z_pass || is_end_via_z_fail, sample_count_addr);
     std::memset(pSampleCounts, 0, sizeof(xe_gpu_depth_sample_counts));
-    if (is_end_via_z_pass || is_end_via_z_fail) {
+    if (is_end) {
       pSampleCounts->ZPass_A = fake_sample_count;
       pSampleCounts->Total_A = fake_sample_count;
     }
