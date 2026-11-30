@@ -41,6 +41,7 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "fh1_device_memory.h"
+#include "fh1_scene_surface.h"
 
 REXCVAR_DEFINE_INT32(vulkan_render_target_initial_fill, 0, "GPU/Vulkan",
                      "Fill a host color render target before its first use: 0 leaves the driver's "
@@ -1014,6 +1015,8 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   last_update_framebuffer_ = VK_NULL_HANDLE;
 
   InitializeCommon();
+  // FH1 (0690, test only): FORZA_TEST_SCENE_SURFACE.
+  fh1_scene_surface_ = Fh1SceneSurface::CreateFromEnvironment(*this);
   return true;
 }
 
@@ -1135,6 +1138,11 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+
+  // FH1 (0690): the scene image first (it uses the descriptor set pools too).
+  if (fh1_scene_surface_) {
+    fh1_scene_surface_->Release(fh1_scene_pass::FreeCause::kShutdown);
+  }
 
   // Destroy all render targets before the descriptor set pool is destroyed -
   // may happen if shutting down the VulkanRenderTargetCache by destroying it,
@@ -1258,6 +1266,10 @@ void VulkanRenderTargetCache::ClearCache() {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  // FH1 (0690): the scene image is outside render_targets_: the common ClearCache never sees it.
+  if (fh1_scene_surface_) {
+    fh1_scene_surface_->Release(fh1_scene_pass::FreeCause::kClearCache);
+  }
 
   // Framebuffer objects must be destroyed because they reference views of
   // attachment images, which may be removed by the common ClearCache.
@@ -1283,6 +1295,10 @@ void VulkanRenderTargetCache::TrimRenderTargets() {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  // FH1 (0690): the scene image is outside render_targets_: the common ClearCache never sees it.
+  if (fh1_scene_surface_) {
+    fh1_scene_surface_->Release(fh1_scene_pass::FreeCause::kTrim);
+  }
   // Framebuffers reference views of the images that may be deleted.
   last_update_framebuffer_ = VK_NULL_HANDLE;
   for (const auto& framebuffer_pair : framebuffers_) {
@@ -1325,6 +1341,16 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   // Nothing to copy/clear.
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
     return true;
+  }
+
+  // FH1 (0690, test only): the scene's resolves are made from the scene image.
+  if (fh1_scene_surface_) {
+    fh1_scene_surface_->NoteResolve();
+    if (fh1_scene_surface_->TakesResolve(resolve_info)) {
+      fh1_fractional_readback_ = {};
+      return fh1_scene_surface_->Resolve(resolve_info, shared_memory, texture_cache,
+                                         written_address_out, written_length_out);
+    }
   }
 
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
@@ -1636,6 +1662,10 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
 // with the same registers, and nothing touched the render targets between the two. Update
 // then finds the same render targets, owns the same EDRAM ranges already (no transfers),
 // builds the same render pass key and framebuffer and needs no barrier: keep that result.
+xenos::MsaaSamples VulkanRenderTargetCache::Fh1SceneSamplesRouted(xenos::MsaaSamples guest) const {
+  return fh1_scene_surface_->HostSamples(guest);
+}
+
 bool VulkanRenderTargetCache::AccumulatedRenderTargetsInDrawUsage() const {
   RenderTarget* const* render_targets = last_update_accumulated_render_targets();
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
@@ -1659,6 +1689,15 @@ bool VulkanRenderTargetCache::AccumulatedRenderTargetsInDrawUsage() const {
 bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
                                      reg::RB_DEPTHCONTROL normalized_depth_control,
                                      uint32_t normalized_color_mask, const Shader& vertex_shader) {
+  // FH1 (0690, test only): the routing is an input the registers do not show; leaving it, the
+  // accumulated bindings still point at the scene image.
+  if (fh1_scene_surface_ && fh1_scene_surface_->RoutingChanges()) {
+    update_reuse_valid_ = false;
+    if (!fh1_scene_surface_->routed()) {
+      ResetAccumulatedRenderTargets();
+    }
+    fh1_scene_surface_->NoteRoutingUpdated();
+  }
   if (GetPath() != Path::kHostRenderTargets || !REXCVAR_GET(vulkan_render_target_update_reuse)) {
     update_reuse_valid_ = false;
     return UpdateFull(is_rasterization_done, normalized_depth_control, normalized_color_mask,
@@ -1727,6 +1766,11 @@ bool VulkanRenderTargetCache::UpdateFull(bool is_rasterization_done,
                                          reg::RB_DEPTHCONTROL normalized_depth_control,
                                          uint32_t normalized_color_mask,
                                          const Shader& vertex_shader) {
+  // FH1 (0690, test only): a routed draw binds the scene image (no keys, ownership or transfers).
+  if (fh1_scene_surface_ && fh1_scene_surface_->routed()) {
+    return fh1_scene_surface_->UpdateRouted(is_rasterization_done, normalized_depth_control,
+                                            normalized_color_mask);
+  }
   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
                                  normalized_color_mask, vertex_shader)) {
     return false;
@@ -1864,6 +1908,10 @@ bool VulkanRenderTargetCache::PredictRenderPassKey(BindingPrediction& prediction
                                                    reg::RB_DEPTHCONTROL normalized_depth_control,
                                                    uint32_t normalized_color_mask,
                                                    RenderPassKey& key_out) const {
+  // FH1 (0690, test only): a walked draw the scene image would take.
+  if (fh1_scene_surface_ && fh1_scene_surface_->PredictRenderPassKey(key_out)) {
+    return true;
+  }
   if (!PredictUpdate(prediction, is_rasterization_done, normalized_depth_control,
                      normalized_color_mask)) {
     return false;
@@ -2268,7 +2316,9 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
   image_create_info.imageType = VK_IMAGE_TYPE_2D;
   image_create_info.extent.width = key.GetWidth() * draw_resolution_scale_x();
   image_create_info.extent.height =
-      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * draw_resolution_scale_y();
+      fh1_create_height_ ? fh1_create_height_  // FH1 (0690): the scene image
+                         : GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) *
+                               draw_resolution_scale_y();
   image_create_info.extent.depth = 1;
   image_create_info.mipLevels = 1;
   image_create_info.arrayLayers = 1;

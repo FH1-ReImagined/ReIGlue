@@ -27,6 +27,11 @@ add_executable(occlusion_query_ends_test occlusion_query_ends_test.cpp)
 target_include_directories(occlusion_query_ends_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME graphics.occlusion_query_ends COMMAND occlusion_query_ends_test)
 
+# FH1 (0690): the scene surface's scope, routing rule, resolve bands and switches, header only.
+add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
+target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.scene_pass COMMAND fh1_scene_pass_test)
+
 find_package(Threads REQUIRED)
 
 # FH1 (1170, #980): why a library did not load (Windows error codes, dlerror), header only.
