@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <rex/graphics/occlusion_query_ends.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
@@ -512,6 +513,12 @@ class CommandProcessor {
   // the ring itself, without the two virtual calls and the backend's sorting of the range (most
   // of the render state writes, about 9 ranges a draw). Null: every write takes the backend.
   const uint64_t* fh1_plain_registers_ = nullptr;
+
+  // FH1 (#995, patch 1200): the open occlusion query's begin report, so that each EDRAM tile's
+  // own end report ends that tile's query (occlusion_query_ends.h). One for the base class's
+  // fake counts and the backends' host queries, which take over from each other. Only
+  // EVENT_WRITE_ZPD uses it (the decoder after a RecordSync, while split).
+  occlusion_query::EndTracker zpd_query_ends_;
 
  private:
   // FH1 (#474): the decode/record split (SupportsRecordThread).

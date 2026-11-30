@@ -1501,7 +1501,8 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
 
 // Occlusion queries (EVENT_WRITE_ZPD), as Xenia's default "fast" mode does them.
 // D3D writes a report at query begin and one at query end, usually at different
-// addresses, and takes end minus begin; on the Xenos each report is a snapshot of
+// addresses, and takes end minus begin (in a tiled frame, one pair per tile, summed:
+// each tile's pair has a host query of its own); on the Xenos each report is a snapshot of
 // a running sample counter. A begin writes the counter and opens a host query; an
 // end closes it and, without waiting for the GPU, adds a guess (the query's last
 // real result, or the fake count) to the counter and writes that. Once the GPU
@@ -1539,10 +1540,14 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
   if (!sample_counts) {
     return true;
   }
-  // D3D writes 0xFFFFFEED into the end report before issuing the event.
-  bool is_end = sample_counts->ZPass_A == kQueryFinished ||
-                sample_counts->ZPass_B == kQueryFinished ||
-                sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+  // D3D writes 0xFFFFFEED into the end report before issuing the event. FH1 (#995, patch
+  // 1200): in a tiled frame only into the last tile's; each other tile's own end report ends
+  // that tile's query (occlusion_query_ends.h), so the game's sum over the tiles' pairs counts
+  // every tile and not only the last.
+  const bool is_end = zpd_query_ends_.Classify(
+      sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished ||
+          sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished,
+      sample_count_addr);
 
   // Rewrites a report the guest has not reused since it was last written.
   auto rewrite = [this](ZpdReport& report, uint64_t value) {
