@@ -250,9 +250,22 @@ void Skip() {
   const uint32_t start = fh::PassLabel(fh::kPassKindStart, 0, 0, 1);
   std::string bad;
   pl::SkipSpec spec;
+  const auto C = [](uint32_t pass, uint32_t occurrence, uint32_t after) {
+    return fh::PassLabel(fh::kPassKindCars, pass, occurrence, after);
+  };
+  // Every segment of the shadow maps: the track's, the cars' (car passes 2 and 3) and their clears.
   CHECK(spec.Parse("shadow", &bad) && !spec.copies() && !spec.empty());
-  CHECK(spec.Matches(P(6, 0, 0), false) && spec.Matches(P(6, 3, 0), true));
-  CHECK(!spec.Matches(P(6, 0, 1), false) && !spec.Matches(P(0, 0, 0), false));
+  CHECK(spec.Matches(P(6, 0, 0), false) && spec.Matches(P(6, 3, 0), true) &&
+        spec.Matches(P(6, 1, 1), false));
+  CHECK(spec.Matches(C(2, 0, 0), false) && spec.Matches(C(2, 0, 2), false) &&
+        spec.Matches(C(3, 1, 0), false) && spec.Matches(C(3, 0, 1), false));
+  CHECK(!spec.Matches(P(0, 0, 0), false) && !spec.Matches(C(1, 0, 0), false) &&
+        !spec.Matches(C(0, 0, 3), false) && !spec.Matches(C(5, 0, 0), false) &&
+        !spec.Matches(start, false));
+  // `p6`: the track's named shadow map segments only (the kind `shadow` was before).
+  CHECK(spec.Parse("p6", &bad));
+  CHECK(spec.Matches(P(6, 0, 0), false) && spec.Matches(P(6, 2, 0), false) &&
+        !spec.Matches(P(6, 0, 1), false) && !spec.Matches(C(2, 0, 0), false));
   CHECK(spec.Parse(" prepass , cube,copies", &bad) && spec.copies());
   CHECK(spec.Matches(P(0, 0, 0), false) && spec.Matches(P(1, 5, 0), false));
   CHECK(!spec.Matches(P(4, 0, 0), false) && !spec.Matches(P(6, 0, 0), false));
@@ -332,6 +345,20 @@ void Skip() {
   CHECK(d == 2400 && r == 0 && w == 0);
   run("post,prepass", frame, &d, &r, &w);
   CHECK(d == 594 && r == 0 && w == 0);
+  // The shadow maps at 30-50 fps: a cars' shadow map ends as a track one (the track drew lists
+  // into it after the cars) or not, and the game's pass id before the track's lists is the
+  // label such a segment had last time. `shadow` decides all of them right, `p6` cannot.
+  const std::vector<Segment> maps = {
+      {P(6, 0, 0), P(6, 0, 0), false, 30, 1}, {C(2, 0, 0), P(6, 1, 0), false, 120, 1},
+      {P(6, 1, 0), C(3, 0, 0), false, 100, 1}, {C(3, 0, 0), C(3, 0, 1), false, 2, 1},
+      {P(0, 0, 0), P(0, 0, 0), false, 554, 1},
+  };
+  run("shadow", maps, &d, &r, &w);
+  CHECK(d == 252 && r == 0 && w == 0);
+  run("shadow,copies", maps, &d, &r, &w);
+  CHECK(d == 252 && r == 4 && w == 0);
+  run("p6", maps, &d, &r, &w);
+  CHECK(d == 130 && w == 220);  // 100 skipped wrongly, 120 kept wrongly
   // A prediction that missed: the game said pre-pass, the segment ended as a second shadow map
   // (its draws were skipped wrongly), and a segment predicted as nothing ended as the pre-pass
   // (its draws kept wrongly).

@@ -503,7 +503,13 @@ enum SkipSwitch : uint32_t { kSwitchUnset = 0, kSwitchNone = 1, kSwitchOn = 2, k
 // FORZA_TEST_SKIP_PASS (0680): which segment labels the deletion switch skips. Parts separated
 // by commas: a pass kind by name (the pass numbers of the FH1 track, docs/rendering.md "Pass
 // ledger"), a label pattern, or `copies`:
-//   shadow   p6 (the sun's shadow maps, with the frame's start before them)
+//   shadow   p6+0-255, c2+0-255, c3+0-255: every segment of the sun's shadow maps, with the
+//            frame's start before them: the track's (p6) and the cars' (car passes 2 and 3, the
+//            same render target) and the segments after them (their clears). A shadow map's
+//            label depends on whether the track draws lists into it after its cars, which the
+//            game cannot know before the segment ends and which at 30-50 fps changes from frame
+//            to frame; all of them together are decided right. `p6` alone is the track's named
+//            segments only (what this kind was before 2026-11-30)
 //   prepass  p0 (the depth pre-pass)        cube  p1 (the reflection cube's six faces)
 //   scene    p4+0-3 (the 3D scene: its tiles and the tiles' resolves)
 //   tiles    p4+0-3 while its commands are read again (the second and later EDRAM tiles)
@@ -584,7 +590,8 @@ class SkipSpec {
       return true;
     }
     if (part == "shadow")
-      return add(fh::kPassKindPresentation, 6, 0, 0, false);
+      return add(fh::kPassKindPresentation, 6, 0, 255, false) &&
+             add(fh::kPassKindCars, 2, 0, 255, false) && add(fh::kPassKindCars, 3, 0, 255, false);
     if (part == "prepass")
       return add(fh::kPassKindPresentation, 0, 0, 0, false);
     if (part == "cube")
