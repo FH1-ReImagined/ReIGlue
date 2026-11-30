@@ -179,9 +179,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                VulkanTextureCache& texture_cache, uint32_t& written_address_out,
                uint32_t& written_length_out);
   // FH1 (0680, the pass ledger's FORZA_TEST_SKIP_PASS with `copies`): a resolve of a deleted
-  // pass without its copy: its clear still runs (with the ownership it gives), and the
-  // destination range is marked resolved, so the textures read from it load again as after a
-  // copy (with the old contents). Host render targets only.
+  // pass without its copy: its clear still runs (with the ownership it gives); with a known copy
+  // shader (where a copy would run) the render pass ends and the destination range is marked
+  // resolved, so its textures load again as after a copy (old contents). Clears: host RTs only.
   bool Fh1ResolveWithoutCopy(const memory::Memory& memory, VulkanSharedMemory& shared_memory,
                              VulkanTextureCache& texture_cache);
 
