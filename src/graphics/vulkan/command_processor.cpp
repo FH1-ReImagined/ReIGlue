@@ -1253,6 +1253,7 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
     return;
   }
   frame.ms = std::chrono::duration<double, std::milli>(now - state.last).count();
+  frame.gpu_wait_ms = frame.submission_thread_wait_ms + frame.device_fence_wait_ms;
   const fh1_frame_cost::CpuTimeCheck::State check = state.cpu.check().state();
   state.cpu.EndFrame(precise_cpu_ms, coarse_cpu_ms, frame);
   if (state.cpu.check().state() != check) {
@@ -1330,6 +1331,12 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
   }
   if (state.report.OnFrame(frame, t)) {
     REXGPU_WARN("{}", state.report.Line(t));
+    const auto& slow = state.report.slow();
+    const double count = state.report.slow_count();
+    REXGPU_WARN("Vulkan slow-frame waits: {:.1f} ms for the submission thread, {:.1f} ms for "
+                "device fences per slow frame ({} frames)",
+                slow.submission_thread_wait_ms / count, slow.device_fence_wait_ms / count,
+                state.report.slow_count());
     state.report.Taken();
   }
   if (state.summary.OnFrame(frame, t)) {
@@ -9736,7 +9743,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
   if (submission_thread_) {
     // Only the fences of submissions the thread has submitted can be waited for.
     if (await_submission > submission_completed_) {
-      fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().gpu_wait_ms);
+      fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().submission_thread_wait_ms);
       AwaitSubmissionThread(await_submission);
     }
     if (submission_thread_failed_.load(std::memory_order_acquire)) {
@@ -9762,7 +9769,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // order."
     VkResult wait_result;
     {
-      fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().gpu_wait_ms);
+      fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().device_fence_wait_ms);
       wait_result =
           dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
                               submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
