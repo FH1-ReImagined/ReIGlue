@@ -21,6 +21,7 @@
 #include <chrono>
 #include <unordered_set>
 #include <rex/graphics/shader_warmup.h>
+#include "fh1_geometry_prebuild.h"
 #include "fh1_pipeline_lookahead.h"
 #include "fh1_shader_load_memo.h"
 #include <string>
@@ -1269,11 +1270,14 @@ void VulkanPipelineCache::ImportShaderPrebuild(
   std::unordered_set<PipelineDescription, PipelineDescription::Hasher> known;
   known.reserve(descriptions.size());
   for (const PipelineStoredDescription& stored : descriptions) known.insert(stored.description);
+  size_t geometry_variants_added = 0;
   size_t added = 0, stored_already = 0, unsupported = 0, without_shaders = 0;
   for (const prebuild::Entry& entry : selected.entries) {
     PipelineStoredDescription stored;
     stored.description.Reset();
     prebuild::ToDescription(entry, stored.description);
+    const bool geometry_specialized =
+        SpecializePrebuildGeometry(stored.description, command_processor_.GetPrimitiveProcessor());
     if (!ArePipelineRequirementsMet(stored.description)) {
       ++unsupported;
       continue;
@@ -1313,14 +1317,15 @@ void VulkanPipelineCache::ImportShaderPrebuild(
                                   stored.description.pixel_shader_modification);
     }
     ++added;
+    if (geometry_specialized) ++geometry_variants_added;
   }
   REXGPU_INFO(
       "Vulkan shader prebuild: {} of {} listed pipelines added ({} shaders read; for this "
       "partition {}, already stored {}, other partitions {}, unused variants {}, unsupported by "
-      "this device {}, without their shaders {}, invalid {})",
+      "this device {}, without their shaders {}, invalid {}); {} geometry variants added",
       added, list.entries.size() + list.invalid, shader_count, selected.entries.size(),
       stored_already, selected.other_partition, selected.unused_variant, unsupported,
-      without_shaders, list.invalid);
+      without_shaders, list.invalid, geometry_variants_added);
 }
 
 void VulkanPipelineCache::ShutdownShaderStorage() {

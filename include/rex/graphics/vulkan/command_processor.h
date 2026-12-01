@@ -145,6 +145,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
 
+  const PrimitiveProcessor& GetPrimitiveProcessor() const { return *primitive_processor_; }
+
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
     // FH1 (#45, patch 0361): the provider made the device before this processor and keeps it
     // until after it; the constructor keeps the pointer (the virtual provider() call, several
