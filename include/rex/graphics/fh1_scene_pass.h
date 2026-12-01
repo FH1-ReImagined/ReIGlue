@@ -108,7 +108,8 @@ enum class Fault : uint8_t {
   kNotAtOrigin,             // a scene resolve not of the whole surface (skipped)
   kResolvedSignatureDraw,   // a draw to the scene's surface after its last resolve
   kAtSwap,                  // a scope still open at the frame's end
-  kImage,                   // the image could not be made (the frame stays stock)
+  kImage,                   // the image (the frame stays stock) or, at a hand-off, a 1x target
+                            // could not be made (the scope stays open)
   kCount,
 };
 
@@ -119,7 +120,7 @@ inline const char* FaultName(Fault fault) {
     case Fault::kNotAtOrigin: return "not at the origin";
     case Fault::kResolvedSignatureDraw: return "signature draws in Resolved";
     case Fault::kAtSwap: return "at the swap";
-    case Fault::kImage: return "image not made";
+    case Fault::kImage: return "image or 1x target not made";
     default: return "none";
   }
 }
@@ -217,6 +218,36 @@ class Scope {
   State state_ = State::kIdle;
 };
 
+// The scene's clearing colour resolve ends it: the hand-off first (the scene's 1x targets made if
+// missing, owning its EDRAM ranges, cleared with the resolve's values), and the scope Resolved only
+// once that completed. A failed hand-off (a 1x target could not be made) fails the resolve and
+// leaves the scope active: the draws after it stay on the image, and the scene's next clearing
+// colour resolve, or the swap, hands off again (a fault either way).
+template <typename HandOff>
+inline bool EndAtClearingColorResolve(Scope& scope, HandOff&& hand_off) {
+  if (!hand_off()) {
+    return false;
+  }
+  scope.OnClearingColorResolve();
+  return true;
+}
+
+// FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF=<n>: every n-th hand-off at a clearing colour resolve
+// fails as a 1x target that could not be made would (n from 1; anything else off).
+inline uint32_t ParseFailEvery(const char* text) {
+  if (!text || !*text) {
+    return 0;
+  }
+  char* end = nullptr;
+  const unsigned long every = std::strtoul(text, &end, 10);
+  if (*end || every == 0 || every > 0xFFFFFFFFul || *text == '-' || *text == '+') {
+    return 0;
+  }
+  return uint32_t(every);
+}
+// Whether the `attempt`-th hand-off (from 1) is one of them.
+inline bool FailsHandOff(uint32_t every, uint64_t attempt) { return every && attempt % every == 0; }
+
 // The resolve in bands: each band is one tile's share of the scene (4x: rows 0-255, 256-511,
 // 512-719; 2x: one band of all 720 rows), so the stock dump and copy shaders see exactly a tile's
 // resolve: the band's samples are dumped into the EDRAM buffer as a tile's render target would be,
@@ -270,6 +301,53 @@ inline uint32_t ColorSampleSelect(uint32_t samples) {
   return samples >= 4 ? kSampleSelect0123 : (samples >= 2 ? kSampleSelect01 : kSampleSelect0);
 }
 constexpr uint32_t kDepthSampleSelect = kSampleSelect0;
+
+// A band's copy, as the stock resolve info (draw_util::GetResolveInfo) has it for that tile's own
+// resolve: the destination base moved to the band's first row (the game moves each tile's base
+// that way), the copy at row offset 0 of it, and the band's range of the destination.
+struct BandDest {
+  uint32_t copy_dest_base = 0;
+  uint32_t offset_y_div_8 = 0;  // copy_dest_coordinate_info
+  uint32_t extent_start = 0;
+  uint32_t extent_length = 0;
+  uint32_t height_div_8 = 0;
+};
+// For a resolve of the whole surface (at the origin, `width` pixels) to the 2D tiled texture at
+// `texture_base`. `y_granularity_log2` is the destination's tiled base granularity in rows; the
+// three functions are its tiled address math for the destination's pitch and bytes a pixel
+// (texture_util::GetTiledOffset2D, GetTiledAddressLowerBound2D, GetTiledAddressUpperBound2D), so
+// the fh1.scene_band test runs this with the SDK's own.
+template <typename Offset, typename Lower, typename Upper>
+inline BandDest GetBandDest(const Band& b, uint32_t texture_base, uint32_t width,
+                            uint32_t y_granularity_log2, Offset tiled_offset, Lower lower_bound,
+                            Upper upper_bound) {
+  const uint32_t y_mask = (UINT32_C(1) << y_granularity_log2) - 1;
+  const uint32_t r0 = b.first_row, r1 = b.first_row + b.rows;
+  BandDest d;
+  d.copy_dest_base = texture_base + uint32_t(tiled_offset(0, r0 & ~y_mask));
+  d.offset_y_div_8 = (r0 & y_mask) >> 3;
+  d.extent_start = texture_base + lower_bound(0, r0);
+  d.extent_length = texture_base + upper_bound(width, r1) - d.extent_start;
+  d.height_div_8 = b.rows >> 3;
+  return d;
+}
+
+// The band's EDRAM layout for the copy: N samples, the image's pitch, the band's wrapped base
+// (where the dump wrote it), the select table.
+struct BandEdram {
+  uint32_t msaa = 0;  // guest value (kMsaa*)
+  uint32_t pitch_tiles = 0;
+  uint32_t base_tiles = 0;
+  uint32_t sample_select = 0;
+};
+inline BandEdram GetBandEdram(uint32_t samples, const Band& b, bool is_depth) {
+  BandEdram e;
+  e.msaa = GuestMsaa(samples);
+  e.pitch_tiles = PitchTiles(samples);
+  e.base_tiles = b.edram_base;
+  e.sample_select = is_depth ? kDepthSampleSelect : ColorSampleSelect(samples);
+  return e;
+}
 
 // Render passes begun on the image inside a scope, by what ended the one before.
 enum class PassCause : uint8_t {

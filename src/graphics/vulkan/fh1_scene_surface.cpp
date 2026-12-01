@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <rex/cvar.h>
+#include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/vulkan/command_processor.h>
@@ -78,6 +80,13 @@ std::unique_ptr<Fh1SceneSurface> Fh1SceneSurface::CreateFromEnvironment(
     REXGPU_WARN("TEST ONLY scene surface: render scale 1 only: off");
     return nullptr;
   }
+  // The scene/HUD split's second cache (the scene's, made after the split is set) gets none: the
+  // split is refused. Its first cache is at the output scale (2 or more), refused above.
+  if (cache.command_processor_.fh1_split_enabled()) {
+    REXGPU_WARN(
+        "TEST ONLY scene surface: not with the scene/HUD split (upscalers, native HUD): off");
+    return nullptr;
+  }
   return std::make_unique<Fh1SceneSurface>(cache, samples);
 }
 
@@ -87,6 +96,7 @@ Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t sample
       msaa_(xenos::MsaaSamples(sp::GuestMsaa(samples))) {
   debug_fill_ = EnvironmentFlag("FORZA_TEST_SCENE_SURFACE_DEBUG");
   poison_ = EnvironmentFlag("FORZA_TEST_SCENE_EDRAM_POISON");
+  fail_hand_off_every_ = sp::ParseFailEvery(std::getenv("FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF"));
   const char* perturb = std::getenv("FH1_NATIVE_PASS_PERTURB");
   if (!sp::ParsePerturb(perturb, perturb_)) {
     REXGPU_WARN("TEST ONLY scene surface: FH1_NATIVE_PASS_PERTURB={} is not drop, shift or "
@@ -101,8 +111,11 @@ Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t sample
   static const char* const kPerturbNames[] = {"", "drop", "shift", "zbias"};
   REXGPU_WARN(
       "TEST ONLY scene surface ON: the one-pass scene goes to a detached 1280x720 {}x image "
-      "(FORZA_TEST_SCENE_SURFACE; for tests and measurements, never for play){}{}{}{}",
+      "(FORZA_TEST_SCENE_SURFACE; for tests and measurements, never for play){}{}{}{}{}",
       samples_, debug_fill_ ? ", debug fill" : "", poison_ ? ", EDRAM poison" : "",
+      fail_hand_off_every_
+          ? ", every " + std::to_string(fail_hand_off_every_) + "th clearing hand-off fails"
+          : std::string(),
       perturb_.kind != sp::Perturb::kNone ? ", perturbation " : "",
       perturb_.kind != sp::Perturb::kNone
           ? std::string(kPerturbNames[size_t(perturb_.kind)]) + " of routed draw " +
@@ -344,10 +357,12 @@ bool Fh1SceneSurface::UpdateRouted(bool is_rasterization_done,
       CountFault(sp::Fault::kExtraColorTargets);
     }
   }
-  Bind(used);
+  // The debug fill first: it enters the image's render pass with nothing marked used, and this
+  // draw's binding (the used bits) must be the last.
   if (fill_pending_) {
     DebugFill();
   }
+  Bind(used);
   return true;
 }
 
@@ -550,7 +565,9 @@ bool Fh1SceneSurface::HandOff(const draw_util::ResolveInfo* resolve_info) {
   const uint32_t tiles = (sp::kWidth / xenos::kEdramTileWidthSamples) *
                          (sp::kHeight / xenos::kEdramTileHeightSamples);
   cache_.update_reuse_valid_ = false;
-  if (!cache_.TakeOwnershipWithoutTransfer(color_key, tiles, depth_key, tiles)) {
+  // FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF: as if a 1x target could not be made.
+  const bool fail = resolve_info && sp::FailsHandOff(fail_hand_off_every_, ++clearing_hand_offs_);
+  if (fail || !cache_.TakeOwnershipWithoutTransfer(color_key, tiles, depth_key, tiles)) {
     CountFault(sp::Fault::kImage);
     return false;
   }
@@ -615,43 +632,51 @@ bool Fh1SceneSurface::Resolve(const draw_util::ResolveInfo& resolve_info,
         is_depth ? DepthRenderTargetToTextureFormat(regs.Get<reg::RB_DEPTH_INFO>().depth_format)
                  : xenos::TextureFormat(rb_copy_dest_info.copy_dest_format);
     const uint32_t bpp_log2 = rex::log2_floor(FormatInfo::Get(dest_format)->bits_per_pixel >> 3);
-    const uint32_t y_mask =
-        (UINT32_C(1) << xenos::GetTextureTiledYBaseGranularityLog2(false, bpp_log2)) - 1;
+    const uint32_t y_granularity_log2 =
+        xenos::GetTextureTiledYBaseGranularityLog2(false, bpp_log2);
     const uint32_t texture_base = resolve_info.copy_dest_base;
+    // The stock path's zone of the dumps (TryResolveCopyDirectly ends in DumpRenderTargets).
+    const Fh1GpuProfile::Zone dump_zone = REXCVAR_GET(direct_host_resolve) &&
+                                            cache_.direct_resolve_pipeline_layout_color_ &&
+                                            cache_.direct_resolve_pipeline_layout_depth_
+                                        ? Fh1GpuProfile::kResolveDirect
+                                        : Fh1GpuProfile::kResolveDump;
     sp::Band bands[3];
     const uint32_t band_count = sp::GetBands(samples_, height, bands);
     for (uint32_t i = 0; i < band_count; ++i) {
       const sp::Band& b = bands[i];
-      const uint32_t r0 = b.first_row, r1 = b.first_row + b.rows;
+      const sp::BandDest dest = sp::GetBandDest(
+          b, texture_base, width, y_granularity_log2,
+          [&](uint32_t x, uint32_t y) {
+            return texture_util::GetTiledOffset2D(int32_t(x), int32_t(y), dest_pitch, bpp_log2);
+          },
+          [&](uint32_t x, uint32_t y) {
+            return texture_util::GetTiledAddressLowerBound2D(x, y, dest_pitch, bpp_log2);
+          },
+          [&](uint32_t x, uint32_t y) {
+            return texture_util::GetTiledAddressUpperBound2D(x, y, dest_pitch, bpp_log2);
+          });
+      const sp::BandEdram edram = sp::GetBandEdram(samples_, b, is_depth);
       draw_util::ResolveInfo band = resolve_info;
-      band.height_div_8 = b.rows >> xenos::kResolveAlignmentPixelsLog2;
-      band.copy_dest_base =
-          texture_base + uint32_t(texture_util::GetTiledOffset2D(0, int32_t(r0 & ~y_mask),
-                                                                 dest_pitch, bpp_log2));
+      band.height_div_8 = dest.height_div_8;
+      band.copy_dest_base = dest.copy_dest_base;
       band.copy_dest_coordinate_info.offset_x_div_8 = 0;
-      band.copy_dest_coordinate_info.offset_y_div_8 =
-          (r0 & y_mask) >> xenos::kResolveAlignmentPixelsLog2;
-      band.copy_dest_extent_start =
-          texture_base + texture_util::GetTiledAddressLowerBound2D(0, r0, dest_pitch, bpp_log2);
-      band.copy_dest_extent_length =
-          texture_base +
-          texture_util::GetTiledAddressUpperBound2D(width, r1, dest_pitch, bpp_log2) -
-          band.copy_dest_extent_start;
+      band.copy_dest_coordinate_info.offset_y_div_8 = dest.offset_y_div_8;
+      band.copy_dest_extent_start = dest.extent_start;
+      band.copy_dest_extent_length = dest.extent_length;
+      band.copy_dest_coordinate_info.copy_sample_select =
+          xenos::CopySampleSelect(edram.sample_select);
       draw_util::ResolveEdramInfo edram_info = source_info;
-      edram_info.msaa_samples = msaa_;
-      edram_info.pitch_tiles = sp::PitchTiles(samples_);
-      edram_info.base_tiles = b.edram_base;
+      edram_info.msaa_samples = xenos::MsaaSamples(edram.msaa);
+      edram_info.pitch_tiles = edram.pitch_tiles;
+      edram_info.base_tiles = edram.base_tiles;
       if (is_depth) {
         band.depth_edram_info = edram_info;
-        band.copy_dest_coordinate_info.copy_sample_select =
-            xenos::CopySampleSelect(sp::kDepthSampleSelect);
       } else {
         band.color_edram_info = edram_info;
-        band.copy_dest_coordinate_info.copy_sample_select =
-            xenos::CopySampleSelect(sp::ColorSampleSelect(samples_));
       }
       {
-        Fh1GpuZoneScope gpu_zone(command_buffer, Fh1GpuProfile::kResolveDump);
+        Fh1GpuZoneScope gpu_zone(command_buffer, dump_zone);
         if (!DumpBand(rt, b.first_tile, b.rows_tiles)) {
           copied = false;
           break;
@@ -675,10 +700,11 @@ bool Fh1SceneSurface::Resolve(const draw_util::ResolveInfo& resolve_info,
 
   // No clear of the image: the next scene's clear view writes every pixel, depth and stencil
   // bit. The clearing colour resolve ends the scene: the hand-off and the stock clear of the 1x
-  // EDRAM.
-  if (!is_depth && resolve_info.IsClearingColor()) {
-    HandOff(&resolve_info);
-    scope_.OnClearingColorResolve();
+  // EDRAM, then the scope is Resolved. If the hand-off fails the resolve fails and the scope stays
+  // active (fh1_scene_pass.h EndAtClearingColorResolve).
+  if (!is_depth && resolve_info.IsClearingColor() &&
+      !sp::EndAtClearingColorResolve(scope_, [&] { return HandOff(&resolve_info); })) {
+    return false;  // counted (ss_f_image) and logged by HandOff
   }
   return copied;
 }
@@ -739,10 +765,11 @@ void Fh1SceneSurface::Swap(uint64_t frame, bool refuse_next) {
   clear_view_ = false;
   perturb_now_ = sp::Perturb::kNone;
   scope_render_pass_ = VK_NULL_HANDLE;
-  if (refuse_next != refused_) {
+  if (swapped_ ? refuse_next != refused_ : refuse_next) {
     REXGPU_WARN("TEST ONLY scene surface: {} (the scene/HUD split or VR stereo)",
                 refuse_next ? "refused from the next frame on" : "allowed again");
   }
+  swapped_ = true;
   refused_ = refuse_next;
   total_.Add(frame_);
   last_frame_ = frame_;
@@ -765,8 +792,8 @@ void Fh1SceneSurface::LogWarning(uint64_t frame, bool force) {
       "(clear view {}, no target {}), render passes in scopes {} (first {}, query begin {}, "
       "query end {}, resolve {}, other {}), resolves {} (bands {}), hand-offs {}; faults: not "
       "routed in a scope {}, extra colour targets {}, not at the origin {}, signature draws in "
-      "Resolved {}, at the swap {}, image not made {}; image frees: trim {}, cache clear {}, "
-      "shutdown {}; perturbed draws {}",
+      "Resolved {}, at the swap {}, image or 1x target not made {}; image frees: trim {}, cache "
+      "clear {}, shutdown {}; perturbed draws {}",
       samples_, frame, t.frames, t.scopes, t.routed_draws, t.clear_view_draws, t.no_target_draws,
       t.render_passes_total(), t.render_passes[size_t(PassCause::kFirst)],
       t.render_passes[size_t(PassCause::kQueryBegin)],

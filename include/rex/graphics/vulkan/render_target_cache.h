@@ -383,13 +383,6 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // FH1 (#45): the inputs of the last full Update and the state generation after it.
   bool UpdateFull(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
                   uint32_t normalized_color_mask, const Shader& vertex_shader);
-
-  // FH1 (0690): see fh1_scene_surface().
-  friend class Fh1SceneSurface;
-  std::unique_ptr<Fh1SceneSurface> fh1_scene_surface_;
-  xenos::MsaaSamples Fh1SceneSamplesRouted(xenos::MsaaSamples guest) const;
-  // CreateRenderTarget's image height when not 0 (the scene image is taller than an EDRAM RT).
-  uint32_t fh1_create_height_ = 0;
   bool AccumulatedRenderTargetsInDrawUsage() const;
   UpdateInputs update_reuse_inputs_;
   uint64_t update_reuse_generation_ = 0;
@@ -397,6 +390,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint64_t update_reuse_updates_ = 0;
   uint64_t update_reuse_hits_ = 0;
   uint64_t update_reuse_mismatches_ = 0;
+
+  // FH1 (0690): see fh1_scene_surface().
+  friend class Fh1SceneSurface;
+  std::unique_ptr<Fh1SceneSurface> fh1_scene_surface_;
+  xenos::MsaaSamples Fh1SceneSamplesRouted(xenos::MsaaSamples guest) const;
+  // CreateRenderTarget's image height when not 0 (the scene image is taller than an EDRAM RT).
+  uint32_t fh1_create_height_ = 0;
 
   // For host render targets.
 

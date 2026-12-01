@@ -186,6 +186,84 @@ void TestScope() {
   assert(!scope.OnSwap());
 }
 
+// The rules the scope test above leaves open.
+void TestScopeEdges() {
+  Scope scope;
+  // In Idle only the clear itself opens the scope, not any draw with the clear view's binding.
+  DrawFields f = ClearView();
+  f.z_function = 3;  // LEQUAL
+  Route r = scope.OnDraw(f);
+  assert(!r.opened && !r.routed && scope.state() == State::kIdle);
+  f = ClearView();
+  f.primitive_type = 4;  // a triangle list
+  assert(!scope.OnDraw(f).opened);
+  f = ClearView();
+  f.window_space_xy = false;
+  assert(!scope.OnDraw(f).opened);
+  f = ClearView();
+  f.z_write = false;
+  assert(!scope.OnDraw(f).opened);
+  f = ClearView();
+  f.edram_mode = 0;
+  assert(!scope.OnDraw(f).opened);
+  assert(scope.state() == State::kIdle);
+
+  // A clearing colour resolve outside an active scope moves nothing.
+  scope.OnClearingColorResolve();
+  assert(scope.state() == State::kIdle);
+  scope.OnDraw(ClearView());
+  scope.Abort();
+  scope.OnClearingColorResolve();
+  assert(scope.state() == State::kDone);
+  assert(!scope.OnSwap());
+
+  // Resolved at the swap (no draw after the resolve): the scene was handed off, not open.
+  scope.OnDraw(ClearView());
+  scope.OnClearingColorResolve();
+  assert(scope.state() == State::kResolved);
+  assert(!scope.OnSwap());
+  assert(scope.state() == State::kIdle);
+}
+
+// The clearing colour resolve's hand-off (ReIGlue#89 review): the scope is Resolved only after a
+// hand-off that completed; a 1x target that could not be made fails the resolve and keeps it open.
+void TestHandOffFailure() {
+  Scope scope;
+  scope.OnDraw(ClearView());
+  scope.OnDraw(SceneDraw());
+  int calls = 0;
+  // Simulated target-creation failure.
+  assert(!EndAtClearingColorResolve(scope, [&] {
+    ++calls;
+    return false;
+  }));
+  assert(calls == 1 && scope.active());
+  // Still the scene's: the draws after it stay on the image, its next resolve is taken.
+  assert(scope.OnDraw(SceneDraw()).routed);
+  assert(scope.TakesResolve(SceneDraw(), false, 0));
+  // The next clearing colour resolve hands off again; now it completes.
+  assert(EndAtClearingColorResolve(scope, [&] {
+    ++calls;
+    return true;
+  }));
+  assert(calls == 2 && scope.state() == State::kResolved);
+  assert(!scope.OnSwap());
+  // A failure with no later resolve: the swap sees the scope open (its own hand-off and fault).
+  scope.OnDraw(ClearView());
+  assert(!EndAtClearingColorResolve(scope, [] { return false; }));
+  assert(scope.OnSwap() && scope.state() == State::kIdle);
+
+  // FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF.
+  assert(ParseFailEvery("1") == 1 && ParseFailEvery("50") == 50);
+  assert(!ParseFailEvery(nullptr) && !ParseFailEvery("") && !ParseFailEvery("0") &&
+         !ParseFailEvery("x") && !ParseFailEvery("5x") && !ParseFailEvery("-3") &&
+         !ParseFailEvery("+3"));
+  assert(!FailsHandOff(0, 1) && !FailsHandOff(0, 50));
+  assert(FailsHandOff(1, 1) && FailsHandOff(1, 2));
+  assert(!FailsHandOff(3, 1) && !FailsHandOff(3, 2) && FailsHandOff(3, 3) && !FailsHandOff(3, 4) &&
+         FailsHandOff(3, 6));
+}
+
 void TestBands() {
   Band bands[3];
   // 4x: the three tiles' bands.
@@ -265,6 +343,8 @@ void TestCounters() {
 int main() {
   TestClassify();
   TestScope();
+  TestScopeEdges();
+  TestHandOffFailure();
   TestBands();
   TestPassCause();
   TestSwitches();

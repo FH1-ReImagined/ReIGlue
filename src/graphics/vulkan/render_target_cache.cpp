@@ -1658,14 +1658,15 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   return copied && cleared;
 }
 
-// FH1 (#45): nearly every draw (95% in a race) binds the render targets of the one before,
-// with the same registers, and nothing touched the render targets between the two. Update
-// then finds the same render targets, owns the same EDRAM ranges already (no transfers),
-// builds the same render pass key and framebuffer and needs no barrier: keep that result.
+// FH1 (0690, test only): the scene surface's sample count for the draw being recorded.
 xenos::MsaaSamples VulkanRenderTargetCache::Fh1SceneSamplesRouted(xenos::MsaaSamples guest) const {
   return fh1_scene_surface_->HostSamples(guest);
 }
 
+// FH1 (#45): nearly every draw (95% in a race) binds the render targets of the one before,
+// with the same registers, and nothing touched the render targets between the two. Update
+// then finds the same render targets, owns the same EDRAM ranges already (no transfers),
+// builds the same render pass key and framebuffer and needs no barrier: keep that result.
 bool VulkanRenderTargetCache::AccumulatedRenderTargetsInDrawUsage() const {
   RenderTarget* const* render_targets = last_update_accumulated_render_targets();
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
@@ -1908,8 +1909,11 @@ bool VulkanRenderTargetCache::PredictRenderPassKey(BindingPrediction& prediction
                                                    reg::RB_DEPTHCONTROL normalized_depth_control,
                                                    uint32_t normalized_color_mask,
                                                    RenderPassKey& key_out) const {
-  // FH1 (0690, test only): a walked draw the scene image would take.
+  // FH1 (0690, test only): a walked draw the scene image would take. It binds the image, which is
+  // in no key; Update resets the accumulated bindings when the routing stops, so the stock draw
+  // after the scope accumulates from none.
   if (fh1_scene_surface_ && fh1_scene_surface_->PredictRenderPassKey(key_out)) {
+    prediction = BindingPrediction();
     return true;
   }
   if (!PredictUpdate(prediction, is_rasterization_done, normalized_depth_control,

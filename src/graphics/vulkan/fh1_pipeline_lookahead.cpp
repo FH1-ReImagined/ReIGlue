@@ -532,6 +532,11 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
   Fh1SceneSurface* const scene_surface = render_target_cache_->fh1_scene_surface();
   if (scene_surface) {
     scene_surface->BeginWalk(resumed);
+    // The live bindings are the scene image's (in no key): the next stock Update accumulates
+    // from none (it resets them when the routing stops).
+    if (!resumed && scene_surface->image_bound()) {
+      hooks.bindings = RenderTargetCache::BindingPrediction();
+    }
   }
   Walker<Hooks> walker(hooks, REXCVAR_GET(vulkan_pipeline_lookahead_packets), bin_mask,
                        bin_select);

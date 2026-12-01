@@ -21,9 +21,12 @@
 // the EDRAM as the stock one-pass frame leaves it.
 //
 // Other test switches: FORZA_TEST_SCENE_SURFACE_DEBUG=1 fills the image with magenta and a far
-// depth before each scene (what the clear view leaves uncovered shows); FORZA_TEST_SCENE_EDRAM_POISON=1
-// clears the handed-off EDRAM with a loud colour and depth instead of the resolve's values (what
-// moves reads it before writing it); FH1_NATIVE_PASS_PERTURB=drop|shift|zbias[:N] (fh1_scene_pass.h).
+// depth before each scene (what the clear view leaves uncovered shows);
+// FORZA_TEST_SCENE_EDRAM_POISON=1 clears the handed-off EDRAM with a loud colour and depth instead
+// of the resolve's values (what moves reads it before writing it);
+// FH1_NATIVE_PASS_PERTURB=drop|shift|zbias[:N] (fh1_scene_pass.h);
+// FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF=<n> fails every n-th hand-off at a clearing colour
+// resolve as a 1x target that could not be made would (the failure path's test).
 // Occlusion queries are not touched: a query over routed draws counts the image's samples.
 #include <cstdint>
 #include <memory>
@@ -75,6 +78,8 @@ class Fh1SceneSurface {
   // Update the registers do not show, and leaving it the accumulated bindings point at the image.
   bool RoutingChanges() const { return routed_ != last_update_routed_; }
   void NoteRoutingUpdated() { last_update_routed_ = routed_; }
+  // Whether the cache's accumulated bindings are the image's (the last Update was routed).
+  bool image_bound() const { return last_update_routed_; }
 
   // A routed draw about to enter its render pass: `begins` when it begins one; the active
   // occlusion query (for the cause).
@@ -125,10 +130,14 @@ class Fh1SceneSurface {
   const xenos::MsaaSamples msaa_;
   bool debug_fill_ = false;
   bool poison_ = false;
+  uint32_t fail_hand_off_every_ = 0;
+  uint64_t clearing_hand_offs_ = 0;
   fh1_scene_pass::PerturbSpec perturb_;
 
   fh1_scene_pass::Scope scope_;
-  bool refused_ = false;
+  // Stock until the first swap says whether VR stereo or the split refuse the frames after it.
+  bool refused_ = true;
+  bool swapped_ = false;
   bool routed_ = false;
   bool clear_view_ = false;
   bool last_update_routed_ = false;
