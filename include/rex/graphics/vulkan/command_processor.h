@@ -624,6 +624,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     // bit 2: 2:10:10:10 box filter, its endianness (up to 16in32) in bits 4-5.
     uint32_t half_pixel_offset;
   };
+  VkPipeline SelectSwapGammaComputePipeline(bool use_pwl, bool swap_rb, bool luma) const;
   bool EnsureSwapFxaaSourceImage(uint32_t width, uint32_t height);
   void DestroySwapFxaaSourceImage();
 
@@ -802,6 +803,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::unique_ptr<VulkanTextureCache> fh1_other_textures_;
   std::unique_ptr<VulkanPipelineCache> fh1_other_pipelines_;
   std::unique_ptr<Fh1Dlss> fh1_dlss_;
+  std::array<float, 4> fh1_resolve_raster_ratios_{};
   bool fh1_split_enabled_ = false;
   bool fh1_native_hud_active_ = true;
   bool fh1_scene_composited_ = false;
@@ -846,7 +848,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool Fh1ShadowCompareCompute(const uint32_t* words, uint32_t count);
   bool Fh1ShadowCompareRun();
   void Fh1SelectNativeHud(bool native_hud);
-  bool Fh1CreateRenderCaches(uint32_t scale_x, uint32_t scale_y);
+  bool Fh1CreateRenderCaches(uint32_t scale_x, uint32_t scale_y,
+                             const fh1::NativeSceneRaster& native_scene);
   void Fh1ApplyGraphicsRequest();
   std::string fh1_last_graphics_request_;
   std::filesystem::path fh1_storage_root_;
@@ -1048,6 +1051,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkPipeline swap_apply_gamma_compute_256_entry_table_fxaa_luma_rb_swap_pipeline_ = VK_NULL_HANDLE;
   VkPipeline swap_apply_gamma_compute_pwl_fxaa_luma_rb_swap_pipeline_ = VK_NULL_HANDLE;
   VkPipeline swap_fxaa_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline swap_resample_pipeline_ = VK_NULL_HANDLE;
   VkPipeline swap_fxaa_extreme_pipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout resolve_downscale_pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline resolve_downscale_pipeline_ = VK_NULL_HANDLE;
