@@ -43,7 +43,7 @@
 #include "fh1_device_memory.h"
 
 REXCVAR_DEFINE_BOOL(fh1_hud_seed_copy, false, "GPU/Vulkan",
-                    "Use one exact-grid copy for a compatible 1440p split HUD seed")
+                    "Probe the first compatible 1440p split HUD seed with a copy; later seeds use the normal blit")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(vulkan_render_target_initial_fill, 0, "GPU/Vulkan",
                      "Fill a host color render target before its first use: 0 leaves the driver's "

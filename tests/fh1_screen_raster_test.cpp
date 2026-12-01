@@ -12,6 +12,10 @@ int main() {
     return CanCopyHudSeed(src, dst, sx, sy, dx, dy, distinct, 64);
   };
   static_assert(admits(color, color, 2560, 1440, 2560, 1440));
+  static_assert(!admits(color, color, 2560, 1440, 3840, 2160));
+  static_assert(!admits(color, {2559,1440,64,true,true,true}, 2560,1440,2560,1440));
+  static_assert(!admits(color, {2560,1439,64,true,true,true}, 2560,1440,2560,1440));
+  static_assert(!admits(color, {2560,1440,64,false,true,true}, 2560,1440,2560,1440));
   static_assert(!admits(color, color, 959, 539, 1280, 720));
   static_assert(!admits(color, color, 2560, 1440, 2560, 1440, false));
   static_assert(!admits({2560, 1440, 37, true, true, true},
