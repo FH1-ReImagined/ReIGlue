@@ -1260,6 +1260,11 @@ void VulkanPipelineCache::ImportShaderPrebuild(
     target.unused_modification_bits = UINT64_C(1) << 63;
   }
   const prebuild::SelectResult selected = prebuild::Select(list.entries, target);
+  // A shared list may come from a device with a different SPIR-V contraction policy.
+  // Use the same device default as GetCurrentPixelShaderModification before hashing or
+  // queuing translations, so the prebuilt pipeline matches the first draw.
+  const SpirvShaderTranslator::Modification default_pixel_modification(
+      shader_translator_->GetDefaultPixelShaderModification(0));
 
   std::unordered_set<PipelineDescription, PipelineDescription::Hasher> known;
   known.reserve(descriptions.size());
@@ -1290,6 +1295,7 @@ void VulkanPipelineCache::ImportShaderPrebuild(
           stored.description.vertex_shader_modification);
       SpirvShaderTranslator::Modification pixel_modification(
           stored.description.pixel_shader_modification);
+      pixel_modification.pixel.allow_contraction = default_pixel_modification.pixel.allow_contraction;
       ApplyFh1DirtSeamModification(pixel_shader, vertex_modification, pixel_modification);
       stored.description.vertex_shader_modification = vertex_modification.value;
       stored.description.pixel_shader_modification = pixel_modification.value;
