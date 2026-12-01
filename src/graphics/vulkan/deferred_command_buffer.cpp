@@ -89,6 +89,11 @@ VkCommandBuffer DeferredCommandBuffer::ExecuteStream(VkCommandBuffer command_buf
           args.effect->Execute(command_buffer, args.src, args.dst, args.input);
         }
       } break;
+      case Command::kVkCopyImage: {
+        const auto& args = *reinterpret_cast<const ArgsVkCopyImage*>(stream);
+        args.copy(command_buffer, args.src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, args.dst,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &args.region);
+      } break;
       case Command::kVkBlitImage: {
         const auto& args = *reinterpret_cast<const ArgsVkBlitImage*>(stream);
         const auto* device = command_processor_.GetVulkanDevice();
@@ -578,6 +583,7 @@ void DeferredCommandBuffer::Fh1CountWork(Command command) {
     case Command::kVkCopyBufferToImage:
     case Command::kVkCopyQueryPoolResults:
     case Command::kVkBlitImage:
+    case Command::kVkCopyImage:
     case Command::kFh1NativeCubeBlit:
     case Command::kVkClearColorImage:
     case Command::kFh1FillBuffer:
