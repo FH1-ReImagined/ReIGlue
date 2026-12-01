@@ -529,6 +529,7 @@ class VulkanPipelineCache {
     bool edram_fragment_shader_interlock = false;
     uint32_t draw_resolution_scale_x = 1, draw_resolution_scale_y = 1;
     float raster_scale_x = 1.0f, raster_scale_y = 1.0f;
+    bool fh1_resolve_producers = false;
   } shader_translator_arguments_;
   // FH1 (patch 0600): the shader pack of this cache's configuration, open from the warm-up to
   // ShutdownShaderStorage (only its index is held after the warm-up).

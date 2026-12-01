@@ -113,6 +113,15 @@ endif()
 add_library(rexgpu-xenos SHARED ${REXGPU_XENOS_SOURCES})
 add_library(rex::gpu-xenos ALIAS rexgpu-xenos)
 
+# Build-tree marker is release-only and independent of DLSS. When a build is
+# reconfigured without Vulkan, remove any stale marker in the output folder.
+add_custom_command(TARGET rexgpu-xenos POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+        "-DFH1_GPU_PLUGIN=$<TARGET_FILE:rexgpu-xenos>"
+        "-DFH1_CAPABILITIES=$<TARGET_FILE_DIR:rexgpu-xenos>/fh1-native-scene.json"
+        "-DFH1_ENABLED=$<AND:$<CONFIG:Release>,$<BOOL:${REXGLUE_USE_VULKAN}>>"
+        -P "${REXGLUE_ROOT}/cmake/Fh1NativeSceneCapabilities.cmake")
+
 # FH1 (patch 0570): the PM4 trace, a study build of the command processor that counts every
 # executed packet by the guest D3D function that wrote it (fh1_pm4_trace.h). Off for players:
 # it costs every packet.

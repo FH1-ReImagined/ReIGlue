@@ -99,6 +99,7 @@ struct Configuration {
   uint32_t draw_resolution_scale_x = 1, draw_resolution_scale_y = 1;
   float raster_scale_x = 1.0f, raster_scale_y = 1.0f;
   bool dirt_seam_fix = true;
+  bool fh1_resolve_producers = false;
   uint32_t modification_version = SpirvShaderTranslator::Modification::kVersion;
 
   Configuration() {
@@ -150,6 +151,7 @@ struct Configuration {
       (key == "raster_scale_x" ? raster_scale_x : raster_scale_y) = v;
       return true;
     }
+    if (key == "fh1_resolve_producers") return flag(fh1_resolve_producers);
     if (key == "fh1_dirt_seam_fix") return flag(dirt_seam_fix);
     // The FM4 shadow test variables come from the environment, here as in the game: their words
     // are taken only when this process's environment gives the same.
@@ -182,7 +184,7 @@ struct Configuration {
     return std::make_unique<SpirvShaderTranslator>(
         features, native_2x_msaa_with_attachments, native_2x_msaa_no_attachments,
         edram_fragment_shader_interlock, draw_resolution_scale_x, draw_resolution_scale_y,
-        raster_scale_x, raster_scale_y);
+        raster_scale_x, raster_scale_y, fh1_resolve_producers);
   }
 };
 

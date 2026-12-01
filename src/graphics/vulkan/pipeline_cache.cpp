@@ -371,7 +371,8 @@ bool VulkanPipelineCache::Initialize() {
                                   render_target_cache_.draw_resolution_scale_x(),
                                   render_target_cache_.draw_resolution_scale_y(),
                                   render_target_cache_.raster_scale_x(),
-                                  render_target_cache_.raster_scale_y()};
+                                  render_target_cache_.raster_scale_y(),
+                                  render_target_cache_.Fh1TracksResolveProducers()};
   shader_translator_ = CreateShaderTranslator();
   // FH1 (patch 0580): what the SPIR-V depends on besides the shaders, for the offline translator.
   REXGPU_INFO("SPIR-V translator configuration: {}", shader_translator_->DescribeConfiguration());
@@ -2177,7 +2178,7 @@ std::unique_ptr<SpirvShaderTranslator> VulkanPipelineCache::CreateShaderTranslat
   return std::make_unique<SpirvShaderTranslator>(
       a.features, a.native_2x_msaa_with_attachments, a.native_2x_msaa_no_attachments,
       a.edram_fragment_shader_interlock, a.draw_resolution_scale_x, a.draw_resolution_scale_y,
-      a.raster_scale_x, a.raster_scale_y);
+      a.raster_scale_x, a.raster_scale_y, a.fh1_resolve_producers);
 }
 
 namespace {

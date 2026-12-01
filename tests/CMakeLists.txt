@@ -11,6 +11,18 @@ add_executable(fh1_screen_raster_test fh1_screen_raster_test.cpp)
 target_include_directories(fh1_screen_raster_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.screen_raster COMMAND fh1_screen_raster_test)
 
+# Allocation-capacity policy is independent of a Vulkan device.
+add_executable(fh1_world_ao_capacity_test fh1_world_ao_capacity_test.cpp)
+add_test(NAME fh1.world_ao_capacity COMMAND fh1_world_ao_capacity_test)
+
+# Validate the marker's hash and install ordering in the normal CTest suite.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME fh1.native_scene_capability
+        COMMAND ${CMAKE_COMMAND} -E env "CMAKE=${CMAKE_COMMAND}"
+                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fh1_native_scene_capabilities.py)
+endif()
+
 # FH1 (0650): the model list registry and its shadow compare, header only, on a fixture of FH1's
 # converter (tests/fh1_native_list_fixture.h).
 add_executable(fh1_native_list_test fh1_native_list_test.cpp)
@@ -138,6 +150,24 @@ add_test(NAME gpu.shared_memory_watch.64k COMMAND shared_memory_watch_test --vie
 add_executable(driver_cache_file_test driver_cache_file_test.cpp)
 target_include_directories(driver_cache_file_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME vulkan.driver_cache_file COMMAND driver_cache_file_test)
+
+# These renderer internals are not exported from the plugin. Build the cache
+# sources with test host resources to exercise real guest write watches.
+add_executable(fh1_resolve_provenance_test fh1_resolve_provenance_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/shared_memory.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack_format.cpp)
+target_include_directories(fh1_resolve_provenance_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+target_compile_definitions(fh1_resolve_provenance_test PRIVATE
+    $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS>)
+target_link_libraries(fh1_resolve_provenance_test PRIVATE rexruntime xxHash::xxhash)
+set_target_properties(fh1_resolve_provenance_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME vulkan.fh1_resolve_provenance COMMAND fh1_resolve_provenance_test)
 
 # The shader pack's file format (0600, FH1 native renderer M1), header only.
 add_executable(shader_pack_file_test shader_pack_file_test.cpp)
