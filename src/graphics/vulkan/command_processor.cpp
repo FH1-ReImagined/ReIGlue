@@ -8537,6 +8537,9 @@ void main() {
 #if REX_PLATFORM_MAC
   const bool rgba32_2x = source_scale == 1 && destination_scale == 2 && pixel_bytes == 4 &&
                          endian_masks[endian] < 4 && ((source_start | dest_start | dest_length) & 3) == 0;
+  // Label the dispatch identically when comparing generic and specialized copies.
+  Fh1GpuZoneScope mirror_zone(deferred_command_buffer_, rgba32_2x
+      ? Fh1GpuProfile::kResolveMirror2x : Fh1GpuProfile::kResolveMirrorOther);
   if (copy_mode && rgba32_2x && REXCVAR_GET(fh1_macos_2x_resolve_copy)) {
     copy_mode = 2;
   }

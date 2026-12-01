@@ -39,6 +39,9 @@ class Fh1GpuProfile {
     kReadback,       // resolves and memexports copied back to the CPU
     kSwap,           // the swap: gamma, the front buffer copy, the HUD masks
     kEffects,        // FH1 additions: ambient occlusion, SMAA, DLSS / FSR 3
+    kQueryOverflow,  // mixed zones after a submission fills its timestamp pool
+    kResolveMirror2x,
+    kResolveMirrorOther,
     kFixedCount,
   };
   static constexpr uint16_t kFirstDrawZone = 32;
@@ -92,7 +95,12 @@ class Fh1GpuProfile {
 
  private:
   static constexpr uint32_t kSlots = 16;
+#if REX_PLATFORM_MAC
+  // The M4 Pro accepts at most 32 KiB per MTLCounterSampleBuffer (8 bytes per timestamp).
+  static constexpr uint32_t kQueriesPerSlot = 4096;
+#else
   static constexpr uint32_t kQueriesPerSlot = 8192;
+#endif
   struct Slot {
     VkQueryPool pool = VK_NULL_HANDLE;
     uint64_t submission = 0;
