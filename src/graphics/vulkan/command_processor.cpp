@@ -1259,7 +1259,9 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
     return;
   }
   frame.ms = std::chrono::duration<double, std::milli>(now - state.last).count();
+#if REX_PLATFORM_MAC
   frame.gpu_wait_ms = frame.submission_thread_wait_ms + frame.device_fence_wait_ms;
+#endif
   const fh1_frame_cost::CpuTimeCheck::State check = state.cpu.check().state();
   state.cpu.EndFrame(precise_cpu_ms, coarse_cpu_ms, frame);
   if (state.cpu.check().state() != check) {
@@ -1337,12 +1339,14 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
   }
   if (state.report.OnFrame(frame, t)) {
     REXGPU_WARN("{}", state.report.Line(t));
-    const auto& slow = state.report.slow();
-    const double count = state.report.slow_count();
-    REXGPU_WARN("Vulkan slow-frame waits: {:.1f} ms for the submission thread, {:.1f} ms for "
-                "device fences per slow frame ({} frames)",
-                slow.submission_thread_wait_ms / count, slow.device_fence_wait_ms / count,
-                state.report.slow_count());
+#if REX_PLATFORM_MAC
+    if (const auto count = state.report.slow_count()) {
+      const auto& slow = state.report.slow();
+      REXGPU_WARN("Vulkan slow-frame waits: {:.1f} ms for the submission thread, {:.1f} ms for "
+                  "device fences per slow frame ({} frames)",
+                  slow.submission_thread_wait_ms / count, slow.device_fence_wait_ms / count, count);
+    }
+#endif
     state.report.Taken();
   }
   if (state.summary.OnFrame(frame, t)) {
@@ -8486,7 +8490,9 @@ void main() {
   uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*65535u*256u;
   uint offset=i*4u;
   if(offset>=byteCount) return;
-  if (fastCopy == 2u) {
+)glsl"
+#if REX_PLATFORM_MAC
+R"glsl(  if (fastCopy == 2u) {
     // A source quad of four 32-bit pixels expands into four destination quads.
     // Of the 16 output word indices, bit 3 selects the source pixel pair and
     // bit 1 selects the pixel within the pair. Bits 4+ select the source quad.
@@ -8494,7 +8500,9 @@ void main() {
     dst[(destOffset >> 2u) + i] = src[(sourceOffset >> 2u) + sourceWord];
     return;
   }
-  // Preserve the packed-word optimization only where the quad mapping keeps
+)glsl"
+#endif
+R"glsl(  // Preserve the packed-word optimization only where the quad mapping keeps
   // all four bytes together. Sub-word pixels and wide endian modes use bytes.
   if (fastCopy != 0u && pixelBytes >= 4u && endianMask < 4u &&
       (sourceOffset & 3u) == 0u) {
@@ -9768,7 +9776,11 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
   if (submission_thread_) {
     // Only the fences of submissions the thread has submitted can be waited for.
     if (await_submission > submission_completed_) {
+#if REX_PLATFORM_MAC
       fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().submission_thread_wait_ms);
+#else
+      fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().gpu_wait_ms);
+#endif
       AwaitSubmissionThread(await_submission);
     }
     if (submission_thread_failed_.load(std::memory_order_acquire)) {
@@ -9794,7 +9806,11 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // order."
     VkResult wait_result;
     {
+#if REX_PLATFORM_MAC
       fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().device_fence_wait_ms);
+#else
+      fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().gpu_wait_ms);
+#endif
       wait_result =
           dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
                               submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);

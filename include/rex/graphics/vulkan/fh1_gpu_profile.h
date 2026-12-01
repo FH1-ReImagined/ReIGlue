@@ -39,9 +39,11 @@ class Fh1GpuProfile {
     kReadback,       // resolves and memexports copied back to the CPU
     kSwap,           // the swap: gamma, the front buffer copy, the HUD masks
     kEffects,        // FH1 additions: ambient occlusion, SMAA, DLSS / FSR 3
+#if REX_PLATFORM_MAC
     kQueryOverflow,  // mixed zones after a submission fills its timestamp pool
     kResolveMirror2x,
     kResolveMirrorOther,
+#endif
     kFixedCount,
   };
   static constexpr uint16_t kFirstDrawZone = 32;
