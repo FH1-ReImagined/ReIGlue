@@ -344,8 +344,10 @@ class VulkanPipelineCache {
 
   // Description that can be passed from the command processor thread to the
   // creation threads, with everything needed from caches pre-looked-up.
+  enum class CreationSource : uint8_t { kNormal, kLookahead, kMoltenVKFirstUse };
   struct PipelineCreationArguments {
     uint8_t priority = 0;
+    CreationSource source = CreationSource::kNormal;
     std::pair<const PipelineDescription, Pipeline>* pipeline = nullptr;
     const PipelineLayoutProvider* pipeline_layout = nullptr;
     // Guest shader translation (VS or TES depending on host vertex type).

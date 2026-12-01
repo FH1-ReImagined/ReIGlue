@@ -68,6 +68,11 @@ REXCVAR_DEFINE_INT32(
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(vulkan_moltenvk_async_first_use, true, "GPU/Vulkan",
+                    "Queue a new asynchronous MoltenVK pipeline directly on its creation thread")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -1920,21 +1925,29 @@ bool VulkanPipelineCache::ConfigurePipeline(
   bool queued_async_creation = false;
   if (use_async) {
     creation_arguments_real.priority = async_priority;
-    PipelineCreationArguments creation_arguments_placeholder;
-    if (TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
-                                                      creation_arguments_placeholder, true)) {
-      pipeline.second.is_placeholder.store(true, std::memory_order_release);
-      if (EnsurePipelineCreated(creation_arguments_placeholder, placeholder_pixel_shader_)) {
-        {
-          std::lock_guard<std::mutex> lock(creation_request_lock_);
-          creation_queue_.push(creation_arguments_real);
-        }
-        creation_request_cond_.notify_one();
-        queued_async_creation = true;
-      } else {
-        pipeline.second.is_placeholder.store(false, std::memory_order_release);
-      }
+    // Async draws use the pending flag to hold/skip until the real pipeline exists.
+    // Compiling a dummy Metal pipeline here only delays the worker that can finish the draw.
+    const bool direct_to_worker = pipeline_handle_out &&
+        command_processor_.GetVulkanDevice()->properties().driverID == VK_DRIVER_ID_MOLTENVK &&
+        REXCVAR_GET(vulkan_moltenvk_async_first_use);
+    if (direct_to_worker) {
+      creation_arguments_real.source = CreationSource::kMoltenVKFirstUse;
     }
+    queued_async_creation = fh1_pipeline_lookahead::QueueFirstUsePipeline(
+        pipeline.second.is_placeholder, !direct_to_worker,
+        [&]() {
+          PipelineCreationArguments placeholder;
+          return TryGetPipelineCreationArgumentsForDescription(description, &pipeline, placeholder,
+                                                               true) &&
+                 EnsurePipelineCreated(placeholder, placeholder_pixel_shader_);
+        },
+        [&]() {
+          {
+            std::lock_guard<std::mutex> lock(creation_request_lock_);
+            creation_queue_.push(creation_arguments_real);
+          }
+          creation_request_cond_.notify_one();
+        });
   }
 
   if (!queued_async_creation && !EnsurePipelineCreated(creation_arguments_real)) {
@@ -1968,7 +1981,8 @@ bool VulkanPipelineCache::ConfigurePipeline(
   if (pipeline_handle_out) {
     *pipeline_handle_out = &pipeline.second;
   }
-  return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
+  return creation_arguments_real.source == CreationSource::kMoltenVKFirstUse ||
+         (pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr);
 }
 
 bool VulkanPipelineCache::IsCreatingPipelines() const {
@@ -2022,6 +2036,7 @@ VulkanPipelineCache::AheadResult VulkanPipelineCache::QueuePipelineAhead(
   // waits); the creation thread clears the mark when it is done.
   pipeline.second.is_placeholder.store(true, std::memory_order_release);
   pipeline.second.fh1_ahead = true;
+  creation_arguments.source = CreationSource::kLookahead;
   {
     std::lock_guard<std::mutex> lock(creation_request_lock_);
     creation_queue_.push(creation_arguments);
@@ -2093,11 +2108,13 @@ void VulkanPipelineCache::GetPipelineAndLayoutByHandle(
     return;
   }
   const auto* pipeline = reinterpret_cast<const Pipeline*>(handle);
-  pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
-  pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
+  // The worker releases this flag after publishing both real handles. Reading it last
+  // could combine the old null handle with a newly observed ready flag.
   if (is_placeholder_out) {
     *is_placeholder_out = pipeline->is_placeholder.load(std::memory_order_acquire);
   }
+  pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
+  pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
 }
 
 bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& translator,
@@ -4739,10 +4756,14 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     const auto create_start = std::chrono::steady_clock::now();
     CreatePipelineWithDriverCache(description, pipeline_create_info, pipeline, create_result);
     // FH1 (#614): each real pipeline's driver time, whichever thread built it (frame cost CSV).
-    fh1_frame_cost::GetBackground().AddPipeline(uint64_t(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
-                                                              create_start)
-            .count()));
+    const auto driver_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - create_start).count();
+    fh1_frame_cost::GetBackground().AddPipeline(uint64_t(driver_us));
+    if (creation_arguments.source == CreationSource::kMoltenVKFirstUse && driver_us >= 30000) {
+      REXGPU_INFO("MoltenVK first-use pipeline {:016X} (VS {:016X}, PS {:016X}): {:.1f} ms",
+                  description.GetHash(), description.vertex_shader_hash, description.pixel_shader_hash,
+                  driver_us * 0.001);
+    }
   }
   if (create_result != VK_SUCCESS) {
     uint64_t ps_hash = creation_arguments.pixel_shader
@@ -4761,16 +4782,16 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   }
   bool was_placeholder =
       creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
-  VkPipeline old_pipeline =
-      creation_arguments.pipeline->second.pipeline.exchange(pipeline, std::memory_order_acq_rel);
   creation_arguments.pipeline->second.pipeline_layout.store(creation_arguments.pipeline_layout,
                                                             std::memory_order_release);
+  VkPipeline old_pipeline =
+      creation_arguments.pipeline->second.pipeline.exchange(pipeline, std::memory_order_acq_rel);
   // FH1 (#378): the log's pipeline summary (fh1_pipeline_lookahead.h).
   if (creating_placeholder) {
     fh1_pipeline_lookahead::stats.placeholders.fetch_add(1, std::memory_order_relaxed);
   } else {
     fh1_pipeline_lookahead::stats.created.fetch_add(1, std::memory_order_relaxed);
-    if (was_placeholder && old_pipeline == VK_NULL_HANDLE) {
+    if (creation_arguments.source == CreationSource::kLookahead) {
       fh1_pipeline_lookahead::stats.created_ahead.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -4821,7 +4842,9 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
                                                            std::memory_order_release);
         // FH1 (#378): one started ahead (no placeholder) is not being built any more.
         if (has_placeholder) {
-          fh1_pipeline_lookahead::stats.failed_ahead.fetch_add(1, std::memory_order_relaxed);
+          if (creation_arguments.source == CreationSource::kLookahead) {
+            fh1_pipeline_lookahead::stats.failed_ahead.fetch_add(1, std::memory_order_relaxed);
+          }
           creation_arguments.pipeline->second.is_placeholder.store(false,
                                                                    std::memory_order_release);
         }
@@ -4859,7 +4882,9 @@ void VulkanPipelineCache::CreateQueuedPipelinesOnProcessorThread() {
         creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE,
                                                            std::memory_order_release);
         if (has_placeholder) {  // FH1 (#378): as in CreationThread
-          fh1_pipeline_lookahead::stats.failed_ahead.fetch_add(1, std::memory_order_relaxed);
+          if (creation_arguments.source == CreationSource::kLookahead) {
+            fh1_pipeline_lookahead::stats.failed_ahead.fetch_add(1, std::memory_order_relaxed);
+          }
           creation_arguments.pipeline->second.is_placeholder.store(false,
                                                                    std::memory_order_release);
         }
