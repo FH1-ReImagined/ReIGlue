@@ -43,6 +43,7 @@
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline_util.h>
 #include <rex/graphics/pipeline_store_file.h>
+#include <rex/graphics/shader_store_file.h>
 #include <rex/graphics/pipeline_prebuild_file.h>
 #include <rex/graphics/pipeline/shader/spirv_builder.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
@@ -1000,54 +1001,23 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   }
   ++shader_storage_index_;
   shader_storage_file_flush_needed_ = false;
-  struct {
-    uint32_t magic;
-    uint32_t version_swapped;
-  } shader_storage_file_header;
-  // 'XESH'.
-  const uint32_t shader_storage_magic = 0x48534558;
-  if (fread(&shader_storage_file_header, sizeof(shader_storage_file_header), 1,
-            shader_storage_file_) &&
-      shader_storage_file_header.magic == shader_storage_magic &&
-      rex::byte_swap(shader_storage_file_header.version_swapped) == ShaderStoredHeader::kVersion) {
-    uint64_t shader_storage_valid_bytes = sizeof(shader_storage_file_header);
-    // Load shaders written by previous runs until the end of the file or until
-    // a corrupted one is detected.
-    ShaderStoredHeader shader_header;
-    std::vector<uint32_t> ucode_dwords;
-    ucode_dwords.reserve(0xFFFF);
-    while (true) {
-      if (!fread(&shader_header, sizeof(shader_header), 1, shader_storage_file_)) {
-        break;
-      }
-      size_t ucode_byte_count = shader_header.ucode_dword_count * sizeof(uint32_t);
-      ucode_dwords.resize(shader_header.ucode_dword_count);
-      if (shader_header.ucode_dword_count &&
-          !fread(ucode_dwords.data(), ucode_byte_count, 1, shader_storage_file_)) {
-        break;
-      }
-      uint64_t ucode_data_hash = XXH3_64bits(ucode_dwords.data(), ucode_byte_count);
-      if (shader_header.ucode_data_hash != ucode_data_hash) {
-        // Validation failed.
-        break;
-      }
-      shader_storage_valid_bytes += sizeof(shader_header) + ucode_byte_count;
-      VulkanShader* shader = LoadShader(shader_header.type, ucode_dwords.data(),
-                                        shader_header.ucode_dword_count, ucode_data_hash);
-      if (shader->ucode_storage_index() == shader_storage_index_) {
-        // Appeared twice in this file for some reason - skip.
-        continue;
-      }
-      // Loaded from the current storage - don't write again.
-      shader->set_ucode_storage_index(shader_storage_index_);
-    }
-    rex::filesystem::TruncateStdioFile(shader_storage_file_, shader_storage_valid_bytes);
-  } else {
-    rex::filesystem::TruncateStdioFile(shader_storage_file_, 0);
-    shader_storage_file_header.magic = shader_storage_magic;
-    shader_storage_file_header.version_swapped = rex::byte_swap(ShaderStoredHeader::kVersion);
-    fwrite(&shader_storage_file_header, sizeof(shader_storage_file_header), 1,
-           shader_storage_file_);
+  auto load_record = [&](const ShaderStoredHeader& header, const std::vector<uint32_t>& ucode) {
+    const uint64_t hash = XXH3_64bits(ucode.data(), ucode.size() * sizeof(uint32_t));
+    if (hash != header.ucode_data_hash) return false;
+    VulkanShader* shader = LoadShader(header.type, ucode.data(), header.ucode_dword_count, hash);
+    shader->set_ucode_storage_index(shader_storage_index_);  // already stored, including duplicates
+    return true;
+  };
+  if (!shader_store_file::Prepare<ShaderStoredHeader>(
+          shader_storage_file_, {0x48534558, rex::byte_swap(ShaderStoredHeader::kVersion)},
+          load_record, rex::filesystem::TruncateStdioFile)) {
+    REXGPU_ERROR("Could not read or prepare the guest shader store for appending: {}",
+                 rex::path_to_utf8(shader_storage_file_path));
+    fclose(shader_storage_file_);
+    shader_storage_file_ = nullptr;
+    fclose(pipeline_storage_file_);
+    pipeline_storage_file_ = nullptr;
+    return;
   }
 
   // The shader prebuild: the listed pipelines this device and partition can use, with the
