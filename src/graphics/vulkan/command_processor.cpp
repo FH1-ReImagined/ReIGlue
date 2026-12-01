@@ -117,6 +117,12 @@ REXCVAR_DEFINE_BOOL(gpu_device_lost_setup_breadcrumbs, false, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(fh1_fast_resolve_copy, true, "GPU/Vulkan",
     "Use bit-exact whole-word FH1 cross-scale resolve copies")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+#if REX_PLATFORM_MAC
+REXCVAR_DEFINE_BOOL(fh1_macos_2x_resolve_copy, true, "GPU/Vulkan",
+    "Use direct word addressing for aligned 32-bpp 1x to 2x scene/HUD copies")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload)
+    .debug_only();
+#endif
 REXCVAR_DEFINE_BOOL(fh1_scene_720p_native_hud, false, "GPU/Vulkan",
                     "Experimental FH1: 720p world with a separate native 1440p HUD")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -8480,6 +8486,14 @@ void main() {
   uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*65535u*256u;
   uint offset=i*4u;
   if(offset>=byteCount) return;
+  if (fastCopy == 2u) {
+    // A source quad of four 32-bit pixels expands into four destination quads.
+    // Of the 16 output word indices, bit 3 selects the source pixel pair and
+    // bit 1 selects the pixel within the pair. Bits 4+ select the source quad.
+    uint sourceWord = ((i >> 2u) & ~1u) | ((i >> 1u) & 1u);
+    dst[(destOffset >> 2u) + i] = src[(sourceOffset >> 2u) + sourceWord];
+    return;
+  }
   // Preserve the packed-word optimization only where the quad mapping keeps
   // all four bytes together. Sub-word pixels and wide endian modes use bytes.
   if (fastCopy != 0u && pixelBytes >= 4u && endianMask < 4u &&
@@ -8519,9 +8533,17 @@ void main() {
   static constexpr uint32_t endian_masks[] = {0, 1, 3, 2, 7, 15};
   const uint32_t endian = uint32_t(dest_info.copy_dest_endian);
   if (endian >= std::size(endian_masks)) return false;
+  uint32_t copy_mode = uint32_t(REXCVAR_GET(fh1_fast_resolve_copy));
+#if REX_PLATFORM_MAC
+  const bool rgba32_2x = source_scale == 1 && destination_scale == 2 && pixel_bytes == 4 &&
+                         endian_masks[endian] < 4 && ((source_start | dest_start | dest_length) & 3) == 0;
+  if (copy_mode && rgba32_2x && REXCVAR_GET(fh1_macos_2x_resolve_copy)) {
+    copy_mode = 2;
+  }
+#endif
   const uint32_t constants[] = {source_scale,destination_scale,pixel_bytes,uint32_t(dest_length),
       uint32_t(source_start-source_base),uint32_t(dest_start-dest_base),
-      uint32_t(REXCVAR_GET(fh1_fast_resolve_copy)),endian_masks[endian]};
+      copy_mode,endian_masks[endian]};
   deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fh1_resolve_layout_,0,1,&set,0,nullptr);
   deferred_command_buffer_.CmdVkPushConstants(fh1_resolve_layout_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(constants),constants);
   const uint32_t groups = uint32_t((dest_length+1023)/1024);
