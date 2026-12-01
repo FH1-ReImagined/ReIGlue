@@ -508,6 +508,7 @@ class VulkanPipelineCache {
   std::atomic<uint32_t> driver_cache_reused_{0};
   std::atomic<uint32_t> driver_cache_compiled_{0};
   std::atomic<uint32_t> driver_cache_rebuilt_{0};
+  std::atomic<uint32_t> driver_cache_unchanged_libraries_{0};
   void CreationThread(size_t thread_index);
   void CreateQueuedPipelinesOnProcessorThread();
   void ProcessDeferredPipelineDestructions(bool force_all);

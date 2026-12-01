@@ -482,6 +482,7 @@ void VulkanPipelineCache::DestroyDriverPipelineCache() {
   driver_cache_reused_ = 0;
   driver_cache_compiled_ = 0;
   driver_cache_rebuilt_ = 0;
+  driver_cache_unchanged_libraries_ = 0;
 }
 
 void VulkanPipelineCache::InitializeDriverPipelineCache(const std::filesystem::path& root,
@@ -659,21 +660,26 @@ void VulkanPipelineCache::CreatePipelineWithDriverCache(
     }
     return;
   }
-  // Without a seeded cache the data is that of this pipeline alone. A reported miss means
-  // the cache now holds the unused entry besides the new pipeline. Without a report, the
-  // data tells.
-  driver_cache_file::Outcome outcome = driver_cache_file::Outcome::kStored;
-  if (seeded) {
-    outcome = reported ? driver_cache_file::Outcome::kStale
-                       : driver_cache_file::Classify(&seed, data);
-  }
+  // MoltenVK caches shader libraries. Its overall feedback can report a pipeline miss
+  // even when the serialized library cache is unchanged. Inspect its payload just as
+  // we do for drivers without feedback, keeping the usual stale growth limit.
+  using driver_cache_file::CacheContents;
+  const CacheContents contents = vulkan_device->properties().driverID == VK_DRIVER_ID_MOLTENVK
+                                     ? CacheContents::kShaderLibraries
+                                     : CacheContents::kCompletePipelines;
+  const auto outcome = driver_cache_file::Classify(seeded ? &seed : nullptr, data, reported, contents);
   driver_cache_file::Entry entry;
   bool changed = true;
   switch (outcome) {
     case driver_cache_file::Outcome::kReused:
       entry = seed;
       changed = false;
-      ++driver_cache_reused_;
+      if (reported) {
+        ++driver_cache_compiled_;
+        ++driver_cache_unchanged_libraries_;
+      } else {
+        ++driver_cache_reused_;
+      }
       break;
     case driver_cache_file::Outcome::kStored: {
       const size_t fresh_size = seeded ? seed.fresh_size : data.size();
@@ -784,6 +790,9 @@ void VulkanPipelineCache::LogDriverPipelineCacheUse() {
               "compiled ({} stale entries rebuilt)",
               driver_cache_reused_.load(), driver_cache_compiled_.load(),
               driver_cache_rebuilt_.load());
+  if (uint32_t unchanged = driver_cache_unchanged_libraries_.load()) {
+    REXGPU_INFO("MoltenVK: {} compiled pipelines retained unchanged shader library caches", unchanged);
+  }
 }
 
 void VulkanPipelineCache::SaveDriverPipelineCache() {
