@@ -78,8 +78,28 @@ jobs:
           tools="$RUNNER_TEMP/ppc-tools"
           mkdir -p "$root" "$tools"
           cd "$RUNNER_TEMP"
-          curl -fsSLO http://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.39-0ubuntu8_amd64.deb
-          curl -fsSLO http://archive.ubuntu.com/ubuntu/pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2_amd64.deb
+          # archive.ubuntu.com resets connections from the arm64 runners now and then: try the
+          # runners' own mirror first, then the archive, then Launchpad; the checksums below
+          # still decide whether the file is the right one.
+          fetch_deb() {
+            pool="$1"; name="$2"
+            for url in \
+              "http://azure.archive.ubuntu.com/ubuntu/pool/main/$pool/$name" \
+              "http://archive.ubuntu.com/ubuntu/pool/main/$pool/$name" \
+              "https://launchpad.net/ubuntu/+archive/primary/+files/$name"; do
+              if curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 \
+                   --connect-timeout 15 --max-time 120 -o "$name" "$url"; then
+                echo "$name: downloaded from $url"
+                return 0
+              fi
+              echo "$name: $url failed, trying the next address"
+              rm -f "$name"
+            done
+            echo "$name: no address worked" >&2
+            return 1
+          }
+          fetch_deb g/glibc libc6_2.39-0ubuntu8_amd64.deb
+          fetch_deb z/zlib zlib1g_1.3.dfsg-3.1ubuntu2_amd64.deb
           sha256sum -c <<'EOF'
           af36c7ac770770fe3d3c10e85d6bc538e76e57570ba7db7d397fb9f654783ef3  libc6_2.39-0ubuntu8_amd64.deb
           0b93d16d7498f092fa3070fbbad28cdbc6b3d640f1a7681b96fc37f20d1219f1  zlib1g_1.3.dfsg-3.1ubuntu2_amd64.deb
