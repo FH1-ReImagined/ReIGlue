@@ -6,8 +6,8 @@
 //
 // Test only for now (FORZA_TEST_SCENE_SURFACE=2|4, with the game's one-pass scene,
 // scene_msaa=off): the game sends no marks yet, so the backend finds the scene by the pattern of
-// its first draw and ends it after its clearing colour resolve. With the variable unset nothing
-// here runs.
+// its first draws (the clear-view pair, once per session; Scope) and ends it after its clearing
+// colour resolve. With the variable unset nothing here runs.
 //
 // The one-pass scene (measured): a 1280x720 1x surface, colour at EDRAM tile 0 in 7e3 (guest
 // formats 3 and 12, one storage format), depth at tile 720 in D24FS8. Its first two draws are two
@@ -148,10 +148,18 @@ struct Route {
 // The scope of the test switch: opened at the frame's first clear-view draw on the scene's bases,
 // Resolved at the scene's clearing colour resolve, ended by the first draw after it, never
 // reopened before the swap.
+//
+// Armed once per session: the scene's own pattern is two clear views in a row, and the game's
+// first use of these bases at start-up is not the scene (measured: one clear view, then a
+// 320x192 render whose clearing colour resolve covers only 320x192, colour only, then a mip
+// chain on the 1x surface). Until the pair has been seen, a clear view stays stock and the
+// scope opens at a second one right after it (it clears the image as the first would have);
+// after that the scope opens at the first clear view of each frame.
 class Scope {
  public:
   State state() const { return state_; }
   bool active() const { return state_ == State::kActive; }
+  bool armed() const { return armed_; }
 
   Route OnDraw(const DrawFields& f) {
     Route route;
@@ -169,8 +177,16 @@ class Scope {
         return route;
       case State::kIdle:
         if (!IsClearViewDraw(f)) {
+          pending_clear_view_ = false;
           return route;
         }
+        if (!armed_ && !pending_clear_view_) {
+          // Not armed yet: this clear view goes to the stock path, the next draw decides.
+          pending_clear_view_ = true;
+          return route;
+        }
+        pending_clear_view_ = false;
+        armed_ = true;
         state_ = State::kActive;
         route.opened = true;
         break;
@@ -211,11 +227,14 @@ class Scope {
   bool OnSwap() {
     const bool open = state_ == State::kActive;
     state_ = State::kIdle;
+    pending_clear_view_ = false;
     return open;
   }
 
  private:
   State state_ = State::kIdle;
+  bool armed_ = false;               // the scene's clear-view pair seen once
+  bool pending_clear_view_ = false;  // not armed: the last draw was a stock clear view
 };
 
 // The scene's clearing colour resolve ends it: the hand-off first (the scene's 1x targets made if

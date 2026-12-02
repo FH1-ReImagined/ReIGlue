@@ -58,6 +58,17 @@ DrawFields NoTarget() {
   return f;
 }
 
+// A scope past the session's first scene (armed): the clear-view pair, its clearing colour
+// resolve, the swap.
+Scope ArmedScope() {
+  Scope scope;
+  scope.OnDraw(ClearView());
+  assert(scope.OnDraw(ClearView()).opened);
+  scope.OnClearingColorResolve();
+  assert(!scope.OnSwap() && scope.armed());
+  return scope;
+}
+
 void TestClassify() {
   assert(Classify(SceneDraw()) == Binding::kSignature);
   assert(Classify(ClearView()) == Binding::kClearView);
@@ -113,7 +124,7 @@ void TestClassify() {
 }
 
 void TestScope() {
-  Scope scope;
+  Scope scope = ArmedScope();
   // Before the scene: shadow maps, pre-pass (1x at tile 0), the tiled layout: nothing happens.
   DrawFields prepass = SceneDraw();
   prepass.depth_base = 0;
@@ -188,7 +199,7 @@ void TestScope() {
 
 // The rules the scope test above leaves open.
 void TestScopeEdges() {
-  Scope scope;
+  Scope scope = ArmedScope();
   // In Idle only the clear itself opens the scope, not any draw with the clear view's binding.
   DrawFields f = ClearView();
   f.z_function = 3;  // LEQUAL
@@ -225,10 +236,73 @@ void TestScopeEdges() {
   assert(scope.state() == State::kIdle);
 }
 
+// The session's start-up order (the hook runs before the arming: one ss_f_resolved_draw in the
+// first scoped frame of every run). The game's first use of the scene's bases is one clear view,
+// a 320x192 render on the 1x surface, its clearing colour resolve (320x192, colour only), then a
+// mip chain on the 1x surface: not the scene. It stays stock; the scene's clear-view pair arms the
+// scope.
+void TestStartUpOrder() {
+  Scope scope;
+  assert(!scope.armed() && scope.state() == State::kIdle);
+  DrawFields small = SceneDraw();  // the 320x192 render and the mip chain: 1x surface, no depth
+  small.z_enable = false;
+  small.z_write = false;
+  small.primitive_type = kPrimitiveRectangleList;
+  small.window_space_xy = true;
+  Route r = scope.OnDraw(ClearView());
+  assert(!r.opened && !r.routed && r.fault == Fault::kNone && scope.state() == State::kIdle);
+  r = scope.OnDraw(small);
+  assert(!r.routed && r.fault == Fault::kNone && scope.state() == State::kIdle);
+  assert(!scope.TakesResolve(small, false, 0));  // its resolve is stock
+  scope.OnClearingColorResolve();
+  assert(scope.state() == State::kIdle);
+  for (int i = 0; i < 8; ++i) {
+    r = scope.OnDraw(small);
+    assert(!r.routed && r.fault == Fault::kNone);
+  }
+  // Another single clear view in the frame does not arm it either.
+  assert(!scope.OnDraw(ClearView()).routed);
+  assert(!scope.OnDraw(small).routed && !scope.armed());
+  assert(!scope.OnSwap());
+  // A clear view at a frame's end and one at the next frame's start are not the pair.
+  scope.OnDraw(ClearView());
+  assert(!scope.OnSwap());
+  r = scope.OnDraw(ClearView());
+  assert(!r.opened && !r.routed && !scope.armed());
+  assert(!scope.OnDraw(small).routed);
+  assert(!scope.OnSwap());
+
+  // The first scene: its first clear view is stock, the second opens the scope.
+  r = scope.OnDraw(ClearView());
+  assert(!r.opened && !r.routed);
+  r = scope.OnDraw(ClearView());
+  assert(r.opened && r.routed && r.clear_view && scope.armed() && scope.active());
+  assert(scope.OnDraw(SceneDraw()).routed);
+  assert(scope.TakesResolve(SceneDraw(), true, 4) && scope.TakesResolve(SceneDraw(), false, 0));
+  assert(EndAtClearingColorResolve(scope, [] { return true; }));
+  r = scope.OnDraw(NoTarget());
+  assert(r.fault == Fault::kNone && scope.state() == State::kDone);
+  assert(!scope.OnSwap());
+  // Armed: every later frame opens at its first clear view; Abort and the swap keep it armed.
+  r = scope.OnDraw(ClearView());
+  assert(r.opened && r.routed);
+  assert(scope.OnDraw(ClearView()).routed);
+  scope.Abort();
+  assert(!scope.OnSwap() && scope.armed());
+  assert(scope.OnDraw(ClearView()).opened);
+  assert(scope.OnSwap());
+  // Once armed, the start-up order is counted as before (the counter keeps its meaning).
+  assert(scope.OnDraw(ClearView()).opened);
+  assert(scope.OnDraw(small).routed);
+  scope.OnClearingColorResolve();
+  assert(scope.OnDraw(small).fault == Fault::kResolvedSignatureDraw);
+  assert(!scope.OnSwap());
+}
+
 // The clearing colour resolve's hand-off (ReIGlue#89 review): the scope is Resolved only after a
 // hand-off that completed; a 1x target that could not be made fails the resolve and keeps it open.
 void TestHandOffFailure() {
-  Scope scope;
+  Scope scope = ArmedScope();
   scope.OnDraw(ClearView());
   scope.OnDraw(SceneDraw());
   int calls = 0;
@@ -344,6 +418,7 @@ int main() {
   TestClassify();
   TestScope();
   TestScopeEdges();
+  TestStartUpOrder();
   TestHandOffFailure();
   TestBands();
   TestPassCause();
