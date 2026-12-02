@@ -82,8 +82,8 @@ void Dump() {
   CHECK(d.armed());
   CHECK(d.Wants(0x1DAC5000u));
   CHECK(!d.Wants(0x1C4E1000u));
-  CHECK(d.Copied());
-  CHECK(!d.Copied());  // the frame's second resolve to the address goes over the first
+  d.Copied();
+  d.Copied();  // the frame's second resolve to the address: each gets its own file
   CHECK(d.Swap(false) == Action::kWrite);
   CHECK(!d.armed() && !d.Wants(0x1DAC5000u));
   CHECK(d.Swap(false) == Action::kNone);
@@ -92,7 +92,7 @@ void Dump() {
   CHECK(d.Swap(false) == Action::kWriteNothingResolved);
   // A trigger at the swap that ends an armed frame arms the next one too.
   CHECK(d.Swap(true) == Action::kNone);
-  CHECK(d.Copied());
+  d.Copied();
   CHECK(d.Swap(true) == Action::kWrite);
   CHECK(d.armed());
   CHECK(d.Swap(false) == Action::kWriteNothingResolved);
@@ -119,9 +119,11 @@ void Place() {
 }
 
 void Files() {
-  CHECK(ta::DumpStem(0x1DAC5000u, 4252) == "forza_resolve_1DAC5000_f4252");
+  CHECK(ta::DumpStem(0x1DAC5000u, 4252, 1) == "forza_resolve_1DAC5000_f4252_1");
   ta::DumpInfo i;
   i.frame = 4252;
+  i.index = 1;
+  i.window_offset = 0x7F000000u;
   i.address = 0x1DAC5000u;
   i.written_address = 0x1DAC5000u;
   i.written_length = 3686400;
@@ -130,7 +132,8 @@ void Files() {
   i.dest_pitch = 0x02D00500u;
   i.resolves = 2;
   const std::string j = ta::DumpJson(i);
-  CHECK(j.find("\"frame\": 4252,") != std::string::npos);
+  CHECK(j.find("\"frame\": 4252, \"index\": 1,") != std::string::npos);
+  CHECK(j.find("\"window_offset\": \"7F000000\"") != std::string::npos);
   CHECK(j.find("\"address\": \"1DAC5000\"") != std::string::npos);
   CHECK(j.find("\"written_length\": 3686400,") != std::string::npos);
   CHECK(j.find("\"source\": \"depth\"") != std::string::npos);

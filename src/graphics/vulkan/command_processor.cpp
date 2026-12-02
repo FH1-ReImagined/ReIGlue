@@ -8411,8 +8411,9 @@ struct VulkanCommandProcessor::Fh1TestAids {
   std::unique_ptr<fh1_test_aids::ResolveDump> dump;
   std::string dir;
   std::string trigger;
-  fh1_test_aids::DumpInfo info;
-  std::vector<uint8_t> data;
+  // The armed frame's resolves to the address, in order: what each wrote, placed from the address.
+  std::vector<std::pair<fh1_test_aids::DumpInfo, std::vector<uint8_t>>> copies;
+  uint32_t resolves = 0;
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
   void* mapping = nullptr;
@@ -8459,8 +8460,8 @@ void VulkanCommandProcessor::Fh1TestAidsSetup() {
   }
   if (dump) {
     REXGPU_WARN(
-        "FORZA_TEST_DUMP_RESOLVE={:08X}: TEST SWITCH ON, never for play: when {} appears, the last "
-        "resolve to {:08X} of the next frame is written to {}/forza_resolve_{:08X}_f<frame>.bin "
+        "FORZA_TEST_DUMP_RESOLVE={:08X}: TEST SWITCH ON, never for play: when {} appears, each "
+        "resolve to {:08X} of the next frame is written to {}/forza_resolve_{:08X}_f<frame>_<n>.bin "
         "(+ .json)",
         address, aids->trigger, address, aids->dir, address);
   }
@@ -8490,15 +8491,15 @@ bool VulkanCommandProcessor::Fh1TestAidsDropResolve() {
 }
 
 // FORZA_TEST_DUMP_RESOLVE: what a resolve to the address in an armed frame wrote is copied back
-// now, into its place in the dump (the recorder waits for the GPU; test only). The submission is
-// left open, as the resolve found it.
+// now (the recorder waits for the GPU; test only), placed from the address, for its own file. The
+// submission is left open, as the resolve found it.
 void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
                                                  uint32_t written_length) {
   Fh1TestAids& a = *fh1_test_aids_;
   if (!a.dump || !written_length) return;
   const RegisterFile& regs = *register_file_;
   if (!a.dump->Wants(regs.values[XE_GPU_REG_RB_COPY_DEST_BASE])) return;
-  ++a.info.resolves;
+  ++a.resolves;
   uint32_t source_skip, offset, length;
   if (!fh1_test_aids::DumpPlace(a.dump->address(), written_address, written_length, &source_skip,
                                 &offset, &length)) {
@@ -8547,18 +8548,19 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
     range.memory = a.memory;
     range.size = VK_WHOLE_SIZE;
     dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
-    if (a.data.size() < size_t(offset) + length) a.data.resize(size_t(offset) + length);
-    std::memcpy(a.data.data() + offset, a.mapping, length);
-    const uint32_t first = a.dump->Copied() ? a.dump->address() + offset
-                                            : std::min(a.info.written_address,
-                                                       a.dump->address() + offset);
-    a.info.frame = frame_current_;
-    a.info.address = regs.values[XE_GPU_REG_RB_COPY_DEST_BASE];
-    a.info.written_address = first;
-    a.info.written_length = a.dump->address() + uint32_t(a.data.size()) - first;
-    a.info.copy_control = regs.values[XE_GPU_REG_RB_COPY_CONTROL];
-    a.info.dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
-    a.info.dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
+    auto& [info, data] = a.copies.emplace_back();
+    data.assign(size_t(offset) + length, 0);
+    std::memcpy(data.data() + offset, a.mapping, length);
+    info.frame = frame_current_;
+    info.index = a.resolves - 1;
+    info.address = a.dump->address();
+    info.written_address = a.dump->address() + offset;
+    info.written_length = length;
+    info.copy_control = regs.values[XE_GPU_REG_RB_COPY_CONTROL];
+    info.dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
+    info.dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
+    info.window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+    a.dump->Copied();
   } else {
     REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: the GPU did not finish the copy");
   }
@@ -8573,36 +8575,44 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
     const bool trigger = std::remove(a.trigger.c_str()) == 0;
     const ta::ResolveDump::SwapAction action = a.dump->Swap(trigger);
     if (action == ta::ResolveDump::SwapAction::kWrite) {
-      const std::string stem = a.dir + "/" + ta::DumpStem(a.dump->address(), a.info.frame);
-      bool written = false;
-      if (FILE* f = std::fopen((stem + ".bin.tmp").c_str(), "wb")) {
-        written = std::fwrite(a.data.data(), 1, a.data.size(), f) == a.data.size();
-        written = std::fclose(f) == 0 && written;
-      }
-      if (written) {
-        written = std::rename((stem + ".bin.tmp").c_str(), (stem + ".bin").c_str()) == 0;
-      }
-      if (written) {
-        if (FILE* f = std::fopen((stem + ".json").c_str(), "wb")) {
-          const std::string json = ta::DumpJson(a.info);
-          std::fwrite(json.data(), 1, json.size(), f);
-          std::fclose(f);
+      for (auto& [info, data] : a.copies) {
+        info.resolves = a.resolves;
+        const std::string stem = a.dir + "/" + ta::DumpStem(a.dump->address(), info.frame, info.index);
+        bool written = false;
+        if (FILE* f = std::fopen((stem + ".bin.tmp").c_str(), "wb")) {
+          written = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+          written = std::fclose(f) == 0 && written;
         }
-        ++a.dumps;
-        REXGPU_INFO(
-            "FORZA_TEST_DUMP_RESOLVE: {} bytes from {:08X}, written {:08X} +{} (frame {}, {} "
-            "resolves) -> {}.bin",
-            a.data.size(), a.dump->address(), a.info.written_address, a.info.written_length,
-            a.info.frame, a.info.resolves, stem);
-      } else {
-        REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: cannot write {}.bin", stem);
+        if (written) {
+          // The .json first: a .bin that is there has its .json.
+          if (FILE* f = std::fopen((stem + ".json").c_str(), "wb")) {
+            const std::string json = ta::DumpJson(info);
+            written = std::fwrite(json.data(), 1, json.size(), f) == json.size();
+            written = std::fclose(f) == 0 && written;
+          } else {
+            written = false;
+          }
+        }
+        if (written) {
+          written = std::rename((stem + ".bin.tmp").c_str(), (stem + ".bin").c_str()) == 0;
+        }
+        if (written) {
+          ++a.dumps;
+          REXGPU_INFO(
+              "FORZA_TEST_DUMP_RESOLVE: resolve {} of {} to {:08X} (frame {}, control {:08X}): {:08X} "
+              "+{} -> {}.bin",
+              info.index + 1, a.resolves, info.address, info.frame, info.copy_control,
+              info.written_address, info.written_length, stem);
+        } else {
+          REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: cannot write {}.bin", stem);
+        }
       }
     } else if (action == ta::ResolveDump::SwapAction::kWriteNothingResolved) {
       REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE: no resolve to {:08X} in the frame after the trigger",
                   a.dump->address());
     }
-    a.info = {};
-    a.data.clear();
+    a.copies.clear();
+    a.resolves = 0;
   }
   // A warning every 10 s while a switch is set.
   const int64_t now = Fh1NowMs();

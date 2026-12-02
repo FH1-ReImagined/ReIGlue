@@ -10,13 +10,14 @@
 //
 // FORZA_TEST_DUMP_RESOLVE=<guest address> (hex, e.g. 1DAC5000 = WorldDepth): when the file
 // resolve.trigger appears in FORZA_FRAMEDUMP_DIR (the folder the game's FORZA_SCREENSHOT_TRIGGER
-// captures go to; /tmp when unset), the recorder deletes it, copies what every resolve to that
+// captures go to; /tmp when unset), the recorder deletes it, copies what each resolve to that
 // address in the next frame wrote back from the GPU (waiting for it), and at that frame's swap
-// writes the destination as those resolves left it, from the address to the end of the furthest
-// write (tiled, guest endianness; a tiled scene resolves its depth tile by tile, each write a
-// band, later ones over earlier ones), to forza_resolve_<address>_f<frame>.bin in the same folder,
-// with a .json beside it naming the last resolve's destination registers. Render scale 1 only
-// (the resolve is then in shared memory).
+// writes each to forza_resolve_<address>_f<frame>_<n>.bin in the same folder (n = its order in
+// the frame from 0; the bytes as the resolve left them in guest memory, tiled, guest endianness,
+// from the address to the end of its write, zero before its write), with a .json beside it
+// naming that resolve's registers. A frame can resolve to one address several times: FH1 resolves
+// its pre-pass depth and its scene depth to WorldDepth (1DAC5000), and the post chain resolves a
+// colour target there later. Render scale 1 only (the resolve is then in shared memory).
 //
 // This header is the part without the GPU, for tests/fh1_test_aids_test.cpp.
 #pragma once
@@ -98,8 +99,8 @@ class PhotoLive {
 };
 
 // FORZA_TEST_DUMP_RESOLVE's steps: a trigger seen at a swap arms the next frame; while armed,
-// each resolve to the address is copied (the last one wins); the swap that ends the armed frame
-// writes the copy (if any) and disarms.
+// each resolve to the address is copied; the swap that ends the armed frame writes the copies (if
+// any) and disarms.
 class ResolveDump {
  public:
   explicit ResolveDump(uint32_t address) : address_(address) {}
@@ -108,16 +109,11 @@ class ResolveDump {
 
   // At a resolve: true when it must be copied.
   bool Wants(uint32_t dest_base) const { return armed_ && dest_base == address_; }
-  // A resolve's write was copied; true for the frame's first.
-  bool Copied() {
-    const bool first = !copied_;
-    copied_ = true;
-    return first;
-  }
+  void Copied() { copied_ = true; }
 
   enum class SwapAction { kNone, kWrite, kWriteNothingResolved };
   // At a swap, trigger_seen = the trigger file was there (and was deleted). kWrite: write the
-  // copy; kWriteNothingResolved: the armed frame had no resolve to the address (log it).
+  // copies; kWriteNothingResolved: the armed frame had no resolve to the address (log it).
   SwapAction Swap(bool trigger_seen) {
     SwapAction action = SwapAction::kNone;
     if (armed_) action = copied_ ? SwapAction::kWrite : SwapAction::kWriteNothingResolved;
@@ -132,7 +128,7 @@ class ResolveDump {
   bool copied_ = false;
 };
 
-// Where a resolve's write lands in the dump (which starts at the address): the part of
+// Where a resolve's write lands in its dump (which starts at the address): the part of
 // [written_address, + written_length) at or after the address. False when none of it is.
 inline bool DumpPlace(uint32_t address, uint32_t written_address, uint32_t written_length,
                       uint32_t* source_skip, uint32_t* offset, uint32_t* length) {
@@ -145,39 +141,42 @@ inline bool DumpPlace(uint32_t address, uint32_t written_address, uint32_t writt
   return true;
 }
 
-// What the .json beside a dump says: the last resolve's destination as the guest set it, and the
-// bytes the frame's resolves wrote (the .bin runs from the address to written_end).
+// What the .json beside a dump says: the resolve's registers as the guest set them, and the bytes
+// it wrote (the .bin runs from the address to the end of the write).
 struct DumpInfo {
   uint64_t frame = 0;
+  uint32_t index = 0;            // the resolve's order among the frame's resolves to the address
   uint32_t address = 0;          // RB_COPY_DEST_BASE
-  uint32_t written_address = 0;  // first byte the frame's resolves wrote (at or after address)
-  uint32_t written_length = 0;   // to the end of the furthest write
+  uint32_t written_address = 0;  // first byte it wrote (at or after address)
+  uint32_t written_length = 0;
   uint32_t copy_control = 0;     // RB_COPY_CONTROL (source select: 0-3 colour, 4 depth)
   uint32_t dest_info = 0;        // RB_COPY_DEST_INFO (format, endian, array, slice, number)
   uint32_t dest_pitch = 0;       // RB_COPY_DEST_PITCH (pitch and height in pixels)
+  uint32_t window_offset = 0;    // PA_SC_WINDOW_OFFSET (a tile's resolve)
   uint32_t resolves = 0;         // resolves to the address in the armed frame
 };
 
-inline std::string DumpStem(uint32_t address, uint64_t frame) {
-  char name[64];
-  std::snprintf(name, sizeof(name), "forza_resolve_%08X_f%llu", address,
-                static_cast<unsigned long long>(frame));
+inline std::string DumpStem(uint32_t address, uint64_t frame, uint32_t index) {
+  char name[80];
+  std::snprintf(name, sizeof(name), "forza_resolve_%08X_f%llu_%u", address,
+                static_cast<unsigned long long>(frame), index);
   return name;
 }
 
 inline std::string DumpJson(const DumpInfo& d) {
   const uint32_t source_select = d.copy_control & 7u;
-  char text[640];
+  char text[768];
   std::snprintf(
       text, sizeof(text),
-      "{\"frame\": %llu, \"address\": \"%08X\", \"written_address\": \"%08X\", "
+      "{\"frame\": %llu, \"index\": %u, \"address\": \"%08X\", \"written_address\": \"%08X\", "
       "\"written_length\": %u, \"source\": \"%s\", \"copy_control\": \"%08X\", "
-      "\"dest_info\": \"%08X\", \"dest_pitch\": \"%08X\", \"pitch\": %u, \"height\": %u, "
-      "\"format\": %u, \"endian\": %u, \"resolves_in_frame\": %u}\n",
-      static_cast<unsigned long long>(d.frame), d.address, d.written_address, d.written_length,
-      source_select >= 4 ? "depth" : "color", d.copy_control, d.dest_info, d.dest_pitch,
-      d.dest_pitch & 0x3FFFu, (d.dest_pitch >> 16) & 0x3FFFu, (d.dest_info >> 7) & 0x3Fu,
-      d.dest_info & 7u, d.resolves);
+      "\"dest_info\": \"%08X\", \"dest_pitch\": \"%08X\", \"window_offset\": \"%08X\", "
+      "\"pitch\": %u, \"height\": %u, \"format\": %u, \"endian\": %u, "
+      "\"resolves_in_frame\": %u}\n",
+      static_cast<unsigned long long>(d.frame), d.index, d.address, d.written_address,
+      d.written_length, source_select >= 4 ? "depth" : "color", d.copy_control, d.dest_info,
+      d.dest_pitch, d.window_offset, d.dest_pitch & 0x3FFFu, (d.dest_pitch >> 16) & 0x3FFFu,
+      (d.dest_info >> 7) & 0x3Fu, d.dest_info & 7u, d.resolves);
   return text;
 }
 
