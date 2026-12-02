@@ -197,7 +197,7 @@ void Fh1GpuProfile::Completed(uint64_t completed) {
   }
 }
 
-const char* Fh1GpuProfile::ZoneName(uint16_t zone) const {
+const char* Fh1GpuProfile::LookupZoneName(uint16_t zone) const {
   if (zone < kFixedCount) return kFixedNames[zone];
   if (zone >= kFirstDrawZone && size_t(zone - kFirstDrawZone) < draw_names_.size())
     return draw_names_[zone - kFirstDrawZone].c_str();
@@ -216,7 +216,7 @@ void Fh1GpuProfile::Report() {
     // Kinds: all draws together, then each fixed zone; then the costliest draw zones.
     double draws = 0.0;
     for (uint16_t z = kFirstDrawZone; z < sums_.size(); ++z) {
-      if (ZoneName(z)[0] != '~') draws += sums_[z].ms;
+      if (LookupZoneName(z)[0] != '~') draws += sums_[z].ms;
     }
     std::string kinds = fmt::format("draws {:.2f}", draws / frames);
     for (uint16_t z = 0; z < kFixedCount && z < sums_.size(); ++z) {
@@ -227,7 +227,7 @@ void Fh1GpuProfile::Report() {
     for (uint16_t z : order) {
       if (z < kFirstDrawZone) continue;
       if (shown++ == 12) break;
-      top += fmt::format("{}[{}] {:.2f} ({:.0f})", top.empty() ? "" : "; ", ZoneName(z),
+      top += fmt::format("{}[{}] {:.2f} ({:.0f})", top.empty() ? "" : "; ", LookupZoneName(z),
                          sums_[z].ms / frames, double(sums_[z].intervals) / frames);
     }
     REXGPU_INFO(
@@ -238,7 +238,7 @@ void Fh1GpuProfile::Report() {
     if (file_) {
       const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
       for (uint16_t z : order) {
-        std::string name = ZoneName(z);
+        std::string name = LookupZoneName(z);
         std::replace(name.begin(), name.end(), ',', ' ');
         std::fprintf(file_, "%u,%.1f,%" PRIu64 ",%.3f,%s,%.4f,%.2f\n", window_, t, frames_,
                      busy_ms_ / frames, name.c_str(), sums_[z].ms / frames,
