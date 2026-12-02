@@ -9,10 +9,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [win-amd64]
+        platform: [linux-amd64, win-amd64]
     uses: ./.github/workflows/_build-platform.yaml
     with:
       platform: ${{ matrix.platform }}
-      ref: d66e2bf870c66bfa5e10b9e8fe07c25330c1d16c
+      ref: ${{ github.sha }}
       publish_mode: artifact
       artifact_name: sdk87-${{ matrix.platform }}
