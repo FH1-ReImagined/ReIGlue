@@ -10,11 +10,13 @@
 //
 // FORZA_TEST_DUMP_RESOLVE=<guest address> (hex, e.g. 1DAC5000 = WorldDepth): when the file
 // resolve.trigger appears in FORZA_FRAMEDUMP_DIR (the folder the game's FORZA_SCREENSHOT_TRIGGER
-// captures go to; /tmp when unset), the recorder deletes it, copies every resolve to that address
-// in the next frame back from the GPU (waiting for it), and at that frame's swap writes the last
-// one, the bytes as the resolve left them in guest memory (tiled, guest endianness), to
-// forza_resolve_<address>_f<frame>.bin in the same folder, with a .json beside it naming the
-// resolve's destination registers. Render scale 1 only (the resolve is then in shared memory).
+// captures go to; /tmp when unset), the recorder deletes it, copies what every resolve to that
+// address in the next frame wrote back from the GPU (waiting for it), and at that frame's swap
+// writes the destination as those resolves left it, from the address to the end of the furthest
+// write (tiled, guest endianness; a tiled scene resolves its depth tile by tile, each write a
+// band, later ones over earlier ones), to forza_resolve_<address>_f<frame>.bin in the same folder,
+// with a .json beside it naming the last resolve's destination registers. Render scale 1 only
+// (the resolve is then in shared memory).
 //
 // This header is the part without the GPU, for tests/fh1_test_aids_test.cpp.
 #pragma once
@@ -106,7 +108,12 @@ class ResolveDump {
 
   // At a resolve: true when it must be copied.
   bool Wants(uint32_t dest_base) const { return armed_ && dest_base == address_; }
-  void Copied() { copied_ = true; }
+  // A resolve's write was copied; true for the frame's first.
+  bool Copied() {
+    const bool first = !copied_;
+    copied_ = true;
+    return first;
+  }
 
   enum class SwapAction { kNone, kWrite, kWriteNothingResolved };
   // At a swap, trigger_seen = the trigger file was there (and was deleted). kWrite: write the
@@ -125,13 +132,26 @@ class ResolveDump {
   bool copied_ = false;
 };
 
-// What the .json beside a dump says: the resolve's destination as the guest set it, and the
-// range the resolve wrote (the .bin holds exactly that range).
+// Where a resolve's write lands in the dump (which starts at the address): the part of
+// [written_address, + written_length) at or after the address. False when none of it is.
+inline bool DumpPlace(uint32_t address, uint32_t written_address, uint32_t written_length,
+                      uint32_t* source_skip, uint32_t* offset, uint32_t* length) {
+  const uint64_t begin = written_address, end = uint64_t(written_address) + written_length;
+  if (end <= address) return false;
+  const uint64_t from = begin < address ? address : begin;
+  *source_skip = uint32_t(from - begin);
+  *offset = uint32_t(from - address);
+  *length = uint32_t(end - from);
+  return true;
+}
+
+// What the .json beside a dump says: the last resolve's destination as the guest set it, and the
+// bytes the frame's resolves wrote (the .bin runs from the address to written_end).
 struct DumpInfo {
   uint64_t frame = 0;
   uint32_t address = 0;          // RB_COPY_DEST_BASE
-  uint32_t written_address = 0;  // first byte the resolve wrote
-  uint32_t written_length = 0;
+  uint32_t written_address = 0;  // first byte the frame's resolves wrote (at or after address)
+  uint32_t written_length = 0;   // to the end of the furthest write
   uint32_t copy_control = 0;     // RB_COPY_CONTROL (source select: 0-3 colour, 4 depth)
   uint32_t dest_info = 0;        // RB_COPY_DEST_INFO (format, endian, array, slice, number)
   uint32_t dest_pitch = 0;       // RB_COPY_DEST_PITCH (pitch and height in pixels)

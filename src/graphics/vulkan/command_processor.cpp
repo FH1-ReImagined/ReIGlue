@@ -8489,8 +8489,9 @@ bool VulkanCommandProcessor::Fh1TestAidsDropResolve() {
   return a.photo_live && a.live.Resolve();
 }
 
-// FORZA_TEST_DUMP_RESOLVE: a resolve to the address in an armed frame is copied back now (the
-// recorder waits for the GPU; test only). The submission is left open, as the resolve found it.
+// FORZA_TEST_DUMP_RESOLVE: what a resolve to the address in an armed frame wrote is copied back
+// now, into its place in the dump (the recorder waits for the GPU; test only). The submission is
+// left open, as the resolve found it.
 void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
                                                  uint32_t written_length) {
   Fh1TestAids& a = *fh1_test_aids_;
@@ -8498,6 +8499,11 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
   const RegisterFile& regs = *register_file_;
   if (!a.dump->Wants(regs.values[XE_GPU_REG_RB_COPY_DEST_BASE])) return;
   ++a.info.resolves;
+  uint32_t source_skip, offset, length;
+  if (!fh1_test_aids::DumpPlace(a.dump->address(), written_address, written_length, &source_skip,
+                                &offset, &length)) {
+    return;
+  }
   if (texture_cache_->IsDrawResolutionScaled()) {
     if (!a.scaled_logged) {
       REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE: not at render scale 1; nothing is dumped");
@@ -8508,7 +8514,7 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  if (written_length > a.size) {
+  if (length > a.size) {
     // The old buffer's copy was waited for when it was made.
     if (a.mapping) dfn.vkUnmapMemory(device, a.memory);
     a.mapping = nullptr;
@@ -8516,22 +8522,22 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
     ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, a.memory);
     a.size = 0;
     if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
-            vulkan_device, written_length, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            vulkan_device, length, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             ui::vulkan::util::MemoryPurpose::kReadback, a.buffer, a.memory) ||
         dfn.vkMapMemory(device, a.memory, 0, VK_WHOLE_SIZE, 0, &a.mapping) != VK_SUCCESS) {
-      REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: no {} byte readback buffer", written_length);
+      REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: no {} byte readback buffer", length);
       a.mapping = nullptr;
       return;
     }
-    a.size = written_length;
+    a.size = length;
   }
   shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
   SubmitBarriers(true);
   VkBufferCopy region = {};
-  region.srcOffset = written_address;
-  region.size = written_length;
+  region.srcOffset = uint64_t(written_address) + source_skip;
+  region.size = length;
   deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->buffer(), a.buffer, 1, &region);
-  PushBufferMemoryBarrier(a.buffer, 0, written_length, VK_PIPELINE_STAGE_TRANSFER_BIT,
+  PushBufferMemoryBarrier(a.buffer, 0, length, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_ACCESS_HOST_READ_BIT);
   const bool done = AwaitAllQueueOperationsCompletion();
@@ -8541,16 +8547,18 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
     range.memory = a.memory;
     range.size = VK_WHOLE_SIZE;
     dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
-    a.data.assign(static_cast<const uint8_t*>(a.mapping),
-                  static_cast<const uint8_t*>(a.mapping) + written_length);
+    if (a.data.size() < size_t(offset) + length) a.data.resize(size_t(offset) + length);
+    std::memcpy(a.data.data() + offset, a.mapping, length);
+    const uint32_t first = a.dump->Copied() ? a.dump->address() + offset
+                                            : std::min(a.info.written_address,
+                                                       a.dump->address() + offset);
     a.info.frame = frame_current_;
     a.info.address = regs.values[XE_GPU_REG_RB_COPY_DEST_BASE];
-    a.info.written_address = written_address;
-    a.info.written_length = written_length;
+    a.info.written_address = first;
+    a.info.written_length = a.dump->address() + uint32_t(a.data.size()) - first;
     a.info.copy_control = regs.values[XE_GPU_REG_RB_COPY_CONTROL];
     a.info.dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
     a.info.dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
-    a.dump->Copied();
   } else {
     REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: the GPU did not finish the copy");
   }
@@ -8581,8 +8589,11 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
           std::fclose(f);
         }
         ++a.dumps;
-        REXGPU_INFO("FORZA_TEST_DUMP_RESOLVE: {} bytes at {:08X} (frame {}, {} resolves) -> {}.bin",
-                    a.data.size(), a.info.written_address, a.info.frame, a.info.resolves, stem);
+        REXGPU_INFO(
+            "FORZA_TEST_DUMP_RESOLVE: {} bytes from {:08X}, written {:08X} +{} (frame {}, {} "
+            "resolves) -> {}.bin",
+            a.data.size(), a.dump->address(), a.info.written_address, a.info.written_length,
+            a.info.frame, a.info.resolves, stem);
       } else {
         REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: cannot write {}.bin", stem);
       }

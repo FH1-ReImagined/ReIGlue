@@ -82,8 +82,8 @@ void Dump() {
   CHECK(d.armed());
   CHECK(d.Wants(0x1DAC5000u));
   CHECK(!d.Wants(0x1C4E1000u));
-  d.Copied();
-  d.Copied();  // the frame's second resolve to the address: the last one is written
+  CHECK(d.Copied());
+  CHECK(!d.Copied());  // the frame's second resolve to the address goes over the first
   CHECK(d.Swap(false) == Action::kWrite);
   CHECK(!d.armed() && !d.Wants(0x1DAC5000u));
   CHECK(d.Swap(false) == Action::kNone);
@@ -92,10 +92,30 @@ void Dump() {
   CHECK(d.Swap(false) == Action::kWriteNothingResolved);
   // A trigger at the swap that ends an armed frame arms the next one too.
   CHECK(d.Swap(true) == Action::kNone);
-  d.Copied();
+  CHECK(d.Copied());
   CHECK(d.Swap(true) == Action::kWrite);
   CHECK(d.armed());
   CHECK(d.Swap(false) == Action::kWriteNothingResolved);
+}
+
+void Place() {
+  uint32_t skip = 9, off = 9, len = 9;
+  // A whole-surface resolve at the address (the one-pass scene's, 1280x736 words).
+  CHECK(ta::DumpPlace(0x1DAC5000u, 0x1DAC5000u, 3768320, &skip, &off, &len));
+  CHECK(skip == 0 && off == 0 && len == 3768320);
+  // A tile's band further in (a tiled scene's depth resolve).
+  CHECK(ta::DumpPlace(0x1DAC5000u, 0x1DAC5000u + 2621440u, 1146880, &skip, &off, &len));
+  CHECK(skip == 0 && off == 2621440u && len == 1146880);
+  // A write that starts before the address: only its part from the address on.
+  CHECK(ta::DumpPlace(0x1DAC5000u, 0x1DAC4000u, 0x3000, &skip, &off, &len));
+  CHECK(skip == 0x1000 && off == 0 && len == 0x2000);
+  // Wholly before it: nothing (a resolve with a dest base of the address writes at or after it).
+  skip = off = len = 9;
+  CHECK(!ta::DumpPlace(0x1DAC5000u, 0x1DAC4000u, 0x1000, &skip, &off, &len));
+  CHECK(skip == 9 && off == 9 && len == 9);
+  // No 32-bit overflow at the top of the address space.
+  CHECK(ta::DumpPlace(0xFFFFF000u, 0xFFFFF000u, 0x1000, &skip, &off, &len));
+  CHECK(off == 0 && len == 0x1000);
 }
 
 void Files() {
@@ -131,6 +151,7 @@ int main() {
   Values();
   PhotoLive();
   Dump();
+  Place();
   Files();
   std::printf("test aids: all passed\n");
   return 0;
