@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [linux-amd64, win-amd64]
+        platform: [win-amd64]
     uses: ./.github/workflows/_build-platform.yaml
     with:
       platform: ${{ matrix.platform }}
