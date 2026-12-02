@@ -1,0 +1,18 @@
+name: Verify SDK PR 87 desktop builds
+on:
+  push:
+    branches: [validation/sdk87-desktop-builds]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-amd64, win-amd64]
+    uses: ./.github/workflows/_build-platform.yaml
+    with:
+      platform: ${{ matrix.platform }}
+      ref: d66e2bf870c66bfa5e10b9e8fe07c25330c1d16c
+      publish_mode: artifact
+      artifact_name: sdk87-${{ matrix.platform }}
