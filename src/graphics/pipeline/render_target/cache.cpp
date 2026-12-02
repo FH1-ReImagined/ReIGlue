@@ -983,6 +983,41 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   return true;
 }
 
+void RenderTargetCache::BindDetachedRenderTargets(RenderTarget* depth, RenderTarget* color,
+                                                  uint32_t used_bits) {
+  ClearLastUpdateTransfers();
+  std::memset(last_update_used_render_targets_, 0, sizeof(last_update_used_render_targets_));
+  if (used_bits & 1) {
+    last_update_used_render_targets_[0] = depth;
+  }
+  if (used_bits & 2) {
+    last_update_used_render_targets_[1] = color;
+  }
+  if (!are_accumulated_render_targets_valid_ || last_update_accumulated_render_targets_[0] != depth ||
+      last_update_accumulated_render_targets_[1] != color ||
+      last_update_accumulated_render_targets_[2] || last_update_accumulated_render_targets_[3] ||
+      last_update_accumulated_render_targets_[4]) {
+    std::memset(last_update_accumulated_render_targets_, 0,
+                sizeof(last_update_accumulated_render_targets_));
+    last_update_accumulated_render_targets_[0] = depth;
+    last_update_accumulated_render_targets_[1] = color;
+    are_accumulated_render_targets_valid_ = depth || color;
+  }
+}
+
+bool RenderTargetCache::TakeOwnershipWithoutTransfer(RenderTargetKey color_key,
+                                                     uint32_t color_tiles,
+                                                     RenderTargetKey depth_key,
+                                                     uint32_t depth_tiles) {
+  if (!GetOrCreateRenderTarget(color_key) || !GetOrCreateRenderTarget(depth_key)) {
+    return false;
+  }
+  ChangeOwnership(color_key, 0, color_tiles, nullptr);
+  ChangeOwnership(depth_key, 0, depth_tiles, nullptr);
+  ResetAccumulatedRenderTargets();
+  return true;
+}
+
 uint32_t RenderTargetCache::GetLastUpdateBoundRenderTargets(
     uint32_t* depth_and_color_formats_out) const {
   if (GetPath() != Path::kHostRenderTargets) {

@@ -27,6 +27,25 @@ add_executable(occlusion_query_ends_test occlusion_query_ends_test.cpp)
 target_include_directories(occlusion_query_ends_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME graphics.occlusion_query_ends COMMAND occlusion_query_ends_test)
 
+# FH1 (0690): the scene surface's scope, routing rule, resolve bands and switches, header only.
+add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
+target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.scene_pass COMMAND fh1_scene_pass_test)
+
+# FH1 (0690): the scene surface's band resolves against the game's recorded tile resolves, with
+# the SDK's tiled address math (texture util and the format table it reads; lzcnt from math).
+if(MSVC)
+    set(FH1_SCENE_BAND_MATH ${PROJECT_SOURCE_DIR}/src/core/math_msvc.cpp)
+else()
+    set(FH1_SCENE_BAND_MATH ${PROJECT_SOURCE_DIR}/src/core/math_gcc.cpp)
+endif()
+add_executable(fh1_scene_band_test fh1_scene_band_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/util.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/info_formats.cpp
+    ${FH1_SCENE_BAND_MATH})
+target_include_directories(fh1_scene_band_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.scene_band COMMAND fh1_scene_band_test)
+
 find_package(Threads REQUIRED)
 
 # FH1 (1170, #980): why a library did not load (Windows error codes, dlerror), header only.

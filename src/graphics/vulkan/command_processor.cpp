@@ -42,6 +42,7 @@
 #include "fh1_upload_stats.h"
 #include "fh1_render_target_trim.h"
 #include "fh1_pipeline_lookahead.h"
+#include "fh1_scene_surface.h"
 #include "fh1_submission_watch.h"
 #include "fh1_device_lost_trail.h"
 #include "../fh1_device_lost_report.h"
@@ -1236,7 +1237,8 @@ Fh1ReadbackMissLog& GetReadbackMissLog() {
 // summary of the minute's frames and what the caches hold (fill_snapshot completes it).
 template <typename FillSnapshot>
 void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
-                     uint32_t render_target_count, FillSnapshot&& fill_snapshot) {
+                     uint32_t render_target_count, FillSnapshot&& fill_snapshot,
+                     const Fh1SceneSurface* scene_surface = nullptr) {
   FrameCostState& state = GetFrameCostState();
   fh1_frame_cost::Frame& frame = fh1_frame_cost::Current();
   const auto now = std::chrono::steady_clock::now();
@@ -1285,8 +1287,13 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
             "readback_ms,readback_wait_ms,readbacks_skipped,cpu_per_frame,readbacks_deferred,"
             "bg_pipelines,bg_pipeline_ms,bg_pipeline_max_ms,cpu_write_faults,cpu_write_fault_ms,"
             "held,skipped_draws,queued_ahead,readback_buffers_created,readback_buffers_freed,"
-            "readback_free_ms,cpu_invalidations,cpu_invalidation_ms\n",
+            "readback_free_ms,cpu_invalidations,cpu_invalidation_ms",
             state.csv);
+        // FH1 (0690, test only): the scene surface's columns.
+        if (scene_surface) {
+          std::fputs(Fh1SceneSurface::CsvHeader(), state.csv);
+        }
+        std::fputc('\n', state.csv);
       }
     }
   }
@@ -1305,7 +1312,7 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
     std::fprintf(state.csv,
                  "%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%u,%u,%llu,%.3f,%u,%llu,%.3f,%u,%llu,%llu,%.3f,%u,"
                  "%.3f,%u,%.3f,%u,%llu,%.3f,%u,%.1f,%.1f,%u,%u,%llu,%.3f,%.3f,%u,%d,%u,"
-                 "%u,%.3f,%.3f,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%u,%.3f\n",
+                 "%u,%.3f,%.3f,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%u,%.3f",
                  std::chrono::duration<double>(
                      std::chrono::system_clock::now().time_since_epoch())
                      .count(),
@@ -1326,6 +1333,12 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
                  frame.held, frame.skipped_draws, frame.queued_ahead,
                  frame.readback_buffers_created, frame.readback_buffers_freed,
                  frame.readback_free_ms, frame.cpu_invalidations, frame.cpu_invalidation_ms);
+    if (scene_surface) {
+      std::string scene_row;
+      scene_surface->AppendCsvRow(scene_row);
+      std::fputs(scene_row.c_str(), state.csv);
+    }
+    std::fputc('\n', state.csv);
     if (frame_index % 300 == 0) std::fflush(state.csv);
   }
   if (state.report.OnFrame(frame, t)) {
@@ -5278,6 +5291,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   SCOPE_profile_cpu_f("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
+  // FH1 (0690, test only): the scene surface's frame end; the split and VR stereo refuse it.
+  if (render_target_cache_ && render_target_cache_->fh1_scene_surface()) {
+    render_target_cache_->fh1_scene_surface()->Swap(frame_current_,
+                                                    fh1_split_enabled_ || Fh1StereoWanted());
+  }
 
   if (!graphics_system_)
     return;
@@ -7139,6 +7157,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                 fh1_trail.last_recorded(), GetCurrentSubmission(), frame_current_);
   }
 
+  // FH1 (0690, test only): whether this draw goes to the scene image.
+  Fh1SceneSurface* const fh1_scene = render_target_cache_->fh1_scene_surface();
+  if (fh1_scene && !fh1_scene->BeginDraw()) {
+    return true;  // FH1_NATIVE_PASS_PERTURB=drop
+  }
+
   bool surface_pitch_is_zero = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch == 0;
 
   const ui::vulkan::VulkanDevice::Properties& device_properties = GetVulkanDevice()->properties();
@@ -7630,12 +7654,30 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // life. Or even disregard the viewport bounds range in the fragment shader
   // interlocks case completely - apply the viewport and the scissor offset
   // directly to pixel address and to things like ps_param_gen.
+  // FH1 (0690, test only): the clear view (half pitch, 4x) is drawn on the 1x scene image at twice
+  // its coordinates, as at render scale 2 (with half the bounds, so the host viewport stays legal).
+  const uint32_t fh1_scene_double = fh1_scene && fh1_scene->clear_view() ? 1 : 0;
   draw_util::GetHostViewportInfo(
-      regs, draw_resolution_scale_x, draw_resolution_scale_y, false,
-      device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1], true,
+      regs, draw_resolution_scale_x << fh1_scene_double,
+      draw_resolution_scale_y << fh1_scene_double, false,
+      device_properties.maxViewportDimensions[0] >> fh1_scene_double,
+      device_properties.maxViewportDimensions[1] >> fh1_scene_double, true,
       normalized_depth_control,
       host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader(),
       host_render_targets_used, pixel_shader && pixel_shader->writes_depth(), viewport_info);
+  if (fh1_scene && fh1_scene->perturbation() != fh1_scene_pass::Perturb::kNone) {
+    // FH1_NATIVE_PASS_PERTURB=shift|zbias: this routed draw one pixel right, or its depth moved
+    // by two units of 24 bits.
+    if (fh1_scene->perturbation() == fh1_scene_pass::Perturb::kShift) {
+      ++viewport_info.xy_offset[0];
+    } else if (fh1_scene->perturbation() == fh1_scene_pass::Perturb::kZBias) {
+      const float bias = viewport_info.z_max + fh1_scene_pass::kZBiasPerturbation <= 1.0f
+                             ? fh1_scene_pass::kZBiasPerturbation
+                             : -fh1_scene_pass::kZBiasPerturbation;
+      viewport_info.z_min += bias;
+      viewport_info.z_max += bias;
+    }
+  }
 
   // Keep window-space clears fixed so jitter cannot leave stale edge texels
   // for bloom. Projected backgrounds still need the same jitter as geometry:
@@ -7861,6 +7903,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // FH1 (#640): the draw's render pass (and pixel shader) as its zone.
   if (deferred_command_buffer_.fh1_gpu_profiling()) {
     Fh1SetDrawGpuZone(pixel_shader ? pixel_shader->ucode_data_hash() : 0);
+  }
+  // FH1 (0690, test only): render passes begun on the scene image, by cause.
+  if (fh1_scene && fh1_scene->routed()) {
+    fh1_scene->NoteRoutedDrawPass(
+        !in_render_pass_ || current_framebuffer_ != render_target_cache_->last_update_framebuffer(),
+        active_occlusion_query_.valid, active_occlusion_query_.host_index);
   }
   // After all commands that may dispatch, copy or insert barriers, submit
   // the barriers (may end the render pass), and (re)enter the render pass
@@ -10526,7 +10574,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
                           stencil_transfers, stencil_masked);
             }
           }
-        });
+        },
+        render_target_cache_ ? render_target_cache_->fh1_scene_surface() : nullptr);
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
 
@@ -10823,6 +10872,14 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   scissor.offset[1] *= draw_resolution_scale_y;
   scissor.extent[0] *= draw_resolution_scale_x;
   scissor.extent[1] *= draw_resolution_scale_y;
+  // FH1 (0690, test only): the clear view on the scene image at twice its coordinates.
+  if (const Fh1SceneSurface* fh1_scene = render_target_cache_->fh1_scene_surface();
+      fh1_scene && fh1_scene->clear_view()) {
+    scissor.offset[0] *= 2;
+    scissor.offset[1] *= 2;
+    scissor.extent[0] *= 2;
+    scissor.extent[1] *= 2;
+  }
   if (render_target_cache_->UsesFractionalRaster()) {
   scissor.offset[0] = uint32_t(float(scissor.offset[0]) * render_target_cache_->raster_scale_x());
   scissor.offset[1] = uint32_t(float(scissor.offset[1]) * render_target_cache_->raster_scale_y());
@@ -11135,8 +11192,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   if (draw_util::IsPrimitiveLine(regs)) {
     flags |= SpirvShaderTranslator::kSysFlag_PrimitiveLine;
   }
-  // MSAA sample count.
-  flags |= uint32_t(rb_surface_info.msaa_samples)
+  // MSAA sample count (FH1 0690: the scene image's for its draws, test only).
+  flags |= uint32_t(render_target_cache_->Fh1SceneSamples(rb_surface_info.msaa_samples))
            << SpirvShaderTranslator::kSysFlag_MsaaSamples_Shift;
   // Depth format.
   if (rb_depth_info.depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {
