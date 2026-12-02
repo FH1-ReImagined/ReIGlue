@@ -131,7 +131,7 @@ jobs:
         run: cmake --preset ${{ inputs.platform }} -DCMAKE_C_COMPILER="${{ env.CC }}" -DCMAKE_CXX_COMPILER="${{ env.CXX }}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ${{ startsWith(inputs.platform, 'mac-') && '-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3' || '' }} ${{ inputs.platform == 'win-amd64' && '-DREXGLUE_USE_VULKAN=ON' || '' }}
 
       - name: Build and install
-        run: cmake --build out/build/${{ inputs.platform }} --target install --parallel
+        run: cmake --build out/build/${{ inputs.platform }} --target install --parallel ${{ inputs.platform == 'win-amd64' && '--config Release' || '' }}
 
       - name: Test actual keyboard tap sampling
         env:
