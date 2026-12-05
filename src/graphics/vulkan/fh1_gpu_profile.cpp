@@ -17,6 +17,9 @@ namespace {
 const char* const kFixedNames[Fh1GpuProfile::kFixedCount] = {
     "other", "upload", "texture load", "rt transfer", "resolve copy", "resolve dump",
     "resolve direct", "resolve clear", "readback", "swap", "fh1 effects",
+#if REX_PLATFORM_MAC
+    "query overflow", "resolve mirror 2x32", "resolve mirror other",
+#endif
 };
 }  // namespace
 
@@ -66,8 +69,13 @@ bool Fh1GpuProfile::Initialize(const ui::vulkan::VulkanDevice* device, double pe
   }
   start_ = window_start_ = std::chrono::steady_clock::now();
   pools_ready_ = true;
+#if REX_PLATFORM_MAC
+  REXGPU_INFO("FH1 GPU profile: on, {:.3f} ns a tick, {} valid bits, {} queries per submission, a report every {:.0f} s{}",
+              properties.limits.timestampPeriod, valid_bits, kQueriesPerSlot, period_s_,
+#else
   REXGPU_INFO("FH1 GPU profile: on, {:.3f} ns a tick, {} valid bits, a report every {:.0f} s{}",
               properties.limits.timestampPeriod, valid_bits, period_s_,
+#endif
               file_ ? " (also to " + path + ")" : std::string());
   return true;
 }
@@ -111,11 +119,18 @@ void Fh1GpuProfile::BeginSubmission(DeferredCommandBuffer& commands, uint64_t su
 
 void Fh1GpuProfile::EndSubmission(DeferredCommandBuffer& commands) {
   if (!current_) return;
+#if REX_PLATFORM_MAC
+  // Mark reserves this query even if the submission ran out of zone boundaries.
+  commands.Fh1GpuZoneMarked(kOther);
+  commands.CmdFh1Timestamp(write_timestamp_, current_->pool, current_->count++);
+  current_->pending = true;
+#else
   // The last timestamp ends the last zone; its own zone is not used.
   if (current_->count < kQueriesPerSlot) {
     Mark(commands, kOther);
   }
   current_->pending = current_->count >= 2;
+#endif
   current_ = nullptr;
 }
 
@@ -125,7 +140,16 @@ void Fh1GpuProfile::Mark(DeferredCommandBuffer& commands, uint16_t zone) {
   if (!slot) return;
   // Keep the last query for the end of the submission.
   if (slot->count >= kQueriesPerSlot - 1) {
+#if REX_PLATFORM_MAC
+    // The last measured interval now spans several zones. Keep its elapsed time
+    // in a separate bucket and count the full submission only once.
+    if (slot->zones[slot->count - 1] != kQueryOverflow) {
+      slot->zones[slot->count - 1] = kQueryOverflow;
+      ++overflowed_;
+    }
+#else
     if (slot->count == kQueriesPerSlot - 1) ++overflowed_;
+#endif
     return;
   }
   slot->zones[slot->count] = zone;

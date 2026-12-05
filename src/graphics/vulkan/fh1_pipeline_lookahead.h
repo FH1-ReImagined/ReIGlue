@@ -18,6 +18,21 @@
 
 namespace rex::graphics::vulkan::fh1_pipeline_lookahead {
 
+// Publish the pending state before a worker can see this job. A driver that needs a
+// drawable placeholder must have it ready first. A failed placeholder uses the caller's
+// synchronous real-pipeline fallback.
+template <typename BuildPlaceholder, typename Enqueue>
+bool QueueFirstUsePipeline(std::atomic<bool>& pending, bool needs_placeholder,
+                           BuildPlaceholder build_placeholder, Enqueue enqueue_real) {
+  pending.store(true, std::memory_order_release);
+  if (needs_placeholder && !build_placeholder()) {
+    pending.store(false, std::memory_order_release);
+    return false;
+  }
+  enqueue_real();
+  return true;
+}
+
 // Why a walk stopped.
 enum class End : uint32_t {
   kQueueEnd,   // everything queued was walked
