@@ -1,0 +1,57 @@
+name: Build and test PR 92 Windows Vulkan capture
+on:
+  push:
+    branches: [validation/pr92-photo-e2b02b0]
+permissions:
+  contents: read
+jobs:
+  plugin:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: e2b02b0fc922dc052fe873f6c05615f1f3d6dd71
+          submodules: recursive
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify the source commit
+        shell: bash
+        env:
+          EXPECTED_REF: e2b02b0fc922dc052fe873f6c05615f1f3d6dd71
+        run: |
+          actual=$(git rev-parse HEAD)
+          echo "SDK source commit: $actual"
+          test "$actual" = "$EXPECTED_REF"
+
+      - name: Install toolchain (Windows)
+        run: choco install llvm cmake ninja -y
+
+      - name: Apply the checked-in FFmpeg decoder patches
+        shell: bash
+        run: |
+          for patch in patches/ffmpeg/*.patch; do
+            git -C thirdparty/FFmpeg apply --check "$PWD/$patch"
+            git -C thirdparty/FFmpeg apply "$PWD/$patch"
+          done
+
+      - name: Configure Vulkan and build plugin
+        run: |
+          cmake --preset win-amd64 -DREXGLUE_USE_VULKAN=ON -DREXGLUE_BUILD_TESTS=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build out/build/win-amd64 --config Release --target rexgpu-xenos fh1_test_aids_test --parallel
+      - name: Run picture-aid regressions and stage exact DLLs
+        run: |
+          ctest --test-dir out/build/win-amd64 -C Release -R '^fh1[.]test_aids$' --no-tests=error --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          mkdir capture-plugin
+          foreach ($name in 'rexgpu-xenos.dll','rexruntime.dll') {
+            $file = @(Get-ChildItem out/build/win-amd64 -Recurse -Filter $name)
+            if ($file.Count -ne 1) { throw "Expected one $name" }
+            Copy-Item $file[0].FullName capture-plugin
+            Get-FileHash $file[0].FullName
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pr92-patched-windows-vulkan
+          path: capture-plugin/
