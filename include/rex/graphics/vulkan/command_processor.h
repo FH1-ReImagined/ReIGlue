@@ -824,6 +824,16 @@ class VulkanCommandProcessor : public CommandProcessor {
   // FH1 (#380): ambient occlusion in the world's sun shadow mask (fh1_world_ao.cpp).
   struct Fh1WorldAo;
   Fh1WorldAo* fh1_world_ao_ = nullptr;
+  // 0681 (test only): the picture-test aids FORZA_TEST_PHOTO_LIVE and FORZA_TEST_DUMP_RESOLVE
+  // (src/graphics/fh1_test_aids.h); null unless one of them is set.
+  struct Fh1TestAids;
+  Fh1TestAids* fh1_test_aids_ = nullptr;
+  void Fh1TestAidsSetup();
+  void Fh1TestAidsShutdown();
+  bool Fh1TestAidsDropDraw(const Shader* pixel_shader);
+  bool Fh1TestAidsDropResolve();
+  void Fh1TestAidsResolved(uint32_t written_address, uint32_t written_length);
+  void Fh1TestAidsSwap();
   // FH1 (#551): breadcrumbs per draw, and the report of the draw the GPU was on when the device
   // was lost (fh1_device_lost_trail.h).
   void Fh1BreadcrumbsInitialize();

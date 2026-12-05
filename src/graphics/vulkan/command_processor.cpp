@@ -49,6 +49,7 @@
 #include <rex/platform.h>
 #include "../fh1_frame_cost.h"
 #include "../fh1_pass_ledger.h"
+#include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
 #if REX_PLATFORM_MAC
 #include <mach/mach.h>
@@ -1751,6 +1752,8 @@ bool VulkanCommandProcessor::SetupContext() {
   // FH1 (#268): the memory layout, before the first allocation it places (and, #858, before
   // the upload rings, which may go to host-visible device-local memory).
   fh1_device_memory::Get().Initialize(vulkan_device);
+  // 0681 (test only): the picture-test aids, when their environment variables are set.
+  Fh1TestAidsSetup();
 
   // 16384 is bigger than any single uniform buffer that Xenia needs, but is the
   // minimum maxUniformBufferRange, thus the safe minimum amount.
@@ -3182,6 +3185,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
   fh1_device_lost_report::Set({});
   fh1_pending_readbacks_.clear();
+  Fh1TestAidsShutdown();
   Fh1WorldAoShutdown();
   Fh1ShadowCompareShutdown();
   ShutdownSubmissionThread();
@@ -5278,6 +5282,9 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   SCOPE_profile_cpu_f("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
+  if (fh1_test_aids_) [[unlikely]] {
+    Fh1TestAidsSwap();
+  }
 
   if (!graphics_system_)
     return;
@@ -7113,6 +7120,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (edram_mode == xenos::EdramMode::kCopy) {
     // Special copy handling.
+    if (fh1_test_aids_ && Fh1TestAidsDropResolve()) [[unlikely]] {
+      return true;
+    }
     const bool copied = IssueCopy();
     if (fh1_breadcrumbs_on && copied && submission_open_) {
       const uint32_t seq = fh1_trail.Record(fh1_device_lost_trail::Kind::kResolve,
@@ -7201,6 +7211,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       return false;
     }
     draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+  }
+  if (fh1_test_aids_ && Fh1TestAidsDropDraw(pixel_shader)) [[unlikely]] {
+    return true;
   }
   reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
 
@@ -8380,12 +8393,284 @@ bool VulkanCommandProcessor::IssueCopy() {
     const bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
                                          written_address, written_length);
     if (resolved) Fh1NoteResolve(written_address, written_length);
+    if (resolved && fh1_test_aids_) [[unlikely]] {
+      Fh1TestAidsResolved(written_address, written_length);
+    }
     if (resolved && written_length && !Fh1SynchronizeResolve(written_address, written_length))
       REXGPU_ERROR("FH1 cross-scale resolve synchronization failed");
     return resolved;
   }
 
   return IssueCopy_ReadbackResolvePath();
+}
+
+// 0681 (test only): the picture-test aids (fh1_test_aids.h says what they do).
+struct VulkanCommandProcessor::Fh1TestAids {
+  bool photo_live = false;
+  fh1_test_aids::PhotoLive live;
+  std::unique_ptr<fh1_test_aids::ResolveDump> dump;
+  std::string dir;
+  std::string trigger;
+  // The armed frame's resolves to the address, in order: what each wrote, placed from the address.
+  std::vector<std::pair<fh1_test_aids::DumpInfo, std::vector<uint8_t>>> copies;
+  uint32_t resolves = 0;
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  void* mapping = nullptr;
+  uint32_t size = 0;
+  bool scaled_logged = false;
+  uint64_t dumps = 0;
+  int64_t warned_ms = 0;
+  uint64_t warned_draws = 0;
+  uint64_t warned_resolves = 0;
+};
+
+void VulkanCommandProcessor::Fh1TestAidsSetup() {
+  namespace ta = fh1_test_aids;
+  const char* live_value = std::getenv("FORZA_TEST_PHOTO_LIVE");
+  const bool live = ta::ParseOn(live_value);
+  if (live_value && *live_value && !live && std::strcmp(live_value, "0") != 0) {
+    REXGPU_WARN("FORZA_TEST_PHOTO_LIVE={}: only 1 turns it on; it stays off", live_value);
+  }
+  const char* dump_value = std::getenv("FORZA_TEST_DUMP_RESOLVE");
+  uint32_t address = 0;
+  const bool dump = dump_value && *dump_value && ta::ParseGuestAddress(dump_value, &address);
+  if (dump_value && *dump_value && !dump) {
+    REXGPU_ERROR(
+        "FORZA_TEST_DUMP_RESOLVE={}: not a guest address (hex, e.g. 1DAC5000); it stays off",
+        dump_value);
+  }
+  if (!live && !dump) return;
+  auto* aids = new Fh1TestAids;
+  aids->photo_live = live;
+  aids->warned_ms = Fh1NowMs();
+  if (dump) {
+    aids->dump = std::make_unique<ta::ResolveDump>(address);
+    const char* dir = std::getenv("FORZA_FRAMEDUMP_DIR");
+    aids->dir = dir && *dir ? dir : "/tmp";
+    aids->trigger = aids->dir + "/resolve.trigger";
+  }
+  fh1_test_aids_ = aids;
+  if (live) {
+    REXGPU_WARN(
+        "FORZA_TEST_PHOTO_LIVE=1: TEST SWITCH ON, never for play: photo mode's held copy (pixel "
+        "shader {:016X}) and the resolve after it are dropped, so paused photo mode shows the "
+        "live scene",
+        ta::kHeldPhotoCopyPixelShader);
+  }
+  if (dump) {
+    REXGPU_WARN(
+        "FORZA_TEST_DUMP_RESOLVE={:08X}: TEST SWITCH ON, never for play: when {} appears, each "
+        "resolve to {:08X} of the next frame is written to {}/forza_resolve_{:08X}_f<frame>_<n>.bin "
+        "(+ .json)",
+        address, aids->trigger, address, aids->dir, address);
+  }
+}
+
+void VulkanCommandProcessor::Fh1TestAidsShutdown() {
+  if (!fh1_test_aids_) return;
+  Fh1TestAids& a = *fh1_test_aids_;
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (a.mapping) dfn.vkUnmapMemory(device, a.memory);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, a.buffer);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, a.memory);
+  delete fh1_test_aids_;
+  fh1_test_aids_ = nullptr;
+}
+
+bool VulkanCommandProcessor::Fh1TestAidsDropDraw(const Shader* pixel_shader) {
+  Fh1TestAids& a = *fh1_test_aids_;
+  return a.photo_live && pixel_shader && a.live.Draw(pixel_shader->ucode_data_hash());
+}
+
+// FORZA_TEST_PHOTO_LIVE: the next resolve after a held-copy draw is dropped, with its clear. The
+// first one is logged in full; one whose destination is not the scene's is counted (the 10 s
+// line) and the first such one warned about.
+bool VulkanCommandProcessor::Fh1TestAidsDropResolve() {
+  Fh1TestAids& a = *fh1_test_aids_;
+  if (!a.photo_live) return false;
+  const RegisterFile& regs = *register_file_;
+  const uint32_t dest_base = regs.values[XE_GPU_REG_RB_COPY_DEST_BASE];
+  const fh1_test_aids::PhotoLive::ResolveVerdict verdict = a.live.Resolve(dest_base);
+  if (!verdict.drop) return false;
+  if (verdict.first || verdict.first_elsewhere) [[unlikely]] {
+    const uint32_t control = regs.values[XE_GPU_REG_RB_COPY_CONTROL];
+    const uint32_t dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
+    const uint32_t dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
+    const uint32_t window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+    if (verdict.first) {
+      REXGPU_INFO(
+          "FORZA_TEST_PHOTO_LIVE=1: first resolve dropped (frame {}): dest base {:08X}, control "
+          "{:08X}, dest info {:08X}, dest pitch {:08X}, window offset {:08X}",
+          frame_current_, dest_base, control, dest_info, dest_pitch, window_offset);
+    }
+    if (verdict.first_elsewhere) {
+      REXGPU_WARN(
+          "FORZA_TEST_PHOTO_LIVE=1: a dropped resolve went to {:08X}, not the scene's {:08X} "
+          "(frame {}, control {:08X}, dest info {:08X}, dest pitch {:08X}): the held copy may "
+          "have stayed",
+          dest_base, fh1_test_aids::kSceneResolveBase, frame_current_, control, dest_info,
+          dest_pitch);
+    }
+  }
+  return true;
+}
+
+// FORZA_TEST_DUMP_RESOLVE: what a resolve to the address in an armed frame wrote is copied back
+// now (the recorder waits for the GPU; test only), placed from the address, for its own file. The
+// submission is left open, as the resolve found it.
+void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
+                                                 uint32_t written_length) {
+  Fh1TestAids& a = *fh1_test_aids_;
+  if (!a.dump || !written_length) return;
+  const RegisterFile& regs = *register_file_;
+  if (!a.dump->Wants(regs.values[XE_GPU_REG_RB_COPY_DEST_BASE])) return;
+  ++a.resolves;
+  a.dump->Matched();
+  uint32_t source_skip, offset, length;
+  if (!fh1_test_aids::DumpPlace(a.dump->address(), written_address, written_length, &source_skip,
+                                &offset, &length)) {
+    return;
+  }
+  if (texture_cache_->IsDrawResolutionScaled()) {
+    if (!a.scaled_logged) {
+      REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE: not at render scale 1; nothing is dumped");
+      a.scaled_logged = true;
+    }
+    return;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (length > a.size) {
+    // The old buffer's copy was waited for when it was made.
+    if (a.mapping) dfn.vkUnmapMemory(device, a.memory);
+    a.mapping = nullptr;
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, a.buffer);
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, a.memory);
+    a.size = 0;
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device, length, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, a.buffer, a.memory) ||
+        dfn.vkMapMemory(device, a.memory, 0, VK_WHOLE_SIZE, 0, &a.mapping) != VK_SUCCESS) {
+      REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: no {} byte readback buffer", length);
+      a.mapping = nullptr;
+      return;
+    }
+    a.size = length;
+  }
+  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+  SubmitBarriers(true);
+  VkBufferCopy region = {};
+  region.srcOffset = uint64_t(written_address) + source_skip;
+  region.size = length;
+  deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->buffer(), a.buffer, 1, &region);
+  PushBufferMemoryBarrier(a.buffer, 0, length, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_HOST_READ_BIT);
+  const bool done = AwaitAllQueueOperationsCompletion();
+  if (done) {
+    VkMappedMemoryRange range = {};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = a.memory;
+    range.size = VK_WHOLE_SIZE;
+    dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
+    auto& [info, data] = a.copies.emplace_back();
+    data.assign(size_t(offset) + length, 0);
+    std::memcpy(data.data() + offset, a.mapping, length);
+    info.frame = frame_current_;
+    info.index = a.resolves - 1;
+    info.address = a.dump->address();
+    info.written_address = a.dump->address() + offset;
+    info.written_length = length;
+    info.copy_control = regs.values[XE_GPU_REG_RB_COPY_CONTROL];
+    info.dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
+    info.dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
+    info.window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+    info.source_info =
+        fh1_test_aids::SourceIsDepth(info.copy_control)
+            ? regs.values[XE_GPU_REG_RB_DEPTH_INFO]
+            : regs.values[reg::RB_COLOR_INFO::rt_register_indices[info.copy_control & 3u]];
+    a.dump->Copied();
+  } else {
+    REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: the GPU did not finish the copy");
+  }
+  BeginSubmission(true);
+}
+
+void VulkanCommandProcessor::Fh1TestAidsSwap() {
+  namespace ta = fh1_test_aids;
+  Fh1TestAids& a = *fh1_test_aids_;
+  if (a.photo_live) a.live.Swap();
+  if (a.dump) {
+    const bool trigger = std::remove(a.trigger.c_str()) == 0;
+    const ta::ResolveDump::SwapAction action = a.dump->Swap(trigger);
+    if (action == ta::ResolveDump::SwapAction::kWrite) {
+      for (auto& [info, data] : a.copies) {
+        info.resolves = a.resolves;
+        const std::string stem = a.dir + "/" + ta::DumpStem(a.dump->address(), info.frame, info.index);
+        bool written = false;
+        if (FILE* f = std::fopen((stem + ".bin.tmp").c_str(), "wb")) {
+          written = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+          written = std::fclose(f) == 0 && written;
+        }
+        if (written) {
+          // The .json first: a .bin that is there has its .json.
+          if (FILE* f = std::fopen((stem + ".json").c_str(), "wb")) {
+            const std::string json = ta::DumpJson(info);
+            written = std::fwrite(json.data(), 1, json.size(), f) == json.size();
+            written = std::fclose(f) == 0 && written;
+          } else {
+            written = false;
+          }
+        }
+        if (written) {
+          written = std::rename((stem + ".bin.tmp").c_str(), (stem + ".bin").c_str()) == 0;
+        }
+        if (written) {
+          ++a.dumps;
+          REXGPU_INFO(
+              "FORZA_TEST_DUMP_RESOLVE: resolve {} of {} to {:08X} (frame {}, control {:08X}): {:08X} "
+              "+{} -> {}.bin",
+              info.index + 1, a.resolves, info.address, info.frame, info.copy_control,
+              info.written_address, info.written_length, stem);
+        } else {
+          REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: cannot write {}.bin", stem);
+        }
+      }
+    } else if (action == ta::ResolveDump::SwapAction::kWriteNothingResolved) {
+      REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE: no resolve to {:08X} in the frame after the trigger",
+                  a.dump->address());
+    } else if (action == ta::ResolveDump::SwapAction::kWriteNothingCopied) {
+      REXGPU_WARN(
+          "FORZA_TEST_DUMP_RESOLVE: {} resolves to {:08X} in the frame after the trigger, none "
+          "of them copied (render scale above 1, or the copy failed); nothing written",
+          a.resolves, a.dump->address());
+    }
+    a.copies.clear();
+    a.resolves = 0;
+  }
+  // A warning every 10 s while a switch is set.
+  const int64_t now = Fh1NowMs();
+  if (now - a.warned_ms < 10000) return;
+  if (a.photo_live) {
+    REXGPU_WARN(
+        "FORZA_TEST_PHOTO_LIVE=1: TEST SWITCH ON, {} held-copy draws and {} resolves dropped in "
+        "the last {:.1f} s; {} draws without a resolve and {} dropped resolves not to {:08X} in "
+        "all",
+        a.live.draws_dropped() - a.warned_draws, a.live.resolves_dropped() - a.warned_resolves,
+        double(now - a.warned_ms) * 1e-3, a.live.unpaired(), a.live.dropped_elsewhere(),
+        fh1_test_aids::kSceneResolveBase);
+    a.warned_draws = a.live.draws_dropped();
+    a.warned_resolves = a.live.resolves_dropped();
+  }
+  if (a.dump) {
+    REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE={:08X}: TEST SWITCH ON, {} dumps written", a.dump->address(),
+                a.dumps);
+  }
+  a.warned_ms = now;
 }
 
 // 0409 (#539): a screen resolve from the scene's raster fills the scaled surface; one from the
@@ -8872,6 +9157,9 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     return false;
   }
   Fh1NoteResolve(written_address, written_length);
+  if (fh1_test_aids_) [[unlikely]] {
+    Fh1TestAidsResolved(written_address, written_length);
+  }
 
   if (written_length && !Fh1SynchronizeResolve(written_address, written_length))
     REXGPU_ERROR("FH1 cross-scale resolve synchronization failed");
