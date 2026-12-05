@@ -11,12 +11,12 @@
 
 namespace ta = rex::graphics::fh1_test_aids;
 
-#define CHECK(x)                                                              \
-  do {                                                                        \
-    if (!(x)) {                                                               \
-      std::fprintf(stderr, "test aids: FAIL line %d: %s\n", __LINE__, #x);    \
-      std::exit(1);                                                           \
-    }                                                                         \
+#define CHECK(x)                                                           \
+  do {                                                                     \
+    if (!(x)) {                                                            \
+      std::fprintf(stderr, "test aids: FAIL line %d: %s\n", __LINE__, #x); \
+      std::exit(1);                                                        \
+    }                                                                      \
   } while (false)
 
 namespace {
@@ -116,7 +116,8 @@ void Dump() {
   CHECK(d.Wants(0x1DAC5000u));
   CHECK(!d.Wants(0x1C4E1000u));
   d.CopyIfHostVisible(true, [] {});
-  d.CopyIfHostVisible(true, [] {});  // the frame's second resolve to the address: each gets its own file
+  // The frame's second resolve to the address: each gets its own file.
+  d.CopyIfHostVisible(true, [] {});
   CHECK(d.Swap(false) == Action::kWrite);
   CHECK(!d.armed() && !d.Wants(0x1DAC5000u));
   CHECK(d.Swap(false) == Action::kNone);

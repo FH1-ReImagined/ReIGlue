@@ -12,12 +12,15 @@
 // resolve.trigger appears in FORZA_FRAMEDUMP_DIR (the folder the game's FORZA_SCREENSHOT_TRIGGER
 // captures go to; /tmp when unset), the recorder deletes it, copies what each resolve to that
 // address in the next frame wrote back from the GPU (waiting for it), and at that frame's swap
-// writes each to forza_resolve_<address>_f<frame>_<n>.bin in a fresh capture subdirectory (n = its order in
-// the frame from 0; the bytes as the resolve left them in guest memory, tiled, guest endianness,
-// from the address to the end of its write, zero before its write), with a .json beside it
-// naming that resolve's registers. A frame can resolve to one address several times: FH1 resolves
-// its pre-pass depth and its scene depth to WorldDepth (1DAC5000), and the post chain resolves a
-// colour target there later. Render scale 1 only (the resolve is then in shared memory).
+// writes each to forza_resolve_<address>_f<frame>_<n>.bin (n = its order in the frame from 0; the
+// bytes as the resolve left them in guest memory, tiled, guest endianness, from the address to the
+// end of its write, zero before its write), with a .json beside it naming that resolve's
+// registers. The frame's files go to a fresh folder forza_resolve_<address>_f<frame>_0_capture_<k>
+// in FORZA_FRAMEDUMP_DIR (k the first free number from 0), written as <that name>.partial and
+// renamed when every file is written (PublishFrame), so a folder without .partial is complete.
+// A frame can resolve to one address several times: FH1 resolves its pre-pass depth and its scene
+// depth to WorldDepth (1DAC5000), and the post chain resolves a colour target there later. Render
+// scale 1 only (the resolve is then in shared memory).
 //
 // This header is the part without the GPU, for tests/fh1_test_aids_test.cpp.
 #pragma once
@@ -44,8 +47,10 @@ inline bool ParseOn(const char* value) {
 // FORZA_TEST_DUMP_RESOLVE: 1-8 hex digits, an optional 0x, not 0. Anything else is refused (the
 // caller logs it and leaves the dump off).
 inline bool ParseGuestAddress(const char* value, uint32_t* address) {
-  if (!value) return false;
-  if (value[0] == '0' && (value[1] == 'x' || value[1] == 'X')) value += 2;
+  if (!value)
+    return false;
+  if (value[0] == '0' && (value[1] == 'x' || value[1] == 'X'))
+    value += 2;
   uint32_t result = 0;
   int digits = 0;
   for (; *value; ++value) {
@@ -60,10 +65,12 @@ inline bool ParseGuestAddress(const char* value, uint32_t* address) {
     } else {
       return false;
     }
-    if (++digits > 8) return false;
+    if (++digits > 8)
+      return false;
     result = (result << 4) | d;
   }
-  if (!digits || !result) return false;
+  if (!digits || !result)
+    return false;
   *address = result;
   return true;
 }
@@ -78,14 +85,15 @@ class PhotoLive {
  public:
   // What the recorder does with a resolve.
   struct ResolveVerdict {
-    bool drop = false;            // drop this resolve
-    bool first = false;           // the first resolve dropped: log it in full
-    bool first_elsewhere = false; // the first dropped resolve not to kSceneResolveBase: warn
+    bool drop = false;             // drop this resolve
+    bool first = false;            // the first resolve dropped: log it in full
+    bool first_elsewhere = false;  // the first dropped resolve not to kSceneResolveBase: warn
   };
 
   // True: drop this draw.
   bool Draw(uint64_t pixel_shader_hash) {
-    if (pixel_shader_hash != kHeldPhotoCopyPixelShader) return false;
+    if (pixel_shader_hash != kHeldPhotoCopyPixelShader)
+      return false;
     resolve_pending_ = true;
     ++draws_dropped_;
     return true;
@@ -93,7 +101,8 @@ class PhotoLive {
   // dest_base: the resolve's RB_COPY_DEST_BASE.
   ResolveVerdict Resolve(uint32_t dest_base) {
     ResolveVerdict verdict;
-    if (!resolve_pending_) return verdict;
+    if (!resolve_pending_)
+      return verdict;
     resolve_pending_ = false;
     verdict.drop = true;
     verdict.first = ++resolves_dropped_ == 1;
@@ -103,7 +112,8 @@ class PhotoLive {
     return verdict;
   }
   void Swap() {
-    if (resolve_pending_) ++unpaired_;
+    if (resolve_pending_)
+      ++unpaired_;
     resolve_pending_ = false;
   }
   uint64_t draws_dropped() const { return draws_dropped_; }
@@ -172,7 +182,8 @@ class ResolveDump {
 inline bool DumpPlace(uint32_t address, uint32_t written_address, uint32_t written_length,
                       uint32_t* source_skip, uint32_t* offset, uint32_t* length) {
   const uint64_t begin = written_address, end = uint64_t(written_address) + written_length;
-  if (end <= address) return false;
+  if (end <= address)
+    return false;
   const uint64_t from = begin < address ? address : begin;
   *source_skip = uint32_t(from - begin);
   *offset = uint32_t(from - address);
@@ -181,7 +192,9 @@ inline bool DumpPlace(uint32_t address, uint32_t written_address, uint32_t writt
 }
 
 // RB_COPY_CONTROL's source select: 0-3 a colour render target, 4 and above the depth one.
-inline bool SourceIsDepth(uint32_t copy_control) { return (copy_control & 7u) >= 4; }
+inline bool SourceIsDepth(uint32_t copy_control) {
+  return (copy_control & 7u) >= 4;
+}
 
 // What the .json beside a dump says: the resolve's registers as the guest set them, and the range
 // of guest memory its copy covers (the .bin runs from the address to the end of that range).
@@ -217,24 +230,29 @@ std::filesystem::path PublishFrame(const std::filesystem::path& root, const std:
                                    WriteFrame write_frame) {
   namespace fs = std::filesystem;
   std::error_code ec;
-  for (uint32_t n = 0; ; ++n) {
+  for (uint32_t n = 0;; ++n) {
     const auto dest = root / (stem + "_capture_" + std::to_string(n));
     const auto stage = root / (dest.filename().string() + ".partial");
-    if (fs::exists(dest, ec)) continue;
-    if (ec) return {};
+    if (fs::exists(dest, ec))
+      continue;
+    if (ec)
+      return {};
     if (!fs::create_directory(stage, ec)) {
-      if (!ec || ec == std::errc::file_exists) continue;
+      if (!ec || ec == std::errc::file_exists)
+        continue;
       return {};
     }
     // Another writer may have renamed its staging directory just before our reservation.
     if (fs::exists(dest, ec)) {
       fs::remove(stage, ec);
-      if (ec) return {};
+      if (ec)
+        return {};
       continue;
     }
     if (!ec && write_frame(stage)) {
       fs::rename(stage, dest, ec);
-      if (!ec) return dest;
+      if (!ec)
+        return dest;
     }
     fs::remove_all(stage, ec);
     return {};

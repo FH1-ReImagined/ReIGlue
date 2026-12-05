@@ -8461,8 +8461,10 @@ void VulkanCommandProcessor::Fh1TestAidsSetup() {
   if (dump) {
     REXGPU_WARN(
         "FORZA_TEST_DUMP_RESOLVE={:08X}: TEST SWITCH ON, never for play: when {} appears, each "
-        "resolve to {:08X} of the next frame is written to {}/forza_resolve_{:08X}_f<frame>_<n>.bin "
-        "(+ .json)",
+        "resolve to {:08X} of the next frame is written to the folder "
+        "{}/forza_resolve_{:08X}_f<frame>_0_capture_<k>/ as "
+        "forza_resolve_<address>_f<frame>_<n>.bin (+ .json; k the first free number from 0; the "
+        "folder is staged as .partial and renamed when complete)",
         address, aids->trigger, address, aids->dir, address);
   }
 }
