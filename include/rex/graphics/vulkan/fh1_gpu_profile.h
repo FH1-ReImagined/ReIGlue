@@ -118,7 +118,7 @@ class Fh1GpuProfile {
   };
 
   void Report();
-  const char* ZoneName(uint16_t zone) const;
+  const char* LookupZoneName(uint16_t zone) const;
 
   const ui::vulkan::VulkanDevice* device_ = nullptr;
   PFN_vkCmdWriteTimestamp write_timestamp_ = nullptr;
