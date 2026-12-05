@@ -8485,9 +8485,37 @@ bool VulkanCommandProcessor::Fh1TestAidsDropDraw(const Shader* pixel_shader) {
   return a.photo_live && pixel_shader && a.live.Draw(pixel_shader->ucode_data_hash());
 }
 
+// FORZA_TEST_PHOTO_LIVE: the next resolve after a held-copy draw is dropped, with its clear. The
+// first one is logged in full; one whose destination is not the scene's is counted (the 10 s
+// line) and the first such one warned about.
 bool VulkanCommandProcessor::Fh1TestAidsDropResolve() {
   Fh1TestAids& a = *fh1_test_aids_;
-  return a.photo_live && a.live.Resolve();
+  if (!a.photo_live) return false;
+  const RegisterFile& regs = *register_file_;
+  const uint32_t dest_base = regs.values[XE_GPU_REG_RB_COPY_DEST_BASE];
+  const fh1_test_aids::PhotoLive::ResolveVerdict verdict = a.live.Resolve(dest_base);
+  if (!verdict.drop) return false;
+  if (verdict.first || verdict.first_elsewhere) [[unlikely]] {
+    const uint32_t control = regs.values[XE_GPU_REG_RB_COPY_CONTROL];
+    const uint32_t dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
+    const uint32_t dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
+    const uint32_t window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+    if (verdict.first) {
+      REXGPU_INFO(
+          "FORZA_TEST_PHOTO_LIVE=1: first resolve dropped (frame {}): dest base {:08X}, control "
+          "{:08X}, dest info {:08X}, dest pitch {:08X}, window offset {:08X}",
+          frame_current_, dest_base, control, dest_info, dest_pitch, window_offset);
+    }
+    if (verdict.first_elsewhere) {
+      REXGPU_WARN(
+          "FORZA_TEST_PHOTO_LIVE=1: a dropped resolve went to {:08X}, not the scene's {:08X} "
+          "(frame {}, control {:08X}, dest info {:08X}, dest pitch {:08X}): the held copy may "
+          "have stayed",
+          dest_base, fh1_test_aids::kSceneResolveBase, frame_current_, control, dest_info,
+          dest_pitch);
+    }
+  }
+  return true;
 }
 
 // FORZA_TEST_DUMP_RESOLVE: what a resolve to the address in an armed frame wrote is copied back
@@ -8500,6 +8528,7 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
   const RegisterFile& regs = *register_file_;
   if (!a.dump->Wants(regs.values[XE_GPU_REG_RB_COPY_DEST_BASE])) return;
   ++a.resolves;
+  a.dump->Matched();
   uint32_t source_skip, offset, length;
   if (!fh1_test_aids::DumpPlace(a.dump->address(), written_address, written_length, &source_skip,
                                 &offset, &length)) {
@@ -8560,6 +8589,10 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
     info.dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
     info.dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
     info.window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+    info.source_info =
+        fh1_test_aids::SourceIsDepth(info.copy_control)
+            ? regs.values[XE_GPU_REG_RB_DEPTH_INFO]
+            : regs.values[reg::RB_COLOR_INFO::rt_register_indices[info.copy_control & 3u]];
     a.dump->Copied();
   } else {
     REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: the GPU did not finish the copy");
@@ -8610,6 +8643,11 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
     } else if (action == ta::ResolveDump::SwapAction::kWriteNothingResolved) {
       REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE: no resolve to {:08X} in the frame after the trigger",
                   a.dump->address());
+    } else if (action == ta::ResolveDump::SwapAction::kWriteNothingCopied) {
+      REXGPU_WARN(
+          "FORZA_TEST_DUMP_RESOLVE: {} resolves to {:08X} in the frame after the trigger, none "
+          "of them copied (render scale above 1, or the copy failed); nothing written",
+          a.resolves, a.dump->address());
     }
     a.copies.clear();
     a.resolves = 0;
@@ -8620,9 +8658,11 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
   if (a.photo_live) {
     REXGPU_WARN(
         "FORZA_TEST_PHOTO_LIVE=1: TEST SWITCH ON, {} held-copy draws and {} resolves dropped in "
-        "the last {:.1f} s; {} draws without a resolve in all",
+        "the last {:.1f} s; {} draws without a resolve and {} dropped resolves not to {:08X} in "
+        "all",
         a.live.draws_dropped() - a.warned_draws, a.live.resolves_dropped() - a.warned_resolves,
-        double(now - a.warned_ms) * 1e-3, a.live.unpaired());
+        double(now - a.warned_ms) * 1e-3, a.live.unpaired(), a.live.dropped_elsewhere(),
+        fh1_test_aids::kSceneResolveBase);
     a.warned_draws = a.live.draws_dropped();
     a.warned_resolves = a.live.resolves_dropped();
   }

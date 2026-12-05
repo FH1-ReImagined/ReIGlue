@@ -28,8 +28,11 @@
 
 namespace rex::graphics::fh1_test_aids {
 
-// The pixel shader that draws photo mode's held copy into EDRAM (R1 design fact 8).
+// The pixel shader that draws photo mode's held copy into EDRAM (seen in an EDRAM trace of paused
+// photo mode: the draw that reads the stored picture, 1E759000).
 constexpr uint64_t kHeldPhotoCopyPixelShader = 0x765EC96F15343447ull;
+// WorldRender, where FH1 resolves its scene, and where photo mode's held copy is resolved over it.
+constexpr uint32_t kSceneResolveBase = 0x1C4E1000u;
 
 // FORZA_TEST_PHOTO_LIVE: on only for the value "1".
 inline bool ParseOn(const char* value) {
@@ -64,11 +67,20 @@ inline bool ParseGuestAddress(const char* value, uint32_t* address) {
 }
 
 // FORZA_TEST_PHOTO_LIVE on the recorder: a draw with the held copy's pixel shader is dropped and
-// so is the next resolve of the same frame (d4206 / d4207 in the R1 step 0 trace: the resolve
-// follows the draw). A held-copy draw left without a resolve at the swap is counted, not carried
-// into the next frame.
+// so is the next resolve of the same frame (in FH1 the held copy's resolve follows its draw). A
+// held-copy draw left without a resolve at the swap is counted, not carried into the next frame.
+// The rule drops the next resolve whatever its destination, so each dropped resolve's destination
+// is checked against the scene's: one that goes elsewhere is counted (the held picture may then
+// have stayed), and a harness asserts that count is 0.
 class PhotoLive {
  public:
+  // What the recorder does with a resolve.
+  struct ResolveVerdict {
+    bool drop = false;            // drop this resolve
+    bool first = false;           // the first resolve dropped: log it in full
+    bool first_elsewhere = false; // the first dropped resolve not to kSceneResolveBase: warn
+  };
+
   // True: drop this draw.
   bool Draw(uint64_t pixel_shader_hash) {
     if (pixel_shader_hash != kHeldPhotoCopyPixelShader) return false;
@@ -76,12 +88,17 @@ class PhotoLive {
     ++draws_dropped_;
     return true;
   }
-  // True: drop this resolve.
-  bool Resolve() {
-    if (!resolve_pending_) return false;
+  // dest_base: the resolve's RB_COPY_DEST_BASE.
+  ResolveVerdict Resolve(uint32_t dest_base) {
+    ResolveVerdict verdict;
+    if (!resolve_pending_) return verdict;
     resolve_pending_ = false;
-    ++resolves_dropped_;
-    return true;
+    verdict.drop = true;
+    verdict.first = ++resolves_dropped_ == 1;
+    if (dest_base != kSceneResolveBase) {
+      verdict.first_elsewhere = ++dropped_elsewhere_ == 1;
+    }
+    return verdict;
   }
   void Swap() {
     if (resolve_pending_) ++unpaired_;
@@ -89,18 +106,23 @@ class PhotoLive {
   }
   uint64_t draws_dropped() const { return draws_dropped_; }
   uint64_t resolves_dropped() const { return resolves_dropped_; }
+  // Dropped resolves whose destination was not kSceneResolveBase (0 when the rule held).
+  uint64_t dropped_elsewhere() const { return dropped_elsewhere_; }
   uint64_t unpaired() const { return unpaired_; }
 
  private:
   bool resolve_pending_ = false;
   uint64_t draws_dropped_ = 0;
   uint64_t resolves_dropped_ = 0;
+  uint64_t dropped_elsewhere_ = 0;
   uint64_t unpaired_ = 0;
 };
 
 // FORZA_TEST_DUMP_RESOLVE's steps: a trigger seen at a swap arms the next frame; while armed,
 // each resolve to the address is copied; the swap that ends the armed frame writes the copies (if
-// any) and disarms.
+// any) and disarms. A resolve to the address that could not be copied (render scale above 1, no
+// readback buffer, the GPU wait failed) is logged where it happens; the swap then says that none
+// was copied, not that there was none.
 class ResolveDump {
  public:
   explicit ResolveDump(uint32_t address) : address_(address) {}
@@ -109,15 +131,23 @@ class ResolveDump {
 
   // At a resolve: true when it must be copied.
   bool Wants(uint32_t dest_base) const { return armed_ && dest_base == address_; }
+  // A wanted resolve was seen (Matched), and its copy made (Copied).
+  void Matched() { matched_ = true; }
   void Copied() { copied_ = true; }
 
-  enum class SwapAction { kNone, kWrite, kWriteNothingResolved };
+  enum class SwapAction { kNone, kWrite, kWriteNothingResolved, kWriteNothingCopied };
   // At a swap, trigger_seen = the trigger file was there (and was deleted). kWrite: write the
-  // copies; kWriteNothingResolved: the armed frame had no resolve to the address (log it).
+  // copies; kWriteNothingResolved: the armed frame had no resolve to the address (log it);
+  // kWriteNothingCopied: it had, but none could be copied (log it).
   SwapAction Swap(bool trigger_seen) {
     SwapAction action = SwapAction::kNone;
-    if (armed_) action = copied_ ? SwapAction::kWrite : SwapAction::kWriteNothingResolved;
+    if (armed_) {
+      action = copied_    ? SwapAction::kWrite
+               : matched_ ? SwapAction::kWriteNothingCopied
+                          : SwapAction::kWriteNothingResolved;
+    }
     armed_ = trigger_seen;
+    matched_ = false;
     copied_ = false;
     return action;
   }
@@ -125,6 +155,7 @@ class ResolveDump {
  private:
   uint32_t address_;
   bool armed_ = false;
+  bool matched_ = false;
   bool copied_ = false;
 };
 
@@ -141,19 +172,27 @@ inline bool DumpPlace(uint32_t address, uint32_t written_address, uint32_t writt
   return true;
 }
 
-// What the .json beside a dump says: the resolve's registers as the guest set them, and the bytes
-// it wrote (the .bin runs from the address to the end of the write).
+// RB_COPY_CONTROL's source select: 0-3 a colour render target, 4 and above the depth one.
+inline bool SourceIsDepth(uint32_t copy_control) { return (copy_control & 7u) >= 4; }
+
+// What the .json beside a dump says: the resolve's registers as the guest set them, and the range
+// of guest memory its copy covers (the .bin runs from the address to the end of that range).
 struct DumpInfo {
   uint64_t frame = 0;
-  uint32_t index = 0;            // the resolve's order among the frame's resolves to the address
-  uint32_t address = 0;          // RB_COPY_DEST_BASE
-  uint32_t written_address = 0;  // first byte it wrote (at or after address)
+  uint32_t index = 0;    // the resolve's order among the frame's resolves to the address
+  uint32_t address = 0;  // RB_COPY_DEST_BASE
+  // The range the resolve's copy covers, from its first byte at or after the address: the tiled
+  // extent of the destination rectangle, so it can hold bytes outside the rectangle (left as they
+  // were in guest memory), not only the pixels the resolve wrote.
+  uint32_t written_address = 0;
   uint32_t written_length = 0;
-  uint32_t copy_control = 0;     // RB_COPY_CONTROL (source select: 0-3 colour, 4 depth)
-  uint32_t dest_info = 0;        // RB_COPY_DEST_INFO (format, endian, array, slice, number)
-  uint32_t dest_pitch = 0;       // RB_COPY_DEST_PITCH (pitch and height in pixels)
-  uint32_t window_offset = 0;    // PA_SC_WINDOW_OFFSET (a tile's resolve)
-  uint32_t resolves = 0;         // resolves to the address in the armed frame
+  uint32_t copy_control = 0;   // RB_COPY_CONTROL (source select: 0-3 colour, 4 depth)
+  uint32_t dest_info = 0;      // RB_COPY_DEST_INFO (format, endian, array, slice, number)
+  uint32_t dest_pitch = 0;     // RB_COPY_DEST_PITCH (pitch and height in pixels)
+  uint32_t window_offset = 0;  // PA_SC_WINDOW_OFFSET (a tile's resolve)
+  // The source render target's RB_COLOR*_INFO (the one the source select names) or RB_DEPTH_INFO.
+  uint32_t source_info = 0;
+  uint32_t resolves = 0;  // resolves to the address in the armed frame
 };
 
 inline std::string DumpStem(uint32_t address, uint64_t frame, uint32_t index) {
@@ -163,20 +202,26 @@ inline std::string DumpStem(uint32_t address, uint64_t frame, uint32_t index) {
   return name;
 }
 
+// The .json's decoded fields: pitch and height from RB_COPY_DEST_PITCH, format (xenos
+// ColorFormat) and endian from RB_COPY_DEST_INFO, source_format from the source's info register
+// (colour: xenos ColorRenderTargetFormat; depth: 0 D24S8, 1 D24FS8). A resolve's destination is
+// always tiled ("tiled": true, for the reader's sake).
 inline std::string DumpJson(const DumpInfo& d) {
-  const uint32_t source_select = d.copy_control & 7u;
-  char text[768];
+  const bool depth = SourceIsDepth(d.copy_control);
+  const uint32_t source_format = (d.source_info >> 16) & (depth ? 1u : 0xFu);
+  char text[896];
   std::snprintf(
       text, sizeof(text),
       "{\"frame\": %llu, \"index\": %u, \"address\": \"%08X\", \"written_address\": \"%08X\", "
       "\"written_length\": %u, \"source\": \"%s\", \"copy_control\": \"%08X\", "
       "\"dest_info\": \"%08X\", \"dest_pitch\": \"%08X\", \"window_offset\": \"%08X\", "
+      "\"source_info\": \"%08X\", \"source_format\": %u, \"tiled\": true, "
       "\"pitch\": %u, \"height\": %u, \"format\": %u, \"endian\": %u, "
       "\"resolves_in_frame\": %u}\n",
       static_cast<unsigned long long>(d.frame), d.index, d.address, d.written_address,
-      d.written_length, source_select >= 4 ? "depth" : "color", d.copy_control, d.dest_info,
-      d.dest_pitch, d.window_offset, d.dest_pitch & 0x3FFFu, (d.dest_pitch >> 16) & 0x3FFFu,
-      (d.dest_info >> 7) & 0x3Fu, d.dest_info & 7u, d.resolves);
+      d.written_length, depth ? "depth" : "color", d.copy_control, d.dest_info, d.dest_pitch,
+      d.window_offset, d.source_info, source_format, d.dest_pitch & 0x3FFFu,
+      (d.dest_pitch >> 16) & 0x3FFFu, (d.dest_info >> 7) & 0x3Fu, d.dest_info & 7u, d.resolves);
   return text;
 }
 
