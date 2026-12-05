@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <string>
 
 namespace ta = rex::graphics::fh1_test_aids;
@@ -114,8 +115,8 @@ void Dump() {
   CHECK(d.armed());
   CHECK(d.Wants(0x1DAC5000u));
   CHECK(!d.Wants(0x1C4E1000u));
-  d.Copied();
-  d.Copied();  // the frame's second resolve to the address: each gets its own file
+  d.CopyIfHostVisible(true, [] {});
+  d.CopyIfHostVisible(true, [] {});  // the frame's second resolve to the address: each gets its own file
   CHECK(d.Swap(false) == Action::kWrite);
   CHECK(!d.armed() && !d.Wants(0x1DAC5000u));
   CHECK(d.Swap(false) == Action::kNone);
@@ -125,7 +126,7 @@ void Dump() {
   // A trigger at the swap that ends an armed frame arms the next one too.
   CHECK(d.Swap(true) == Action::kNone);
   d.Matched();
-  d.Copied();
+  d.CopyIfHostVisible(true, [] {});
   CHECK(d.Swap(true) == Action::kWrite);
   CHECK(d.armed());
   CHECK(d.Swap(false) == Action::kWriteNothingResolved);
@@ -216,12 +217,54 @@ void Files() {
   CHECK(m.size() < 896);  // fits the buffer with every field at its widest
 }
 
+void FailedReadback() {
+  ta::ResolveDump dump(0x2000);
+  dump.Swap(true);
+  dump.Matched();
+  bool read = false;
+  dump.CopyIfHostVisible(false, [&] { read = true; });
+  CHECK(!read);
+  CHECK(dump.Swap(false) == ta::ResolveDump::SwapAction::kWriteNothingCopied);
+}
+
+void Publication() {
+  namespace fs = std::filesystem;
+  auto root = fs::temp_directory_path() / "fh1_test_aids_publication";
+  for (unsigned n = 0; !fs::create_directory(root); ++n) {
+    root = fs::temp_directory_path() / ("fh1_test_aids_publication_" + std::to_string(n));
+  }
+  const auto stem = ta::DumpStem(0x2000, 3, 0);
+  const auto first = ta::PublishFrame(root, stem, [&](const fs::path& stage) {
+    return ta::WriteDumpFile(stage / "dump.bin", "A", 1) &&
+           ta::WriteDumpFile(stage / "dump.json", "1", 1);
+  });
+  CHECK(!first.empty());
+  const auto failed = ta::PublishFrame(root, stem, [&](const fs::path& stage) {
+    CHECK(ta::WriteDumpFile(stage / "dump.bin", "B", 1));
+    return ta::WriteDumpFile(stage / "missing" / "dump.json", "2", 1);
+  });
+  CHECK(failed.empty());
+  CHECK(std::distance(fs::directory_iterator(root), fs::directory_iterator{}) == 1);
+  const auto next = ta::PublishFrame(root, stem, [&](const fs::path& stage) {
+    return ta::WriteDumpFile(stage / "dump.bin", "B", 1) &&
+           ta::WriteDumpFile(stage / "dump.json", "2", 1);
+  });
+  CHECK(!next.empty() && next != first);
+  CHECK(std::ifstream(first / "dump.bin").get() == 'A');
+  CHECK(std::ifstream(first / "dump.json").get() == '1');
+  CHECK(std::ifstream(next / "dump.bin").get() == 'B');
+  CHECK(std::ifstream(next / "dump.json").get() == '2');
+  fs::remove_all(root);
+}
+
 }  // namespace
 
 int main() {
   Values();
   PhotoLive();
   Dump();
+  FailedReadback();
+  Publication();
   Place();
   Files();
   std::printf("test aids: all passed\n");
