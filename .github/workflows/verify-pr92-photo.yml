@@ -46,7 +46,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           mkdir capture-plugin
           foreach ($name in 'rexgpu-xenos.dll','rexruntime.dll') {
-            $file = @(Get-ChildItem out/build/win-amd64 -Recurse -Filter $name)
+            $file = @(Get-Item -LiteralPath "out/win-amd64/Release/$name")
             if ($file.Count -ne 1) { throw "Expected one $name" }
             Copy-Item $file[0].FullName capture-plugin
             Get-FileHash $file[0].FullName
