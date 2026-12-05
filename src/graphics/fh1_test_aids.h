@@ -12,7 +12,7 @@
 // resolve.trigger appears in FORZA_FRAMEDUMP_DIR (the folder the game's FORZA_SCREENSHOT_TRIGGER
 // captures go to; /tmp when unset), the recorder deletes it, copies what each resolve to that
 // address in the next frame wrote back from the GPU (waiting for it), and at that frame's swap
-// writes each to forza_resolve_<address>_f<frame>_<n>.bin in the same folder (n = its order in
+// writes each to forza_resolve_<address>_f<frame>_<n>.bin in a fresh capture subdirectory (n = its order in
 // the frame from 0; the bytes as the resolve left them in guest memory, tiled, guest endianness,
 // from the address to the end of its write, zero before its write), with a .json beside it
 // naming that resolve's registers. A frame can resolve to one address several times: FH1 resolves
@@ -24,6 +24,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace rex::graphics::fh1_test_aids {
@@ -133,7 +135,13 @@ class ResolveDump {
   bool Wants(uint32_t dest_base) const { return armed_ && dest_base == address_; }
   // A wanted resolve was seen (Matched), and its copy made (Copied).
   void Matched() { matched_ = true; }
-  void Copied() { copied_ = true; }
+  template <typename Copy>
+  void CopyIfHostVisible(bool visible, Copy copy) {
+    if (visible) {
+      copy();
+      copied_ = true;
+    }
+  }
 
   enum class SwapAction { kNone, kWrite, kWriteNothingResolved, kWriteNothingCopied };
   // At a swap, trigger_seen = the trigger file was there (and was deleted). kWrite: write the
@@ -200,6 +208,44 @@ inline std::string DumpStem(uint32_t address, uint64_t frame, uint32_t index) {
   std::snprintf(name, sizeof(name), "forza_resolve_%08X_f%llu_%u", address,
                 static_cast<unsigned long long>(frame), index);
   return name;
+}
+
+// Reserve a sibling staging directory exclusively. Only a completed, closed frame is
+// renamed into view. A repeated frame number (including across game runs) gets a new path.
+template <typename WriteFrame>
+std::filesystem::path PublishFrame(const std::filesystem::path& root, const std::string& stem,
+                                   WriteFrame write_frame) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  for (uint32_t n = 0; ; ++n) {
+    const auto dest = root / (stem + "_capture_" + std::to_string(n));
+    const auto stage = root / (dest.filename().string() + ".partial");
+    if (fs::exists(dest, ec)) continue;
+    if (ec) return {};
+    if (!fs::create_directory(stage, ec)) {
+      if (!ec || ec == std::errc::file_exists) continue;
+      return {};
+    }
+    // Another writer may have renamed its staging directory just before our reservation.
+    if (fs::exists(dest, ec)) {
+      fs::remove(stage, ec);
+      if (ec) return {};
+      continue;
+    }
+    if (!ec && write_frame(stage)) {
+      fs::rename(stage, dest, ec);
+      if (!ec) return dest;
+    }
+    fs::remove_all(stage, ec);
+    return {};
+  }
+}
+
+inline bool WriteDumpFile(const std::filesystem::path& path, const void* data, size_t size) {
+  std::ofstream out(path, std::ios::binary);
+  out.write(static_cast<const char*>(data), size);
+  out.close();
+  return bool(out);
 }
 
 // The .json's decoded fields: pitch and height from RB_COPY_DEST_PITCH, format (xenos
