@@ -10,8 +10,9 @@
 //
 // FORZA_TEST_DUMP_RESOLVE=<guest address> (hex, e.g. 1DAC5000 = WorldDepth): when the file
 // resolve.trigger appears in FORZA_FRAMEDUMP_DIR (the folder the game's FORZA_SCREENSHOT_TRIGGER
-// captures go to; /tmp when unset), the recorder deletes it, copies what each resolve to that
-// address in the next frame wrote back from the GPU (waiting for it), and at that frame's swap
+// captures go to; /tmp when unset, which on Windows is \tmp on the current drive), the recorder
+// deletes it, copies what each resolve to that address in the next frame wrote back from the GPU
+// (waiting for it), and at that frame's swap
 // writes each to forza_resolve_<address>_f<frame>_<n>.bin (n = its order in the frame from 0; the
 // bytes as the resolve left them in guest memory, tiled, guest endianness, from the address to the
 // end of its write, zero before its write), with a .json beside it naming that resolve's

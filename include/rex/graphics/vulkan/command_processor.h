@@ -829,9 +829,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   struct Fh1WorldAo;
   Fh1WorldAo* fh1_world_ao_ = nullptr;
   // 0681 (test only): the picture-test aids FORZA_TEST_PHOTO_LIVE and FORZA_TEST_DUMP_RESOLVE
-  // (src/graphics/fh1_test_aids.h); null unless one of them is set.
+  // (src/graphics/fh1_test_aids.h); their state is fh1_test_aids_, the class's last member.
   struct Fh1TestAids;
-  Fh1TestAids* fh1_test_aids_ = nullptr;
   void Fh1TestAidsSetup();
   void Fh1TestAidsShutdown();
   bool Fh1TestAidsDropDraw(const Shader* pixel_shader);
@@ -1262,6 +1261,10 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   // Temporary storage for memexport stream constants used in the draw.
   std::vector<draw_util::MemExportRange> memexport_ranges_;
+
+  // 0681 (test only): null unless FORZA_TEST_PHOTO_LIVE or FORZA_TEST_DUMP_RESOLVE is set. Last,
+  // so that no other member's offset moves.
+  Fh1TestAids* fh1_test_aids_ = nullptr;
 };
 
 }  // namespace rex::graphics::vulkan

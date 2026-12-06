@@ -8436,6 +8436,9 @@ struct VulkanCommandProcessor::Fh1TestAids {
   void* mapping = nullptr;
   uint32_t size = 0;
   bool scaled_logged = false;
+  // The GPU did not finish a dump's copy: its submission is still open with the copy into
+  // `buffer` pending, so the buffer must not be replaced; no more dumps this session.
+  bool copy_unfinished = false;
   uint64_t dumps = 0;
   int64_t warned_ms = 0;
   uint64_t warned_draws = 0;
@@ -8548,6 +8551,7 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
   if (!a.dump->Wants(regs.values[XE_GPU_REG_RB_COPY_DEST_BASE])) return;
   ++a.resolves;
   a.dump->Matched();
+  if (a.copy_unfinished) return;  // matched, not copied (the frame's swap says so)
   uint32_t source_skip, offset, length;
   if (!fh1_test_aids::DumpPlace(a.dump->address(), written_address, written_length, &source_skip,
                                 &offset, &length)) {
@@ -8618,7 +8622,10 @@ void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
               : regs.values[reg::RB_COLOR_INFO::rt_register_indices[info.copy_control & 3u]];
     });
   } else {
-    REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: the GPU did not finish the copy");
+    REXGPU_ERROR(
+        "FORZA_TEST_DUMP_RESOLVE: the GPU did not finish the copy; no more resolves are dumped "
+        "this session");
+    a.copy_unfinished = true;
   }
   BeginSubmission(true);
 }
