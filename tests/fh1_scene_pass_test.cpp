@@ -111,6 +111,13 @@ void TestClassify() {
   f = ClearView();
   f.edram_mode = 5;  // depth only
   assert(!IsClearViewDraw(f));
+  f = ClearView();
+  f.z_enable = false;  // writing depth needs the test on
+  assert(!IsClearViewDraw(f));
+  // The half-pitch view is the 4x one only: 640 at 2x is another layout and opens no scope.
+  f = ClearView();
+  f.msaa = kMsaa2X;
+  assert(Classify(f) == Binding::kOther);
   assert(HasNoTarget(NoTarget()));
   assert(!HasNoTarget(SceneDraw()));
   f = NoTarget();
@@ -236,11 +243,11 @@ void TestScopeEdges() {
   assert(scope.state() == State::kIdle);
 }
 
-// The session's start-up order (the hook runs before the arming: one ss_f_resolved_draw in the
-// first scoped frame of every run). The game's first use of the scene's bases is one clear view,
-// a 320x192 render on the 1x surface, its clearing colour resolve (320x192, colour only), then a
-// mip chain on the 1x surface: not the scene. It stays stock; the scene's clear-view pair arms the
-// scope.
+// The session's start (the hook runs before the arming: one ss_f_resolved_draw in the first
+// scoped frame of every run). The game's first use of the scene's bases is the post chain with no
+// scene before it: one clear view, a 320x192 render on the 1x surface, its clearing colour resolve
+// (320x192, colour only), then a mip chain on the 1x surface. It stays stock; the scene's
+// clear-view pair arms the scope.
 void TestStartUpOrder() {
   Scope scope;
   assert(!scope.armed() && scope.state() == State::kIdle);
@@ -291,7 +298,8 @@ void TestStartUpOrder() {
   assert(!scope.OnSwap() && scope.armed());
   assert(scope.OnDraw(ClearView()).opened);
   assert(scope.OnSwap());
-  // Once armed, the start-up order is counted as before (the counter keeps its meaning).
+  // Once armed, the post chain without the scene opens a scope at its one clear view and is
+  // counted (the acceptance's 2 clear views in every scoped frame catch it).
   assert(scope.OnDraw(ClearView()).opened);
   assert(scope.OnDraw(small).routed);
   scope.OnClearingColorResolve();
@@ -326,6 +334,13 @@ void TestHandOffFailure() {
   scope.OnDraw(ClearView());
   assert(!EndAtClearingColorResolve(scope, [] { return false; }));
   assert(scope.OnSwap() && scope.state() == State::kIdle);
+  // An armed scope does not open at a 640 view at 2x.
+  {
+    Scope armed = ArmedScope();
+    DrawFields view2x = ClearView();
+    view2x.msaa = kMsaa2X;
+    assert(!armed.OnDraw(view2x).opened && armed.state() == State::kIdle);
+  }
 
   // FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF.
   assert(ParseFailEvery("1") == 1 && ParseFailEvery("50") == 50);
@@ -336,6 +351,62 @@ void TestHandOffFailure() {
   assert(FailsHandOff(1, 1) && FailsHandOff(1, 2));
   assert(!FailsHandOff(3, 1) && !FailsHandOff(3, 2) && FailsHandOff(3, 3) && !FailsHandOff(3, 4) &&
          FailsHandOff(3, 6));
+}
+
+// FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF in the game's order. The scene's hand-off fails, so the
+// scope stays open past the scene; what comes next in the frame decides where it ends.
+DrawFields SmallRender() {  // the post chain's 320x192 render and mip chain: 1x surface, no depth
+  DrawFields f = SceneDraw();
+  f.z_enable = false;
+  f.z_write = false;
+  f.primitive_type = kPrimitiveRectangleList;
+  f.window_space_xy = true;
+  return f;
+}
+void FailedSceneHandOff(Scope& scope) {
+  assert(scope.OnDraw(ClearView()).opened);
+  assert(scope.OnDraw(ClearView()).routed);
+  assert(scope.OnDraw(SceneDraw()).routed);
+  assert(scope.TakesResolve(SceneDraw(), true, 4));  // the depth resolve
+  assert(!EndAtClearingColorResolve(scope, [] { return false; }));
+  assert(scope.active());
+}
+void TestHandOffFailureInFrame() {
+  // Free roam: the post chain follows. Its clear view and 320x192 render go to the image, its
+  // 320x192 clearing colour resolve is taken and hands off (3 clear views, 3 resolves in the
+  // frame), and its next draw on the 1x surface counts one signature draw in Resolved.
+  Scope scope = ArmedScope();
+  FailedSceneHandOff(scope);
+  Route r = scope.OnDraw(NoTarget());  // the one-vertex draws after the scene's resolves
+  assert(r.routed && r.no_target && r.fault == Fault::kNone);
+  r = scope.OnDraw(ClearView());
+  assert(r.routed && r.clear_view && !r.opened);
+  assert(scope.OnDraw(SmallRender()).routed);
+  assert(scope.TakesResolve(SmallRender(), false, 0));
+  assert(EndAtClearingColorResolve(scope, [] { return true; }));
+  assert(scope.state() == State::kResolved);
+  assert(scope.OnDraw(SmallRender()).fault == Fault::kResolvedSignatureDraw);
+  assert(scope.state() == State::kDone && !scope.OnDraw(SmallRender()).routed);
+  assert(!scope.OnSwap());
+
+  // Photo mode, the frames before the held copy is shown: a draw to another target comes first
+  // (stock, counted as not routed), then the held copy on the 1x surface (routed), whose
+  // whole-surface clearing colour resolve is taken and hands off; the post chain's clear view
+  // then ends the scope with no fault (2 clear views in the frame).
+  FailedSceneHandOff(scope);
+  DrawFields other = SceneDraw();
+  other.color_base = 1440;
+  other.depth_base = 2000;
+  r = scope.OnDraw(other);
+  assert(!r.routed && r.fault == Fault::kNotRouted && scope.active());
+  DrawFields held_copy = SmallRender();
+  r = scope.OnDraw(held_copy);
+  assert(r.routed && r.fault == Fault::kNone);
+  assert(scope.TakesResolve(held_copy, false, 0));
+  assert(EndAtClearingColorResolve(scope, [] { return true; }));
+  r = scope.OnDraw(ClearView());
+  assert(!r.routed && r.fault == Fault::kNone && scope.state() == State::kDone);
+  assert(!scope.OnSwap());
 }
 
 void TestBands() {
@@ -420,6 +491,7 @@ int main() {
   TestScopeEdges();
   TestStartUpOrder();
   TestHandOffFailure();
+  TestHandOffFailureInFrame();
   TestBands();
   TestPassCause();
   TestSwitches();

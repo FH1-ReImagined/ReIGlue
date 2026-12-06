@@ -149,12 +149,16 @@ struct Route {
 // Resolved at the scene's clearing colour resolve, ended by the first draw after it, never
 // reopened before the swap.
 //
-// Armed once per session: the scene's own pattern is two clear views in a row, and the game's
-// first use of these bases at start-up is not the scene (measured: one clear view, then a
+// Armed once per session: the scene's own pattern is two clear views in a row. The post chain,
+// which runs after the scene in every frame, binds the same bases with one clear view, then a
 // 320x192 render whose clearing colour resolve covers only 320x192, colour only, then a mip
-// chain on the 1x surface). Until the pair has been seen, a clear view stays stock and the
-// scope opens at a second one right after it (it clears the image as the first would have);
-// after that the scope opens at the first clear view of each frame.
+// chain on the 1x surface (measured); at start-up the game runs it once with no scene before
+// it. Until the pair has been seen, a clear view stays stock and the scope opens at a second one
+// right after it (it clears the image as the first would have); after that the scope opens at
+// the first clear view of each frame. So a later frame that ran the post chain without the
+// scene would open a scope at the post chain's single clear view: not seen on any measured
+// route, and the acceptance checks for it (2 clear views in every scoped frame after the
+// arming one). PR 1b's PASS_BEGIN replaces the pattern.
 class Scope {
  public:
   State state() const { return state_; }
@@ -240,8 +244,11 @@ class Scope {
 // The scene's clearing colour resolve ends it: the hand-off first (the scene's 1x targets made if
 // missing, owning its EDRAM ranges, cleared with the resolve's values), and the scope Resolved only
 // once that completed. A failed hand-off (a 1x target could not be made) fails the resolve and
-// leaves the scope active: the draws after it stay on the image, and the scene's next clearing
-// colour resolve, or the swap, hands off again (a fault either way).
+// leaves the scope active: the draws after it stay on the image, and the next clearing colour
+// resolve of the 1x surface in the frame, or the swap, hands off again (a fault either way). In
+// the game's order that resolve is not the scene's: in free roam it is the post chain's 320x192
+// colour-only one (which clears only that rectangle; its next draw on the 1x surface then counts
+// a signature draw in Resolved), in photo mode the held copy's whole-surface one.
 template <typename HandOff>
 inline bool EndAtClearingColorResolve(Scope& scope, HandOff&& hand_off) {
   if (!hand_off()) {
