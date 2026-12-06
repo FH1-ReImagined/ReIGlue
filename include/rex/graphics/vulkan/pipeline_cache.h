@@ -344,8 +344,18 @@ class VulkanPipelineCache {
 
   // Description that can be passed from the command processor thread to the
   // creation threads, with everything needed from caches pre-looked-up.
+#if REX_PLATFORM_MAC
+  enum class CreationSource : uint8_t { kNormal, kLookahead, kMoltenVKFirstUse };
+#endif
   struct PipelineCreationArguments {
     uint8_t priority = 0;
+#if REX_PLATFORM_MAC
+    CreationSource source = CreationSource::kNormal;
+    bool CountAsFailedLookahead() const { return source == CreationSource::kLookahead; }
+#else
+    // Only lookahead can have a pending worker without a drawable placeholder.
+    bool CountAsFailedLookahead() const { return true; }
+#endif
     std::pair<const PipelineDescription, Pipeline>* pipeline = nullptr;
     const PipelineLayoutProvider* pipeline_layout = nullptr;
     // Guest shader translation (VS or TES depending on host vertex type).
@@ -508,6 +518,7 @@ class VulkanPipelineCache {
   std::atomic<uint32_t> driver_cache_reused_{0};
   std::atomic<uint32_t> driver_cache_compiled_{0};
   std::atomic<uint32_t> driver_cache_rebuilt_{0};
+  std::atomic<uint32_t> driver_cache_unchanged_libraries_{0};
   void CreationThread(size_t thread_index);
   void CreateQueuedPipelinesOnProcessorThread();
   void ProcessDeferredPipelineDestructions(bool force_all);
