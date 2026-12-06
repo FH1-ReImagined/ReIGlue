@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- rexglue.exe's application manifest (Windows), embedded as its RT_MANIFEST resource by
+     rexglue_manifest.rc.in; the linker's own default manifest is off (/MANIFEST:NO).
+     asInvoker is what the linker's default manifest said. activeCodePage UTF-8 makes the
+     process's ANSI code page UTF-8 (Windows 10 version 1903 and newer; older Windows ignores
+     it): std::filesystem::path::string(), narrow argv and the -A APIs then use UTF-8, which is
+     what toml++ and the rest of the tool expect in a std::string path. Without it a project in
+     a folder whose path has letters such as n with tilde or Cyrillic fails to load its includes. -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>
