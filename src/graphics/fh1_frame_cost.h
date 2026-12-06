@@ -27,6 +27,11 @@ struct Frame {
   // over many frames; CpuClock below).
   bool cpu_per_frame = true;
   double gpu_wait_ms = 0;    // blocked on GPU fences (frames in flight, readbacks, trims)
+#if defined(__APPLE__)
+  // Record the two parts of the GPU wait separately for the Mac slow-frame report.
+  double submission_thread_wait_ms = 0;
+  double device_fence_wait_ms = 0;
+#endif
   double guest_wait_ms = 0;  // WAIT_REG_MEM: waiting for the game to write a value
   uint32_t draws = 0;
   uint32_t textures_created = 0;
@@ -79,6 +84,10 @@ struct Frame {
     cpu_ms += o.cpu_ms;
     cpu_per_frame = cpu_per_frame && o.cpu_per_frame;
     gpu_wait_ms += o.gpu_wait_ms;
+#if defined(__APPLE__)
+    submission_thread_wait_ms += o.submission_thread_wait_ms;
+    device_fence_wait_ms += o.device_fence_wait_ms;
+#endif
     guest_wait_ms += o.guest_wait_ms;
     draws += o.draws;
     textures_created += o.textures_created;

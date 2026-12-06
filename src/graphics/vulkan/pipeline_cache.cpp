@@ -21,6 +21,10 @@
 #include <chrono>
 #include <unordered_set>
 #include <rex/graphics/shader_warmup.h>
+#if REX_PLATFORM_MAC
+#include <rex/graphics/shader_store_file.h>
+#include "fh1_geometry_prebuild.h"
+#endif
 #include "fh1_pipeline_lookahead.h"
 #include "fh1_shader_load_memo.h"
 #include <string>
@@ -68,6 +72,13 @@ REXCVAR_DEFINE_INT32(
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+#if REX_PLATFORM_MAC
+REXCVAR_DEFINE_BOOL(vulkan_moltenvk_async_first_use, true, "GPU/Vulkan",
+                    "Queue a new asynchronous MoltenVK pipeline directly on its creation thread")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
+#endif
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -482,6 +493,7 @@ void VulkanPipelineCache::DestroyDriverPipelineCache() {
   driver_cache_reused_ = 0;
   driver_cache_compiled_ = 0;
   driver_cache_rebuilt_ = 0;
+  driver_cache_unchanged_libraries_ = 0;
 }
 
 void VulkanPipelineCache::InitializeDriverPipelineCache(const std::filesystem::path& root,
@@ -659,21 +671,26 @@ void VulkanPipelineCache::CreatePipelineWithDriverCache(
     }
     return;
   }
-  // Without a seeded cache the data is that of this pipeline alone. A reported miss means
-  // the cache now holds the unused entry besides the new pipeline. Without a report, the
-  // data tells.
-  driver_cache_file::Outcome outcome = driver_cache_file::Outcome::kStored;
-  if (seeded) {
-    outcome = reported ? driver_cache_file::Outcome::kStale
-                       : driver_cache_file::Classify(&seed, data);
-  }
+  // MoltenVK caches shader libraries. Its overall feedback can report a pipeline miss
+  // even when the serialized library cache is unchanged. Inspect its payload just as
+  // we do for drivers without feedback, keeping the usual stale growth limit.
+  using driver_cache_file::CacheContents;
+  const CacheContents contents = vulkan_device->properties().driverID == VK_DRIVER_ID_MOLTENVK
+                                     ? CacheContents::kShaderLibraries
+                                     : CacheContents::kCompletePipelines;
+  const auto outcome = driver_cache_file::Classify(seeded ? &seed : nullptr, data, reported, contents);
   driver_cache_file::Entry entry;
   bool changed = true;
   switch (outcome) {
     case driver_cache_file::Outcome::kReused:
       entry = seed;
       changed = false;
-      ++driver_cache_reused_;
+      if (reported) {
+        ++driver_cache_compiled_;
+        ++driver_cache_unchanged_libraries_;
+      } else {
+        ++driver_cache_reused_;
+      }
       break;
     case driver_cache_file::Outcome::kStored: {
       const size_t fresh_size = seeded ? seed.fresh_size : data.size();
@@ -784,6 +801,9 @@ void VulkanPipelineCache::LogDriverPipelineCacheUse() {
               "compiled ({} stale entries rebuilt)",
               driver_cache_reused_.load(), driver_cache_compiled_.load(),
               driver_cache_rebuilt_.load());
+  if (uint32_t unchanged = driver_cache_unchanged_libraries_.load()) {
+    REXGPU_INFO("MoltenVK: {} compiled pipelines retained unchanged shader library caches", unchanged);
+  }
 }
 
 void VulkanPipelineCache::SaveDriverPipelineCache() {
@@ -985,6 +1005,26 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   }
   ++shader_storage_index_;
   shader_storage_file_flush_needed_ = false;
+#if REX_PLATFORM_MAC
+  auto load_record = [&](const ShaderStoredHeader& header, const std::vector<uint32_t>& ucode) {
+    const uint64_t hash = XXH3_64bits(ucode.data(), ucode.size() * sizeof(uint32_t));
+    if (hash != header.ucode_data_hash) return false;
+    VulkanShader* shader = LoadShader(header.type, ucode.data(), header.ucode_dword_count, hash);
+    shader->set_ucode_storage_index(shader_storage_index_);  // already stored, including duplicates
+    return true;
+  };
+  if (!shader_store_file::Prepare<ShaderStoredHeader>(
+          shader_storage_file_, {0x48534558, rex::byte_swap(ShaderStoredHeader::kVersion)},
+          load_record, rex::filesystem::TruncateStdioFile)) {
+    REXGPU_ERROR("Could not read or prepare the guest shader store for appending: {}",
+                 rex::path_to_utf8(shader_storage_file_path));
+    fclose(shader_storage_file_);
+    shader_storage_file_ = nullptr;
+    fclose(pipeline_storage_file_);
+    pipeline_storage_file_ = nullptr;
+    return;
+  }
+#else
   struct {
     uint32_t magic;
     uint32_t version_swapped;
@@ -1034,6 +1074,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     fwrite(&shader_storage_file_header, sizeof(shader_storage_file_header), 1,
            shader_storage_file_);
   }
+#endif
 
   // The shader prebuild: the listed pipelines this device and partition can use, with the
   // shaders the launcher rebuilt from the player's game files. They are created with the stored
@@ -1246,15 +1287,29 @@ void VulkanPipelineCache::ImportShaderPrebuild(
     target.unused_modification_bits = UINT64_C(1) << 63;
   }
   const prebuild::SelectResult selected = prebuild::Select(list.entries, target);
+#if REX_PLATFORM_MAC
+  // A shared list may come from a device with a different SPIR-V contraction policy.
+  // Use the same device default as GetCurrentPixelShaderModification before hashing or
+  // queuing translations, so the prebuilt pipeline matches the first draw.
+  const SpirvShaderTranslator::Modification default_pixel_modification(
+      shader_translator_->GetDefaultPixelShaderModification(0));
+#endif
 
   std::unordered_set<PipelineDescription, PipelineDescription::Hasher> known;
   known.reserve(descriptions.size());
   for (const PipelineStoredDescription& stored : descriptions) known.insert(stored.description);
+#if REX_PLATFORM_MAC
+  size_t geometry_variants_added = 0;
+#endif
   size_t added = 0, stored_already = 0, unsupported = 0, without_shaders = 0;
   for (const prebuild::Entry& entry : selected.entries) {
     PipelineStoredDescription stored;
     stored.description.Reset();
     prebuild::ToDescription(entry, stored.description);
+#if REX_PLATFORM_MAC
+    const bool geometry_specialized =
+        SpecializePrebuildGeometry(stored.description, command_processor_.GetPrimitiveProcessor());
+#endif
     if (!ArePipelineRequirementsMet(stored.description)) {
       ++unsupported;
       continue;
@@ -1276,6 +1331,9 @@ void VulkanPipelineCache::ImportShaderPrebuild(
           stored.description.vertex_shader_modification);
       SpirvShaderTranslator::Modification pixel_modification(
           stored.description.pixel_shader_modification);
+#if REX_PLATFORM_MAC
+      pixel_modification.pixel.allow_contraction = default_pixel_modification.pixel.allow_contraction;
+#endif
       ApplyFh1DirtSeamModification(pixel_shader, vertex_modification, pixel_modification);
       stored.description.vertex_shader_modification = vertex_modification.value;
       stored.description.pixel_shader_modification = pixel_modification.value;
@@ -1293,6 +1351,9 @@ void VulkanPipelineCache::ImportShaderPrebuild(
                                   stored.description.pixel_shader_modification);
     }
     ++added;
+#if REX_PLATFORM_MAC
+    if (geometry_specialized) ++geometry_variants_added;
+#endif
   }
   REXGPU_INFO(
       "Vulkan shader prebuild: {} of {} listed pipelines added ({} shaders read; for this "
@@ -1301,6 +1362,11 @@ void VulkanPipelineCache::ImportShaderPrebuild(
       added, list.entries.size() + list.invalid, shader_count, selected.entries.size(),
       stored_already, selected.other_partition, selected.unused_variant, unsupported,
       without_shaders, list.invalid);
+#if REX_PLATFORM_MAC
+  if (geometry_variants_added) {
+    REXGPU_INFO("MoltenVK shader prebuild: {} geometry variants added", geometry_variants_added);
+  }
+#endif
 }
 
 void VulkanPipelineCache::ShutdownShaderStorage() {
@@ -1913,6 +1979,31 @@ bool VulkanPipelineCache::ConfigurePipeline(
   bool queued_async_creation = false;
   if (use_async) {
     creation_arguments_real.priority = async_priority;
+#if REX_PLATFORM_MAC
+    // Async draws use the pending flag to hold/skip until the real pipeline exists.
+    // Compiling a dummy Metal pipeline here only delays the worker that can finish the draw.
+    const bool direct_to_worker = pipeline_handle_out &&
+        command_processor_.GetVulkanDevice()->properties().driverID == VK_DRIVER_ID_MOLTENVK &&
+        REXCVAR_GET(vulkan_moltenvk_async_first_use);
+    if (direct_to_worker) {
+      creation_arguments_real.source = CreationSource::kMoltenVKFirstUse;
+    }
+    queued_async_creation = fh1_pipeline_lookahead::QueueFirstUsePipeline(
+        pipeline.second.is_placeholder, !direct_to_worker,
+        [&]() {
+          PipelineCreationArguments placeholder;
+          return TryGetPipelineCreationArgumentsForDescription(description, &pipeline, placeholder,
+                                                               true) &&
+                 EnsurePipelineCreated(placeholder, placeholder_pixel_shader_);
+        },
+        [&]() {
+          {
+            std::lock_guard<std::mutex> lock(creation_request_lock_);
+            creation_queue_.push(creation_arguments_real);
+          }
+          creation_request_cond_.notify_one();
+        });
+#else
     PipelineCreationArguments creation_arguments_placeholder;
     if (TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
                                                       creation_arguments_placeholder, true)) {
@@ -1928,6 +2019,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
         pipeline.second.is_placeholder.store(false, std::memory_order_release);
       }
     }
+#endif
   }
 
   if (!queued_async_creation && !EnsurePipelineCreated(creation_arguments_real)) {
@@ -1961,6 +2053,9 @@ bool VulkanPipelineCache::ConfigurePipeline(
   if (pipeline_handle_out) {
     *pipeline_handle_out = &pipeline.second;
   }
+#if REX_PLATFORM_MAC
+  if (creation_arguments_real.source == CreationSource::kMoltenVKFirstUse) return true;
+#endif
   return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
 }
 
@@ -2015,6 +2110,9 @@ VulkanPipelineCache::AheadResult VulkanPipelineCache::QueuePipelineAhead(
   // waits); the creation thread clears the mark when it is done.
   pipeline.second.is_placeholder.store(true, std::memory_order_release);
   pipeline.second.fh1_ahead = true;
+#if REX_PLATFORM_MAC
+  creation_arguments.source = CreationSource::kLookahead;
+#endif
   {
     std::lock_guard<std::mutex> lock(creation_request_lock_);
     creation_queue_.push(creation_arguments);
@@ -2086,11 +2184,21 @@ void VulkanPipelineCache::GetPipelineAndLayoutByHandle(
     return;
   }
   const auto* pipeline = reinterpret_cast<const Pipeline*>(handle);
+#if REX_PLATFORM_MAC
+  // The worker releases this flag after publishing both real handles. Reading it last
+  // could combine the old null handle with a newly observed ready flag.
+  if (is_placeholder_out) {
+    *is_placeholder_out = pipeline->is_placeholder.load(std::memory_order_acquire);
+  }
+  pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
+  pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
+#else
   pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
   pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
   if (is_placeholder_out) {
     *is_placeholder_out = pipeline->is_placeholder.load(std::memory_order_acquire);
   }
+#endif
 }
 
 bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& translator,
@@ -4732,10 +4840,16 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     const auto create_start = std::chrono::steady_clock::now();
     CreatePipelineWithDriverCache(description, pipeline_create_info, pipeline, create_result);
     // FH1 (#614): each real pipeline's driver time, whichever thread built it (frame cost CSV).
-    fh1_frame_cost::GetBackground().AddPipeline(uint64_t(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
-                                                              create_start)
-            .count()));
+    const auto driver_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - create_start).count();
+    fh1_frame_cost::GetBackground().AddPipeline(uint64_t(driver_us));
+#if REX_PLATFORM_MAC
+    if (creation_arguments.source == CreationSource::kMoltenVKFirstUse && driver_us >= 30000) {
+      REXGPU_INFO("MoltenVK first-use pipeline {:016X} (VS {:016X}, PS {:016X}): {:.1f} ms",
+                  description.GetHash(), description.vertex_shader_hash, description.pixel_shader_hash,
+                  driver_us * 0.001);
+    }
+#endif
   }
   if (create_result != VK_SUCCESS) {
     uint64_t ps_hash = creation_arguments.pixel_shader
@@ -4754,16 +4868,27 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   }
   bool was_placeholder =
       creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
+#if REX_PLATFORM_MAC
+  creation_arguments.pipeline->second.pipeline_layout.store(creation_arguments.pipeline_layout,
+                                                            std::memory_order_release);
+  VkPipeline old_pipeline =
+      creation_arguments.pipeline->second.pipeline.exchange(pipeline, std::memory_order_acq_rel);
+#else
   VkPipeline old_pipeline =
       creation_arguments.pipeline->second.pipeline.exchange(pipeline, std::memory_order_acq_rel);
   creation_arguments.pipeline->second.pipeline_layout.store(creation_arguments.pipeline_layout,
                                                             std::memory_order_release);
+#endif
   // FH1 (#378): the log's pipeline summary (fh1_pipeline_lookahead.h).
   if (creating_placeholder) {
     fh1_pipeline_lookahead::stats.placeholders.fetch_add(1, std::memory_order_relaxed);
   } else {
     fh1_pipeline_lookahead::stats.created.fetch_add(1, std::memory_order_relaxed);
+#if REX_PLATFORM_MAC
+    if (creation_arguments.source == CreationSource::kLookahead) {
+#else
     if (was_placeholder && old_pipeline == VK_NULL_HANDLE) {
+#endif
       fh1_pipeline_lookahead::stats.created_ahead.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -4814,7 +4939,9 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
                                                            std::memory_order_release);
         // FH1 (#378): one started ahead (no placeholder) is not being built any more.
         if (has_placeholder) {
-          fh1_pipeline_lookahead::stats.failed_ahead.fetch_add(1, std::memory_order_relaxed);
+          if (creation_arguments.CountAsFailedLookahead()) {
+            fh1_pipeline_lookahead::stats.failed_ahead.fetch_add(1, std::memory_order_relaxed);
+          }
           creation_arguments.pipeline->second.is_placeholder.store(false,
                                                                    std::memory_order_release);
         }
@@ -4852,7 +4979,9 @@ void VulkanPipelineCache::CreateQueuedPipelinesOnProcessorThread() {
         creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE,
                                                            std::memory_order_release);
         if (has_placeholder) {  // FH1 (#378): as in CreationThread
-          fh1_pipeline_lookahead::stats.failed_ahead.fetch_add(1, std::memory_order_relaxed);
+          if (creation_arguments.CountAsFailedLookahead()) {
+            fh1_pipeline_lookahead::stats.failed_ahead.fetch_add(1, std::memory_order_relaxed);
+          }
           creation_arguments.pipeline->second.is_placeholder.store(false,
                                                                    std::memory_order_release);
         }
