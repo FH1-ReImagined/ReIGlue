@@ -508,6 +508,17 @@ class RenderTargetCache {
     ++update_state_generation_;
   }
 
+  // FH1 (0690, the scene surface, vulkan/fh1_scene_surface.h): binds two render targets that are
+  // outside the EDRAM ownership map (no ownership change, no transfer) as this draw's targets,
+  // both kept bound for the whole scene whatever the draw writes (used_bits: 1 depth, 2 colour).
+  void BindDetachedRenderTargets(RenderTarget* depth, RenderTarget* color, uint32_t used_bits);
+  // After the scene: the 1x targets of its EDRAM ranges are made if missing (a key owning a
+  // range without a target would be used unchecked by the next resolve's dump and skipped by a
+  // transfer), then own the ranges without a transfer, as the scene's stock one-pass draws would
+  // leave them before their clearing resolve.
+  bool TakeOwnershipWithoutTransfer(RenderTargetKey color_key, uint32_t color_tiles,
+                                    RenderTargetKey depth_key, uint32_t depth_tiles);
+
   // FH1 (#45): what Update's result depends on besides the cache's own state: the registers it
   // reads, its arguments and the height the draw may cover. Two Updates with equal inputs and
   // no change to the cache between them (update_state_generation) bind, own and transfer the
