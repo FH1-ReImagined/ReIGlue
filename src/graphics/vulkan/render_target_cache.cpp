@@ -6849,33 +6849,39 @@ VkPipeline VulkanRenderTargetCache::GetResolveCopyPipeline(
   if (!resolve_specialized_pipelines_) {
     return generic;
   }
-  // The full copy shaders (format conversions through float math) are never specialized.
+  VkPipeline pipeline = generic;
   if (size_t(copy_shader) >= resolve_specialization::kShaderCount) {
+    // The full copy shaders (format conversions through float math) are never specialized.
     ++resolve_full_dispatches_;
-    return generic;
+  } else {
+    const uint32_t words[resolve_specialization::kWordCount] = {
+        constants.dest_relative.edram_info.packed, constants.dest_relative.coordinate_info.packed,
+        constants.dest_relative.dest_info.value,
+        constants.dest_relative.dest_coordinate_info.packed};
+    const VkPipeline specialized = resolve_specialized_pipelines_->Get(
+        resolve_specialization::MakeKey(uint32_t(copy_shader), words));
+    if (specialized) {
+      ++resolve_specialized_dispatches_;
+      pipeline = specialized;
+    } else {
+      ++resolve_generic_dispatches_;
+    }
   }
-  const uint32_t words[resolve_specialization::kWordCount] = {
-      constants.dest_relative.edram_info.packed, constants.dest_relative.coordinate_info.packed,
-      constants.dest_relative.dest_info.value, constants.dest_relative.dest_coordinate_info.packed};
-  const VkPipeline specialized = resolve_specialized_pipelines_->Get(
-      resolve_specialization::MakeKey(uint32_t(copy_shader), words));
+  // At 1, 2, 4, 8... pipelines built (or failed), and at 1024, 2048, 4096... resolve copies.
   const auto& counts = resolve_specialized_pipelines_->counts();
-  // At 1, 2, 4, 8... built.
-  if (counts.built + counts.failed > resolve_specialized_logged_built_ &&
-      !((counts.built + counts.failed) & (counts.built + counts.failed - 1))) {
-    resolve_specialized_logged_built_ = counts.built + counts.failed;
+  const uint64_t finished = counts.built + counts.failed;
+  const uint64_t dispatches =
+      resolve_specialized_dispatches_ + resolve_generic_dispatches_ + resolve_full_dispatches_;
+  if ((finished > resolve_specialized_logged_built_ && !(finished & (finished - 1))) ||
+      (dispatches >= 1024 && !(dispatches & (dispatches - 1)))) {
+    resolve_specialized_logged_built_ = finished;
     REXGPU_INFO(
         "Resolve copy pipelines: {} specialized built, {} failed, {} queued; {} resolves used one, "
         "{} a generic fast one, {} a full one",
-        counts.built, counts.failed, counts.requested - counts.built - counts.failed,
-        resolve_specialized_dispatches_, resolve_generic_dispatches_, resolve_full_dispatches_);
+        counts.built, counts.failed, counts.requested - finished, resolve_specialized_dispatches_,
+        resolve_generic_dispatches_, resolve_full_dispatches_);
   }
-  if (specialized) {
-    ++resolve_specialized_dispatches_;
-    return specialized;
-  }
-  ++resolve_generic_dispatches_;
-  return generic;
+  return pipeline;
 }
 
 VkPipeline VulkanRenderTargetCache::BuildResolveSpecializedPipeline(
