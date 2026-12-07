@@ -35,6 +35,10 @@ namespace texture_pack {
 class Packs;
 }  // namespace texture_pack
 
+namespace draw_util {
+struct ResolveInfo;
+}  // namespace draw_util
+
 // Manages host copies of guest textures, performing untiling, format and endian
 // conversion of textures stored in the shared memory, and also handling
 // invalidation.
@@ -118,6 +122,8 @@ class TextureCache {
     // (0, 0) of a texture at dest_base.
     bool from_origin;
   };
+  // The resolve's destination as BeginResolveIntoTextures takes it.
+  static ResolveIntoTextures GetResolveIntoTextures(const draw_util::ResolveInfo& resolve_info);
   void SetResolveIntoTextures(bool into_current, bool partial_into_outdated);
   bool resolves_into_textures() const {
     return resolve_into_current_ || resolve_partial_into_outdated_;
@@ -645,9 +651,13 @@ class TextureCache {
   // GetResolveRowBand accepts; row_first a multiple of 32), exactly as the whole load would load
   // them, the other rows left as they are. False if the implementation cannot (the texture is
   // then loaded whole when used).
-  virtual bool LoadTextureBaseRowsImpl(Texture& texture, uint32_t row_first, uint32_t row_count) {
+  virtual bool LoadTextureBaseRowsImpl(Texture& /* texture */, uint32_t /* row_first */,
+                                       uint32_t /* row_count */) {
     return false;
   }
+  // ReIGlue 1260, for tests: texture packs on or off without looking them up (no texture is
+  // replaced; only what depends on whether packs are on).
+  void SetTexturePacksOnForTesting(bool on) { packs_state_ = on ? 1 : 0; }
 
   // Converts a texture fetch constant to a texture key, normalizing and
   // validating the values, or creating an invalid key, and also gets the
@@ -760,10 +770,10 @@ class TextureCache {
   // ReIGlue 1260: resolves into textures.
   bool resolve_into_current_ = false;
   bool resolve_partial_into_outdated_ = false;
-  // Between BeginResolveIntoTextures and EndResolveIntoTextures: the base level watches that
-  // the resolve fires on this thread are noted (textures that were up to date).
-  bool resolve_capturing_ = false;
-  std::thread::id resolve_thread_;
+  // Between BeginResolveIntoTextures and EndResolveIntoTextures: the thread making the resolve,
+  // whose base level watches are noted (textures that were up to date); else no thread. Atomic:
+  // the watch callback reads it on any thread that invalidates memory.
+  std::atomic<std::thread::id> resolve_capture_thread_{};
   ResolveIntoTextures resolve_ = {};
   std::vector<Texture*> resolve_captured_;
   struct ResolveTarget {

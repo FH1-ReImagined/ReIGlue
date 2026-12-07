@@ -6816,25 +6816,7 @@ VkPipeline VulkanRenderTargetCache::GetDirectResolvePipeline(DirectResolvePipeli
 // ReIGlue 1260: resolves into textures (TextureCache::BeginResolveIntoTextures).
 void VulkanRenderTargetCache::BeginResolveIntoTextures(const draw_util::ResolveInfo& copy_info,
                                                        VulkanTextureCache& texture_cache) {
-  TextureCache::ResolveIntoTextures resolve;
-  resolve.extent_start = copy_info.copy_dest_extent_start;
-  resolve.extent_length = copy_info.copy_dest_extent_length;
-  resolve.dest_base = copy_info.copy_dest_base;
-  resolve.dest_bytes_per_block =
-      copy_info.IsCopyingDepth()
-          ? 4
-          : FormatInfo::Get(xenos::TextureFormat(copy_info.copy_dest_info.copy_dest_format))
-                ->bytes_per_block();
-  resolve.dest_row_pitch_bytes = (copy_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5) *
-                                 resolve.dest_bytes_per_block;
-  resolve.rows = copy_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2;
-  resolve.width = uint32_t(copy_info.coordinate_info.width_div_8)
-                  << xenos::kResolveAlignmentPixelsLog2;
-  resolve.from_origin = !copy_info.copy_dest_coordinate_info.offset_x_div_8 &&
-                        !copy_info.copy_dest_coordinate_info.offset_y_div_8 &&
-                        !copy_info.copy_dest_info.copy_dest_array &&
-                        copy_info.copy_dest_extent_start == copy_info.copy_dest_base;
-  texture_cache.BeginResolveIntoTextures(resolve);
+  texture_cache.BeginResolveIntoTextures(TextureCache::GetResolveIntoTextures(copy_info));
 }
 
 // ReIGlue 1260: resolve copy pipelines specialized for one kind of resolve.

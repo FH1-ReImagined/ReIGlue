@@ -26,6 +26,7 @@
 #include <rex/graphics/pipeline/texture/pack.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -970,8 +971,10 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
   TextureCache& texture_cache = texture.texture_cache();
   texture_cache.texture_became_outdated_.store(true, std::memory_order_release);
   // ReIGlue 1260: a texture that was up to date, whose base level the resolve being made writes.
-  if (texture_cache.resolve_capturing_ && invalidated_by_gpu && !argument &&
-      std::this_thread::get_id() == texture_cache.resolve_thread_) {
+  // Relaxed: only the resolve's own thread finds its id there.
+  if (invalidated_by_gpu && !argument &&
+      texture_cache.resolve_capture_thread_.load(std::memory_order_relaxed) ==
+          std::this_thread::get_id()) {
     texture_cache.resolve_captured_.push_back(&texture);
   }
 }
@@ -1415,10 +1418,33 @@ bool TextureCache::GetResolveRowBand(const TextureKey& key,
   return true;
 }
 
+TextureCache::ResolveIntoTextures TextureCache::GetResolveIntoTextures(
+    const draw_util::ResolveInfo& resolve_info) {
+  ResolveIntoTextures resolve;
+  resolve.extent_start = resolve_info.copy_dest_extent_start;
+  resolve.extent_length = resolve_info.copy_dest_extent_length;
+  resolve.dest_base = resolve_info.copy_dest_base;
+  resolve.dest_bytes_per_block =
+      resolve_info.IsCopyingDepth()
+          ? 4
+          : FormatInfo::Get(xenos::TextureFormat(resolve_info.copy_dest_info.copy_dest_format))
+                ->bytes_per_block();
+  resolve.dest_row_pitch_bytes =
+      (resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5) *
+      resolve.dest_bytes_per_block;
+  resolve.rows = resolve_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2;
+  resolve.width = uint32_t(resolve_info.coordinate_info.width_div_8)
+                  << xenos::kResolveAlignmentPixelsLog2;
+  resolve.from_origin = !resolve_info.copy_dest_coordinate_info.offset_x_div_8 &&
+                        !resolve_info.copy_dest_coordinate_info.offset_y_div_8 &&
+                        !resolve_info.copy_dest_info.copy_dest_array &&
+                        resolve_info.copy_dest_extent_start == resolve_info.copy_dest_base;
+  return resolve;
+}
+
 void TextureCache::BeginResolveIntoTextures(const ResolveIntoTextures& resolve) {
   resolve_captured_.clear();
   resolve_targets_.clear();
-  resolve_capturing_ = false;
   // Not with texture packs (a replaced texture is not its guest memory), nor in VR's second eye
   // (0396: textures load only from what that pass writes).
   if (!resolves_into_textures() || packs_state_ != 0 || shared_memory().fh1_keep_uploaded() ||
@@ -1450,13 +1476,14 @@ void TextureCache::BeginResolveIntoTextures(const ResolveIntoTextures& resolve) 
       resolve_targets_.push_back({&texture, row_first, row_count, true});
     }
   }
-  resolve_thread_ = std::this_thread::get_id();
-  resolve_capturing_ = resolve_into_current_;
+  if (resolve_into_current_) {
+    resolve_capture_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+  }
 }
 
 void TextureCache::EndResolveIntoTextures() {
-  const bool captured = resolve_capturing_;
-  resolve_capturing_ = false;
+  const bool captured = resolve_capture_thread_.exchange(
+                            std::thread::id(), std::memory_order_relaxed) != std::thread::id();
   if (!captured && resolve_targets_.empty()) {
     return;
   }
@@ -1502,8 +1529,9 @@ void TextureCache::EndResolveIntoTextures() {
         continue;  // Out of date: loaded whole when used.
       }
     }
-    // Up to date and watched again, unless memory it holds was written by the CPU (then it is
-    // loaded whole when used).
+    // Up to date and watched again, unless a page of its memory was written by the CPU and not
+    // uploaded since (then it is loaded whole when used). A CPU write that something else has
+    // uploaded since is not seen here.
     if (!texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())) {
       texture_became_outdated_.store(true, std::memory_order_release);
       continue;
