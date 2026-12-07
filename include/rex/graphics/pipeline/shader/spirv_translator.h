@@ -745,7 +745,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // returned as it is without the switch).
   spv::Id TextureSignsWord(uint32_t fetch_constant_index, spv::Id system_constant_word);
   // ReIGlue 1240: whether every pixel of a 2x2 quad runs the instruction being translated: no
-  // per-pixel predicate around it, not in a loop, and no jumps or calls in the program (so the
+  // per-pixel predicate around it, and no loops, jumps or calls anywhere in the program (so the
   // derivatives of implicit LOD are defined).
   bool IsInstructionQuadUniform() const;
   // Conditionally discard the current fragment. Changes the build point.
@@ -878,6 +878,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
   bool is_depth_only_fragment_shader_ = false;
   // ReIGlue 1240: spirv_fast_pixel_math for the pixel shader being translated.
   bool fast_pixel_math_ = false;
+  // ReIGlue 1240: the builder's allow_contraction without spirv_fast_pixel_math, which the depth
+  // test of fragment shader interlock keeps with the switch.
+  bool depth_allow_contraction_ = false;
   // ReIGlue 1240: the specialization constants made for the shader being translated.
   spv::Id spec_texture_signs_[kTextureSignsWordCount];
 
@@ -1210,9 +1213,6 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // the exec-level predicate value, and can't merge two execs with the same
   // predicate condition anymore.
   bool cf_exec_predicate_written_;
-  // ReIGlue 1240: loops entered and not yet left, in translation order (a predicated break may
-  // leave some pixels of a quad behind).
-  uint32_t cf_loop_depth_ = 0;
 };
 
 }  // namespace rex::graphics

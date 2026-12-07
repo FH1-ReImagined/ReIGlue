@@ -7,7 +7,11 @@
 //    shader modification, which pipeline descriptions and their hashes hold, and the
 //    configuration words the shader pack's identity is made of);
 //  - fast pixel math: the products it writes evaluated for 0 * Inf, 0 * NaN, 0 * x, x * 0 and
-//    -0, against the console's rule (0 * anything = +0) the switch-off SPIR-V applies.
+//    -0, against the console's rule (0 * anything = +0) the switch-off SPIR-V applies;
+//  - where a switch must not apply: fast pixel math in a shader writing depth and in the depth
+//    test of fragment shader interlock, implicit LOD in a program with a jump or a loop;
+//  - stored pipeline descriptions taking the start's switch bits.
+#define SPV_ENABLE_UTILITY_CODE  // spv::HasResultAndType
 #include <rex/cvar.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
@@ -98,6 +102,67 @@ struct Program {
   std::vector<uint32_t> ucode;
 };
 
+// A pair of control flow instructions (two 48-bit instructions in three dwords), each given as
+// its 32-bit and 16-bit words.
+void ControlFlowPair(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, uint32_t* dwords) {
+  dwords[0] = a0;
+  dwords[1] = (a1 & 0xFFFF) | (b0 << 16);
+  dwords[2] = (b0 >> 16) | (b1 << 16);
+}
+
+uint32_t ExecWord0(uint32_t address, uint32_t count, uint32_t fetch_mask) {
+  uint32_t sequence = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (fetch_mask & (1u << i))
+      sequence |= 1u << (2 * i);
+  }
+  return address | (count << 12) | (sequence << 16);
+}
+
+uint32_t ControlFlowWord1(ucode::ControlFlowOpcode opcode) {
+  return uint32_t(opcode) << 12;
+}
+
+// Programs where a switch must leave the SPIR-V as it is (no goldens of their own: compared
+// with their own translation with the switches off).
+std::vector<Program> GuardPrograms() {
+  using ucode::ControlFlowOpcode;
+  std::vector<Program> programs;
+  const auto kPixel = xenos::ShaderType::kPixel;
+  {
+    // jmp 1 (unconditional) / exece: tfetch2D, the jump's target. A program with a jump, a call
+    // or a loop anywhere keeps explicit gradients.
+    std::vector<uint32_t> ucode(6);
+    ControlFlowPair(1u | (1u << 13), ControlFlowWord1(ControlFlowOpcode::kCondJmp),
+                    ExecWord0(1, 1, 1), ControlFlowWord1(ControlFlowOpcode::kExecEnd),
+                    ucode.data());
+    TextureFetch2D(3, false, ucode.data() + 3);
+    programs.push_back({"ps jmp, tfetch2D", kPixel, ucode});
+  }
+  {
+    // loop i0 / exec: tfetch2D / endloop i0 / exece: mul r0, r1, r2.
+    std::vector<uint32_t> ucode(12);
+    ControlFlowPair(3u, ControlFlowWord1(ControlFlowOpcode::kLoopStart), ExecWord0(2, 1, 1),
+                    ControlFlowWord1(ControlFlowOpcode::kExec), ucode.data());
+    ControlFlowPair(1u, ControlFlowWord1(ControlFlowOpcode::kLoopEnd), ExecWord0(3, 1, 0),
+                    ControlFlowWord1(ControlFlowOpcode::kExecEnd), ucode.data() + 3);
+    TextureFetch2D(3, false, ucode.data() + 6);
+    VectorAlu(ucode::AluVectorOpcode::kMul, 0, 1, 2, 0, ucode.data() + 9);
+    programs.push_back({"ps loop with tfetch2D", kPixel, ucode});
+  }
+  {
+    // exece: mul oDepth.x, r1, r2 (and a fetch-free shader otherwise). Depth must match
+    // between passes, so its multiplies keep the rule.
+    std::vector<uint32_t> ucode(6);
+    ExecEnd(1, 0, ucode.data());
+    VectorAlu(ucode::AluVectorOpcode::kMul, 0, 1, 2, 0, ucode.data() + 3);
+    ucode[3] = uint32_t(ucode::ExportRegister::kPSDepth) | (1u << 15) | (0x1u << 16) |
+               (uint32_t(ucode::AluScalarOpcode::kRetainPrev) << 26);
+    programs.push_back({"ps mul oDepth.x, r1, r2", kPixel, ucode});
+  }
+  return programs;
+}
+
 std::vector<Program> Programs() {
   std::vector<Program> programs;
   auto one = [&](const char* name, xenos::ShaderType type, auto instruction, bool fetch,
@@ -143,8 +208,9 @@ SpirvShaderTranslator::Features BaseFeatures() {
   return features;
 }
 
-std::unique_ptr<SpirvShaderTranslator> MakeTranslator(const SpirvShaderTranslator::Features& f) {
-  return std::make_unique<SpirvShaderTranslator>(f, true, true, false);
+std::unique_ptr<SpirvShaderTranslator> MakeTranslator(const SpirvShaderTranslator::Features& f,
+                                                      bool fragment_shader_interlock = false) {
+  return std::make_unique<SpirvShaderTranslator>(f, true, true, fragment_shader_interlock);
 }
 
 uint64_t DefaultModification(const SpirvShaderTranslator& translator, xenos::ShaderType type) {
@@ -278,6 +344,67 @@ bool FMulsAllNoContraction(const std::vector<uint32_t>& spirv, bool* any_fmul) {
     }
   }
   return all;
+}
+
+// The float additions, subtractions and multiplications computed from the fragment's depth
+// (gl_FragCoord.z), and whether each is decorated NoContraction.
+std::vector<bool> DepthArithmeticNoContraction(const std::vector<uint32_t>& spirv) {
+  const std::vector<Instruction> instructions = Instructions(spirv);
+  uint32_t frag_coord = 0;
+  std::map<uint32_t, bool> no_contraction;
+  std::map<uint32_t, uint32_t> int_constants;
+  std::map<uint32_t, bool> int_types;
+  for (const Instruction& instruction : instructions) {
+    const std::vector<uint32_t>& w = instruction.words;
+    if (instruction.opcode == spv::OpDecorate && w.size() == 4 && w[2] == spv::DecorationBuiltIn &&
+        w[3] == spv::BuiltInFragCoord) {
+      frag_coord = w[1];
+    }
+    if (instruction.opcode == spv::OpDecorate && w.size() == 3 &&
+        w[2] == spv::DecorationNoContraction) {
+      no_contraction[w[1]] = true;
+    }
+    if (instruction.opcode == spv::OpTypeInt)
+      int_types[w[1]] = true;
+    if (instruction.opcode == spv::OpConstant && w.size() == 4 && int_types.count(w[1]))
+      int_constants[w[2]] = w[3];
+  }
+  CHECK(frag_coord != 0);
+  std::map<uint32_t, bool> from_depth;
+  std::vector<bool> result;
+  for (const Instruction& instruction : instructions) {
+    const std::vector<uint32_t>& w = instruction.words;
+    bool has_result = false, has_type = false;
+    spv::HasResultAndType(spv::Op(instruction.opcode), &has_result, &has_type);
+    if (!has_result || !has_type || w.size() < 4)
+      continue;
+    bool depth = false;
+    if (instruction.opcode == spv::OpAccessChain) {
+      // gl_FragCoord.z itself.
+      depth = w[3] == frag_coord && w.size() == 5 && int_constants.count(w[4]) &&
+              int_constants[w[4]] == 2;
+    } else {
+      // Id operands only (not the extended instruction set and number, nor literal indices).
+      size_t first = 3, last = w.size();
+      if (instruction.opcode == spv::OpExtInst)
+        first = 5;
+      if (instruction.opcode == spv::OpCompositeExtract)
+        last = 4;
+      if (instruction.opcode == spv::OpVectorShuffle ||
+          instruction.opcode == spv::OpCompositeInsert)
+        last = 5;
+      for (size_t i = first; i < last; ++i)
+        depth = depth || from_depth.count(w[i]);
+    }
+    if (!depth)
+      continue;
+    from_depth[w[2]] = true;
+    if (instruction.opcode == spv::OpFAdd || instruction.opcode == spv::OpFSub ||
+        instruction.opcode == spv::OpFMul || instruction.opcode == spv::OpVectorTimesScalar) {
+      result.push_back(no_contraction.count(w[2]) != 0);
+    }
+  }
+  return result;
 }
 
 // ---- Evaluating a product --------------------------------------------------------------------
@@ -741,6 +868,135 @@ int main(int argc, char** argv) {
         CHECK(CountOpcode(a, spv::OpDPdxCoarse) > 0 && CountOpcode(b, spv::OpDPdxCoarse) == 0);
       }
     }
+  }
+
+  // Where a switch must not apply: a program with a jump or a loop keeps explicit gradients
+  // with implicit LOD on, and a shader writing depth keeps the multiply rule with fast pixel
+  // math on (only the modification bit differs, so the SPIR-V is the switch-off one).
+  for (const Program& program : GuardPrograms()) {
+    const std::vector<uint32_t> program_off =
+        Translate(*off_translator, program, DefaultModification(*off_translator, program.type));
+    for (const Switch& sw : switches) {
+      SpirvShaderTranslator::Features features = BaseFeatures();
+      features.*sw.feature = true;
+      auto translator = MakeTranslator(features);
+      const std::vector<uint32_t> program_on =
+          Translate(*translator, program, DefaultModification(*translator, program.type));
+      const std::string word = sw.word;
+      if (word == "implicit_lod_2d_quad" ||
+          (word == "fast_pixel_math" && std::strstr(program.name, "oDepth"))) {
+        if (program_on != program_off) {
+          std::fprintf(stderr, "%s changed with %s\n", program.name, sw.word);
+          CHECK(false);
+        }
+      }
+    }
+    if (std::strstr(program.name, "tfetch2D")) {
+      CHECK(CountOpcode(program_off, spv::OpImageSampleExplicitLod) > 0);
+    } else {
+      CHECK(CountGlsl(program_off, GLSLstd450NMin) > 0);
+    }
+  }
+
+  // Fragment shader interlock does the depth test in every pixel shader; fast pixel math must
+  // not reach its arithmetic (the per-sample depth and the polygon offset), which stays as
+  // without the switch, while the shader's own multiplies may still be fused.
+  {
+    SpirvShaderTranslator::Features features = BaseFeatures();
+    features.fragment_shader_sample_interlock = true;
+    auto fsi_off = MakeTranslator(features, true);
+    features.fast_pixel_math = true;
+    auto fsi_fast = MakeTranslator(features, true);
+    const Program& mul = programs[index_of("ps mul r0, r1, r2")];
+    const std::vector<uint32_t> a =
+        Translate(*fsi_off, mul, DefaultModification(*fsi_off, mul.type));
+    const std::vector<uint32_t> b =
+        Translate(*fsi_fast, mul, DefaultModification(*fsi_fast, mul.type));
+    const std::vector<bool> depth_off = DepthArithmeticNoContraction(a);
+    const std::vector<bool> depth_fast = DepthArithmeticNoContraction(b);
+    CHECK(!depth_off.empty());
+    CHECK(std::all_of(depth_off.begin(), depth_off.end(), [](bool x) { return x; }));
+    if (depth_fast != depth_off) {
+      size_t exact = std::count(depth_fast.begin(), depth_fast.end(), true);
+      std::fprintf(stderr, "FSI depth math with fast pixel math: %zu of %zu exact (%zu without)\n",
+                   exact, depth_fast.size(), depth_off.size());
+      CHECK(false);
+    }
+    bool any_fmul = false;
+    CHECK(FMulsAllNoContraction(a, &any_fmul) && any_fmul);
+    CHECK(!FMulsAllNoContraction(b, &any_fmul) && any_fmul);
+    CHECK(CountOpcode(b, spv::OpIsNan) > 0);
+  }
+
+  // Stored pipeline descriptions take the start's switch bits (with their hash updated), and a
+  // description then there twice is kept once.
+  {
+    struct Description {
+      uint64_t pixel_shader_hash;
+      uint64_t pixel_shader_modification;
+      uint64_t other;
+      bool operator==(const Description& d) const {
+        return pixel_shader_hash == d.pixel_shader_hash &&
+               pixel_shader_modification == d.pixel_shader_modification && other == d.other;
+      }
+      uint64_t GetHash() const { return XXH3_64bits(this, sizeof(*this)); }
+      struct Hasher {
+        size_t operator()(const Description& d) const { return size_t(d.GetHash()); }
+      };
+    };
+    struct Stored {
+      uint64_t description_hash;
+      Description description;
+    };
+    using rex::graphics::vulkan::VulkanPipelineCache;
+    const uint64_t off_default = off_translator->GetDefaultPixelShaderModification(0);
+    SpirvShaderTranslator::Features features = BaseFeatures();
+    features.fast_pixel_math = true;
+    features.implicit_lod_2d_quad = true;
+    const uint64_t on_default = MakeTranslator(features)->GetDefaultPixelShaderModification(0);
+    const uint64_t on_bits = (UINT64_C(1) << 56) | (UINT64_C(1) << 57);
+    const uint64_t m = UINT64_C(0x0000000400000000);
+    auto make = [](uint64_t ps, uint64_t modification, uint64_t other) {
+      Stored stored{0, {ps, modification, other}};
+      stored.description_hash = stored.description.GetHash();
+      return stored;
+    };
+    const std::vector<Stored> store = {
+        make(1, m, 7),            // Stored with the switches off.
+        make(1, m | on_bits, 7),  // The same, stored with them on: the same once normalised.
+        make(2, m | on_bits, 8),  // Only stored with them on.
+        make(0, m | on_bits, 9),  // No pixel shader: left as it is.
+        make(3, m | (UINT64_C(1) << 55), 10),  // Another switch's bit.
+    };
+    // All off (every store from before the switches): nothing changes.
+    std::vector<Stored> plain = {make(1, m, 7), make(2, m, 8), make(0, m, 9)};
+    std::vector<Stored> plain_copy = plain;
+    CHECK(VulkanPipelineCache::TakeStartSwitchBits(plain, off_default) == 0);
+    CHECK(plain.size() == plain_copy.size());
+    for (size_t i = 0; i < plain.size(); ++i) {
+      CHECK(plain[i].description == plain_copy[i].description &&
+            plain[i].description_hash == plain_copy[i].description_hash);
+    }
+    // Started with the switches off.
+    std::vector<Stored> to_off = store;
+    CHECK(VulkanPipelineCache::TakeStartSwitchBits(to_off, off_default) == 3);
+    CHECK(to_off.size() == 4);  // The second record is the first one again.
+    CHECK(to_off[0].description == store[0].description);
+    CHECK(to_off[1].description == make(2, m, 8).description);
+    CHECK(to_off[2].description == store[3].description);
+    CHECK(to_off[3].description == make(3, m, 10).description);
+    for (const Stored& stored : to_off)
+      CHECK(stored.description_hash == stored.description.GetHash());
+    // Started with fast pixel math and implicit LOD on.
+    std::vector<Stored> to_on = store;
+    CHECK(VulkanPipelineCache::TakeStartSwitchBits(to_on, on_default) == 2);
+    CHECK(to_on.size() == 4);
+    CHECK(to_on[0].description == store[1].description);
+    CHECK(to_on[1].description == store[2].description);
+    CHECK(to_on[2].description == store[3].description);
+    CHECK(to_on[3].description == make(3, m | on_bits, 10).description);
+    for (const Stored& stored : to_on)
+      CHECK(stored.description_hash == stored.description.GetHash());
   }
 
   // The specialized pipelines' key and data: the signs of the textures the pixel shader reads,

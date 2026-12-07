@@ -321,6 +321,39 @@ class VulkanPipelineCache {
     return words;
   }
 
+  // ReIGlue 1240: stored pipeline descriptions (a description_hash and a description each)
+  // written by a start with other switches for weak GPUs take this start's switch bits (from
+  // `default_pixel_modification`, the draws' pixel shader modifications have them), with their
+  // hash updated, so the warm-up builds the pipelines play uses; a description then there twice
+  // (a store made with the switches both ways) is kept once, the first. With the same switches
+  // (all off: every store made before them) nothing changes. Returns how many took other bits.
+  template <typename StoredDescription>
+  static size_t TakeStartSwitchBits(std::vector<StoredDescription>& stored_descriptions,
+                                    uint64_t default_pixel_modification) {
+    size_t switched = 0;
+    for (StoredDescription& stored : stored_descriptions) {
+      if (!stored.description.pixel_shader_hash) {
+        continue;
+      }
+      const uint64_t modification = SpirvShaderTranslator::WithDefaultSwitchBits(
+          stored.description.pixel_shader_modification, default_pixel_modification);
+      if (modification != stored.description.pixel_shader_modification) {
+        stored.description.pixel_shader_modification = modification;
+        stored.description_hash = stored.description.GetHash();
+        ++switched;
+      }
+    }
+    if (switched) {
+      using Description = decltype(StoredDescription::description);
+      std::unordered_set<Description, typename Description::Hasher> seen;
+      seen.reserve(stored_descriptions.size());
+      std::erase_if(stored_descriptions, [&seen](const StoredDescription& stored) {
+        return !seen.insert(stored.description).second;
+      });
+    }
+    return switched;
+  }
+
  private:
 
   // Adds the shader prebuild's pipelines for this device and partition to `descriptions`, and

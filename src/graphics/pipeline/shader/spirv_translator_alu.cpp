@@ -41,13 +41,15 @@ spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id ope
       const_float_vectors_0_[num_components - 1], value);
 }
 
-// ReIGlue 1240 (spirv_fast_pixel_math), after ShiftGlue 180da5b (Brandon G. Neri; see NOTICE):
-// a NaN product stands for the 0 * Inf (or 0 * NaN) the multiply rule makes 0, so it is checked
-// after the multiply instead of testing the operands before it, which leaves multiply-adds free
-// to fuse. It differs where a nonzero operand is already NaN (0 too here, NaN with the rule) and
-// in the sign of a zero product (IEEE here, +0 with the rule). Plain IEEE products without even
-// this check turned one pass's 0 * Inf into NaN velocity in Pinyon Shift, which its motion blur
-// smeared over the distant scene.
+// ReIGlue 1240 (spirv_fast_pixel_math), after ShiftGlue 180da5b and its NaN check c057fb2
+// (Brandon G. Neri; see NOTICE): a NaN product stands for the 0 * Inf (or 0 * NaN) the multiply
+// rule makes 0, so it is checked after the multiply instead of testing the operands before it,
+// which leaves multiply-adds free to fuse. It differs where a nonzero operand is already NaN (0
+// too here, NaN with the rule), in the sign of a zero product (IEEE here, +0 with the rule), and
+// for a denormal operand times Inf on a GPU that cannot flush denormals to zero (the rule takes
+// a denormal as 0; the shaders ask for flushing where the GPU can). Plain IEEE products without
+// even this check turned 0 * Inf into NaN velocity in FH1's per-pixel velocity shader in Pinyon
+// Shift (c057fb2), which its motion blur smeared over the distant scene.
 spv::Id SpirvShaderTranslator::ZeroIfNan(spv::Id value, int num_components, spv::Id replacement) {
   return builder_->createTriOp(
       spv::OpSelect, type_float_vectors_[num_components - 1],

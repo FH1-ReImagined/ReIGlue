@@ -140,9 +140,12 @@ struct Configuration {
     if (key == "fh1_native_viewport") return flag(f.fh1_native_viewport);
     if (key == "pixel_shader_contraction") return flag(f.pixel_shader_contraction);
     // ReIGlue 1240 (written only when on).
-    if (key == "specialize_texture_signs") return flag(f.specialize_texture_signs);
-    if (key == "fast_pixel_math") return flag(f.fast_pixel_math);
-    if (key == "implicit_lod_2d_quad") return flag(f.implicit_lod_2d_quad);
+    if (key == "specialize_texture_signs")
+      return flag(f.specialize_texture_signs);
+    if (key == "fast_pixel_math")
+      return flag(f.fast_pixel_math);
+    if (key == "implicit_lod_2d_quad")
+      return flag(f.implicit_lod_2d_quad);
     if (key == "native_2x_msaa_with_attachments") return flag(native_2x_msaa_with_attachments);
     if (key == "native_2x_msaa_no_attachments") return flag(native_2x_msaa_no_attachments);
     if (key == "edram_fragment_shader_interlock") return flag(edram_fragment_shader_interlock);

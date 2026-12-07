@@ -915,33 +915,12 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
         });
   }
   pipeline_stored_descriptions = std::move(pipeline_storage.kept);
-  // ReIGlue 1240: descriptions stored by a start with other switches for weak GPUs take
-  // this start's switch bits (the draws' pixel shader modifications have them), so the warm-up
-  // builds the pipelines play uses. With the same switches (all off: every store made before
-  // them) nothing changes.
+  // ReIGlue 1240: descriptions stored by a start with other switches for weak GPUs take this
+  // start's switch bits.
   {
-    const uint64_t default_pixel_modification =
-        shader_translator_->GetDefaultPixelShaderModification(0);
-    size_t switched = 0;
-    for (PipelineStoredDescription& stored : pipeline_stored_descriptions) {
-      if (!stored.description.pixel_shader_hash) {
-        continue;
-      }
-      const uint64_t modification = SpirvShaderTranslator::WithDefaultSwitchBits(
-          stored.description.pixel_shader_modification, default_pixel_modification);
-      if (modification != stored.description.pixel_shader_modification) {
-        stored.description.pixel_shader_modification = modification;
-        stored.description_hash = stored.description.GetHash();
-        ++switched;
-      }
-    }
+    const size_t switched = TakeStartSwitchBits(
+        pipeline_stored_descriptions, shader_translator_->GetDefaultPixelShaderModification(0));
     if (switched) {
-      // A store made with the switches both ways may now hold a description twice.
-      std::unordered_set<PipelineDescription, PipelineDescription::Hasher> seen;
-      seen.reserve(pipeline_stored_descriptions.size());
-      std::erase_if(pipeline_stored_descriptions, [&seen](const PipelineStoredDescription& stored) {
-        return !seen.insert(stored.description).second;
-      });
       REXGPU_INFO(
           "Vulkan pipeline store: {} descriptions stored with other shader switches "
           "(spirv_specialize_texture_signs, spirv_fast_pixel_math, "

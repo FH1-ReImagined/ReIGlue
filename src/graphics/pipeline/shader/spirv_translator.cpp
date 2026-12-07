@@ -43,25 +43,26 @@ REXCVAR_DEFINE_BOOL(spirv_pixel_shader_contraction, REX_PLATFORM_MAC, "GPU/Vulka
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 // ReIGlue 1240: three shortcuts in the translated shaders for weak GPUs, after Pinyon
-// Shift's ShiftGlue (efcbb82, 180da5b, 98e12bc; see NOTICE). Off by default on every platform
-// and GPU; each one is in the pixel shader modification, so its shaders and pipelines are
-// their own, and with it off nothing changes.
+// Shift's ShiftGlue (efcbb82, 180da5b with c057fb2, 98e12bc; see NOTICE). Off by default on
+// every platform and GPU; each one is in the pixel shader modification, so its shaders and
+// pipelines are their own, and with it off nothing changes.
 REXCVAR_DEFINE_BOOL(spirv_specialize_texture_signs, false, "GPU/Vulkan",
-    "For weak GPUs, off by default: each pipeline also gets a copy built in the background "
-    "with the signs of the textures it draws with (unsigned, signed, biased or gamma) fixed "
-    "when it is created, so the GPU skips a check in every texture read. Should not change "
-    "the picture; more pipelines are built")
+                    "For weak GPUs, off by default: each pipeline also gets a copy built in the "
+                    "background with the signs of the textures it draws with (unsigned, signed, "
+                    "biased or gamma) fixed when it is created, so the GPU skips a check in every "
+                    "texture read. Should not change the picture; more pipelines are built")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(spirv_fast_pixel_math, false, "GPU/Vulkan",
-    "For weak GPUs, off by default: pixel shaders multiply plainly and may fuse multiply-adds; "
-    "the console's rule that 0 times anything is 0 is applied only where a product comes out "
-    "not a number. Can change the picture a little (a few pixels of foliage and shadows)")
+                    "For weak GPUs, off by default: pixel shaders multiply plainly and may fuse "
+                    "multiply-adds; the console's rule that 0 times anything is 0 is applied only "
+                    "where a product comes out not a number. Can change the picture a little")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(spirv_implicit_lod_2d_quad, false, "GPU/Vulkan",
-    "For weak GPUs, off by default: 2D texture reads in pixel shaders let the GPU pick the "
-    "mipmap level, where all four pixels of a 2x2 block run the read (no per-pixel condition, "
-    "loop or jump around it), instead of computing it in the shader. Can change the picture a "
-    "little where the mipmap level changes")
+                    "For weak GPUs, off by default: 2D texture reads in pixel shaders let the GPU "
+                    "pick the mipmap level where all four pixels of a 2x2 block run the read (no "
+                    "per-pixel condition around it, and no loop, jump or call anywhere in the "
+                    "shader), instead of computing it in the shader. Can change the picture a "
+                    "little where the mipmap level changes")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::graphics {
@@ -151,11 +152,13 @@ spv::Id SpirvShaderTranslator::TextureSignsWord(uint32_t fetch_constant_index,
 // ReIGlue 1240 (spirv_implicit_lod_2d_quad), after ShiftGlue 98e12bc (Brandon G. Neri; see
 // NOTICE): implicit derivatives are undefined where some pixels of a quad skip the fetch, which
 // speckled foliage and signs when every 2D fetch used implicit LOD.
+// The program's labels are the targets of its jumps and calls and the ends of its loops
+// (ShaderTranslator), so a program with any of them anywhere keeps explicit gradients.
 bool SpirvShaderTranslator::IsInstructionQuadUniform() const {
   return !cf_instruction_predicate_merge_ &&
          !(cf_exec_conditional_merge_ &&
            cf_exec_bool_constant_or_predicate_ == kCfExecBoolConstantPredicate) &&
-         !cf_loop_depth_ && current_shader().label_addresses().empty();
+         current_shader().label_addresses().empty();
 }
 
 uint64_t SpirvShaderTranslator::GetDefaultVertexShaderModification(
@@ -224,9 +227,12 @@ std::string SpirvShaderTranslator::SwitchConfiguration() const {
   // ReIGlue 1240: only when on, so that the words of a start with them off (and the shader pack
   // identity made from them) stay as they were.
   std::string words;
-  if (features_.specialize_texture_signs) words += " specialize_texture_signs=1";
-  if (features_.fast_pixel_math) words += " fast_pixel_math=1";
-  if (features_.implicit_lod_2d_quad) words += " implicit_lod_2d_quad=1";
+  if (features_.specialize_texture_signs)
+    words += " specialize_texture_signs=1";
+  if (features_.fast_pixel_math)
+    words += " fast_pixel_math=1";
+  if (features_.implicit_lod_2d_quad)
+    words += " implicit_lod_2d_quad=1";
   return words;
 }
 
@@ -356,7 +362,6 @@ void SpirvShaderTranslator::Reset() {
 
   cf_exec_conditional_merge_ = nullptr;
   cf_instruction_predicate_merge_ = nullptr;
-  cf_loop_depth_ = 0;
 }
 
 uint32_t SpirvShaderTranslator::GetModificationRegisterCount() const {
@@ -373,15 +378,18 @@ void SpirvShaderTranslator::StartTranslation() {
   // this SDK's existing SM3 zero/NaN rules, and keep positions, depth and
   // memory exports precise. Strict Metal color shaders showed fine grids in
   // normally filtered vehicle materials on M4 Pro; the contracted path does not.
-  // ReIGlue 1240 (spirv_fast_pixel_math, after ShiftGlue 180da5b): plain products and fused
-  // multiply-adds in pixel shaders, with the same exceptions as the contraction above (depth
-  // must match between passes, memory exports stay exact).
+  // ReIGlue 1240 (spirv_fast_pixel_math, after ShiftGlue 180da5b and c057fb2): plain products
+  // and fused multiply-adds in pixel shaders, with the same exceptions as the contraction above
+  // (depth must match between passes, memory exports stay exact). The depth test that fragment
+  // shader interlock does in every pixel shader keeps the contraction it has without the switch
+  // (FSI_DepthStencilTest), for the same reason.
   fast_pixel_math_ = is_pixel_shader() && !is_depth_only_fragment_shader_ &&
                      GetSpirvShaderModification().pixel.fast_math &&
                      !current_shader().writes_depth() && !IsMemoryExportUsed();
-  builder_->allow_contraction = (is_pixel_shader() && !is_depth_only_fragment_shader_ &&
-      GetSpirvShaderModification().pixel.allow_contraction &&
-      !current_shader().writes_depth() && !IsMemoryExportUsed()) || fast_pixel_math_;
+  depth_allow_contraction_ = is_pixel_shader() && !is_depth_only_fragment_shader_ &&
+                             GetSpirvShaderModification().pixel.allow_contraction &&
+                             !current_shader().writes_depth() && !IsMemoryExportUsed();
+  builder_->allow_contraction = depth_allow_contraction_ || fast_pixel_math_;
   std::fill(std::begin(spec_texture_signs_), std::end(spec_texture_signs_), spv::NoResult);
 
   builder_->addCapability(IsSpirvTessEvalShader() ? spv::CapabilityTessellation
@@ -1562,7 +1570,6 @@ void SpirvShaderTranslator::ProcessExecInstructionEnd(const ParsedExecInstructio
 }
 
 void SpirvShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartInstruction& instr) {
-  ++cf_loop_depth_;  // ReIGlue 1240
   // loop il<idx>, L<idx> - loop with loop data il<idx>, end @ L<idx>
 
   // Loop control is outside execs - actually close the last exec.
@@ -1653,9 +1660,6 @@ void SpirvShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartIns
 }
 
 void SpirvShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruction& instr) {
-  if (cf_loop_depth_) {
-    --cf_loop_depth_;  // ReIGlue 1240
-  }
   // endloop il<idx>, L<idx> - end loop w/ data il<idx>, head @ L<idx>
 
   // Loop control is outside execs - actually close the last exec.
