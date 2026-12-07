@@ -14,8 +14,8 @@
 // keeps reading the push constant). With the specialization constant kSpecIdEnable false (its
 // default), every use reads the push constant, as before.
 //
-// The idea of specializing the resolve pipelines is Pinyon Shift's (ShiftGlue 38d55bc, 3d69b06,
-// Brandon G. Neri; see NOTICE). Their resolve shaders are their own and were compiled with
+// The idea of specializing the resolve pipelines is Pinyon Shift's (ShiftGlue 38d55bc, Brandon
+// G. Neri; see NOTICE). Their resolve shaders are their own and were compiled with
 // specialization constants; this file rewrites Xenia's precompiled SPIR-V instead.
 #pragma once
 
