@@ -11334,6 +11334,10 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   // VK_EXT_extended_dynamic_state2.
 }
 
+uint8_t VulkanCommandProcessor::GetActiveTextureSwizzledSigns(uint32_t fetch_constant_index) const {
+  return texture_cache_->GetActiveTextureSwizzledSigns(fetch_constant_index);
+}
+
 void VulkanCommandProcessor::UpdateSystemConstantValues(
     bool primitive_polygonal,
     const PrimitiveProcessor::ProcessingResult& primitive_processing_result,

@@ -1408,10 +1408,13 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
       // All 32 bits containing the values for 4 fetch constants (use
       // OpBitFieldUExtract to get the signednesses for the specific components
       // of this texture).
-      spv::Id swizzled_signs_word = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
+      // ReIGlue 1240: a specialization constant with spirv_specialize_texture_signs.
+      spv::Id swizzled_signs_word = TextureSignsWord(
+          fetch_constant_index,
+          builder_->createLoad(
+              builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                          id_vector_temp_),
+              spv::NoPrecision));
       uint32_t swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
 
       spv::Builder::TextureParameters texture_parameters = {};
@@ -1571,11 +1574,19 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // here produced checkerboard car reflections and bloom blowouts. This
         // matches the captured shader's reference result and retains mip bias
         // and filtering. Guest register gradients and explicit LOD stay explicit.
-        const bool implicit_cube_lod = features_.implicit_cube_lod && is_pixel_shader() &&
-            instr.dimension == xenos::FetchOpDimension::kCube && use_computed_lod &&
-            !instr.attributes.use_register_gradients;
+        // ReIGlue 1240 (spirv_implicit_lod_2d_quad, after ShiftGlue 98e12bc): the same for 2D
+        // fetches in pixel shaders that every pixel of the quad runs (IsInstructionQuadUniform),
+        // where implicit derivatives are defined; the level differs only at level transitions.
+        const bool implicit_lod =
+            (features_.implicit_cube_lod && is_pixel_shader() &&
+             instr.dimension == xenos::FetchOpDimension::kCube && use_computed_lod &&
+             !instr.attributes.use_register_gradients) ||
+            (is_pixel_shader() && !is_depth_only_fragment_shader_ &&
+             GetSpirvShaderModification().pixel.implicit_lod_2d_quad &&
+             instr.dimension == xenos::FetchOpDimension::k2D && use_computed_lod &&
+             !instr.attributes.use_register_gradients && IsInstructionQuadUniform());
         spv::Id gradients_h = spv::NoResult, gradients_v = spv::NoResult;
-        if (use_computed_lod && !implicit_cube_lod) {
+        if (use_computed_lod && !implicit_lod) {
           // TODO(Triang3l): Gradient exponent adjustment is currently not done
           // in getCompTexLOD, so not doing it here too for now. Apply the
           // gradient exponent biases from the word 4 of the fetch constant in
@@ -1738,7 +1749,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         spv::ImageOperandsMask image_operands_mask =
             use_computed_lod ? spv::ImageOperandsGradMask : spv::ImageOperandsLodMask;
         spv::Id sample_result_unsigned, sample_result_signed;
-        if (implicit_cube_lod) {
+        if (implicit_lod) {
           image_operands_mask = spv::ImageOperandsBiasMask;
           texture_parameters.bias = lod;
         } else if (!use_computed_lod) {
@@ -1961,7 +1972,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           sample_result_signed =
               if_data_is_3d.createMergePhi(sample_result_signed_3d, sample_result_signed_stacked);
         } else {
-          if (use_computed_lod && !implicit_cube_lod) {
+          if (use_computed_lod && !implicit_lod) {
             texture_parameters.gradX = gradients_h;
             texture_parameters.gradY = gradients_v;
           }
