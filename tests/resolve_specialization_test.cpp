@@ -600,7 +600,10 @@ void TestBuilder() {
     for (int i = 0; i < 100; ++i) {
       CHECK(builder.Get(7) == 0);
     }
+    // Idle again before counting: a key queued again would be built by now.
+    CHECK(Eventually([&]() { return builder.Idle(); }));
     CHECK(builds == 1 && builder.counts().failed == 1 && builder.counts().built == 0);
+    CHECK(builder.counts().requested == 1);
     builder.Shutdown();
     CHECK(destroyed == 0);
     // After Shutdown: null, and nothing is built any more.

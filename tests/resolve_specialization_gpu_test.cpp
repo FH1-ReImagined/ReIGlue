@@ -111,25 +111,23 @@ const Shader kShaders[9] = {
 
 // ---- Vulkan ---------------------------------------------------------------------------------
 
-#define VK_FUNCTIONS(X)                                                                  \
-  X(vkDestroyInstance)                                                                   \
-  X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties)                         \
-      X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
-          X(vkGetPhysicalDeviceFeatures) X(vkCreateDevice) X(vkGetDeviceProcAddr)
-#define VK_DEVICE_FUNCTIONS(X)                                                                     \
-  X(vkDestroyDevice)                                                                               \
-  X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements)        \
-      X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory)                     \
-          X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout)          \
-              X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
-                  X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool)       \
-                      X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets)                       \
-                          X(vkUpdateDescriptorSets) X(vkCreateCommandPool) X(vkDestroyCommandPool) \
-                              X(vkAllocateCommandBuffers) X(vkResetCommandBuffer)                  \
-                                  X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                    \
-                                      X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)              \
-                                          X(vkCmdPushConstants) X(vkCmdDispatch) X(vkQueueSubmit)  \
-                                              X(vkQueueWaitIdle)
+// clang-format off
+#define VK_FUNCTIONS(X)                                                                           \
+  X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties)            \
+  X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties)             \
+  X(vkGetPhysicalDeviceFeatures) X(vkCreateDevice) X(vkGetDeviceProcAddr)
+#define VK_DEVICE_FUNCTIONS(X)                                                                    \
+  X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer)                    \
+  X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory)     \
+  X(vkMapMemory) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) \
+  X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout)           \
+  X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool)                     \
+  X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets)               \
+  X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers)                     \
+  X(vkResetCommandBuffer) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdBindPipeline)     \
+  X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkQueueSubmit)             \
+  X(vkQueueWaitIdle)
+// clang-format on
 
 #define DECLARE(name) PFN_##name name = nullptr;
 VK_FUNCTIONS(DECLARE)
@@ -167,7 +165,7 @@ struct Buffer {
 
 class Device {
  public:
-  Device(VkInstance instance, VkPhysicalDevice physical) : physical_(physical) {
+  Device(VkInstance /* instance */, VkPhysicalDevice physical) : physical_(physical) {
     VkPhysicalDeviceProperties properties;
     vkGetPhysicalDeviceProperties(physical, &properties);
     name_ = properties.deviceName;
@@ -638,6 +636,10 @@ int main(int argc, char** argv) {
           const uint32_t groups_y = (c.height_div_8 * 8 * scale.y + 7) >> 3;
           const rs::Key key = rs::MakeKey(index, c.words);
           const auto data = rs::SpecializationData(key);
+          // The pipeline compared must read the constants (with "enable" false it would read the
+          // push constants, and compare equal whatever the rewrite did).
+          if (data[rs::kSpecIdEnable] != 1)
+            FAIL("%s: the specialization data leaves the constants off", tag.c_str());
           VkSpecializationMapEntry entries[rs::kSpecConstantCount];
           for (uint32_t i = 0; i < rs::kSpecConstantCount; ++i) {
             entries[i] = {i, i * 4, 4};
