@@ -1,4 +1,4 @@
-// FH1 host packets (patch 0610): a type-3 NOP whose first payload word is kMagic ("FH1N"),
+// FH1 host packets (patch 0610; ops 0x40-0x41: 0691): a type-3 NOP whose first payload word is kMagic ("FH1N"),
 // written into the guest's command buffer by a game hook. The command processor hands it to
 // CommandProcessor::Fh1HostPacket in stream order (on the recorder when the command processor is
 // split), so what it carries is seen with the register file exactly as the guest's packets
@@ -83,7 +83,31 @@ enum Op : uint32_t {
   // if unknown), [5] the class that ends, [6..9] as kOpPassClass's [5..8], [10] the flush calls
   // made on another D3D device in the segment (not counted as submitted).
   kOpPassEnd = 0x31,
+  // 0691: the scene marks of the FH1 native renderer's R1 (the world scene on one host image with
+  // N samples; rex/graphics/fh1_scene_pass.h has the contract). Handled on the decoder when it
+  // reads them (the pipeline lookahead walks them too) and on the recorder in stream order. The
+  // game sends one pair for every world scene, whether or not it lowered the scene for R1.
+  // The scene begins (before D3D's surface set and its clear): [2] serial, [3] kind
+  // (kScenePassKindScene), [4] flags (kScenePassSurface: the game drew this scene one-pass for the
+  // image; kScenePassProbe otherwise), [5] the scenario the settings layer asked for, [6] the
+  // scenario drawn, [7] the samples wanted (2 or 4; 0 with kScenePassProbe), [8] width, [9]
+  // height, [10] the guest (virtual) address of the feedback word (0: none).
+  kOpScenePassBegin = 0x40,
+  // The scene ends (after its resolves): [2] serial.
+  kOpScenePassEnd = 0x41,
 };
+constexpr uint32_t kScenePassBeginWords = 11, kScenePassEndWords = 3;
+constexpr uint32_t kScenePassKindScene = 1;
+constexpr uint32_t kScenePassSurface = 1, kScenePassProbe = 2;
+// 0691: the feedback word (big endian, 4-byte aligned guest memory), release-stored by the
+// backend at each kOpScenePassBegin it handles and whenever its bits change; the game reads it at
+// each world latch and lowers a scene only while kFeedbackCapable is set. A backend that does not
+// know the op (D3D12, ReGPU, an older plugin) never writes it, so it stays 0.
+// [0] capable now, [1] a hold is active (or the session is stuck), [7:2] the last refusal's
+// reason (fh1_scene_pass::Reason), [31:8] the low 24 bits of the last serial consumed.
+constexpr uint32_t kFeedbackCapable = 1, kFeedbackHold = 2;
+constexpr uint32_t kFeedbackReasonShift = 2, kFeedbackReasonMask = 0x3F;
+constexpr uint32_t kFeedbackSerialShift = 8, kFeedbackSerialMask = 0xFFFFFF;
 constexpr uint32_t kPassClassWords = 9, kPassEndWords = 11;
 constexpr uint32_t kPassClassWordsWithPass = 10;  // 0680
 // The draw classes of the pass ledger: who made the draws (FH1's D3D flush points).

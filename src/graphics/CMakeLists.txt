@@ -21,6 +21,7 @@ set(REXGPU_XENOS_SOURCES
     fh1_native_shadow.cpp
     fh1_native_list.cpp
     fh1_pass_ledger.cpp
+    fh1_scene_marks.cpp
     util/draw_extent_estimator.cpp
     util/draw.cpp
     packet_disassembler.cpp

@@ -178,6 +178,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool submission_open() const { return submission_open_; }
   Fh1Dlss* fh1_dlss() const { return fh1_dlss_.get(); }
   bool fh1_split_enabled() const { return fh1_split_enabled_; }
+  // FH1 (0691): the scene surface's feedback word (fh1_host_packet.h kFeedback*), release-stored
+  // big endian at the guest (virtual) address the game's PASS_BEGIN gave.
+  void Fh1SceneWriteFeedback(uint32_t address, uint32_t word);
+  // FH1 (0691): VR stereo wanted (a static cause of the scene surface's capability bit).
+  bool Fh1SceneStereoWanted() { return Fh1StereoWanted(); }
   void Fh1InvalidateBindings() {
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
@@ -950,6 +955,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   // before the right eye's pass) and both eyes, side by side, for the VR client.
   bool Fh1StereoWanted() override;
   void Fh1HostPacket(const uint32_t* words, uint32_t count) override;
+  // FH1 (0691): the R1 scene marks on the recorder (fh1_scene_surface.h), the ledger's
+  // cross-check, and the ring walk of the run-ahead measure (fh1_pipeline_lookahead.cpp).
+  void Fh1ScenePassMark(const uint32_t* words, uint32_t count) override;
+  void Fh1SceneLedgerSegment(uint32_t label) override;
+  bool Fh1SceneCountSwapsAhead(uint32_t ring_dwords, uint32_t& swaps_out) override;
   // FH1 (0670): the pass ledger's backend part (fh1_pass_ledger.cpp): the recorder stages'
   // choices after a draw, the deferred command buffer's size, the GPU profile's tags.
   bool Fh1PassLedgerStages(uint64_t* stages) override;

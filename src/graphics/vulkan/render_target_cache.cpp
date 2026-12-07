@@ -1017,6 +1017,9 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   InitializeCommon();
   // FH1 (0690, test only): FORZA_TEST_SCENE_SURFACE.
   fh1_scene_surface_ = Fh1SceneSurface::CreateFromEnvironment(*this);
+  if (fh1_scene_surface_) {
+    command_processor_.Fh1SceneRunAheadEnable();  // FH1 (0691): its forced faults' run-ahead
+  }
   return true;
 }
 
@@ -1656,6 +1659,16 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   }
 
   return copied && cleared;
+}
+
+// FH1 (0691): the scene surface for the game's marks.
+Fh1SceneSurface* VulkanRenderTargetCache::Fh1SceneSurfaceForMarks(uint32_t& reason_out) {
+  if (!fh1_scene_surface_) {
+    fh1_scene_pass::Reason reason = fh1_scene_pass::Reason::kNone;
+    fh1_scene_surface_ = Fh1SceneSurface::CreateForMarks(*this, reason);
+    reason_out = uint32_t(reason);
+  }
+  return fh1_scene_surface_.get();
 }
 
 // FH1 (0690, test only): the scene surface's sample count for the draw being recorded.

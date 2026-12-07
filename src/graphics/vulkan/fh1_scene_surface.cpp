@@ -1,8 +1,9 @@
-// FH1 native renderer R1 (patch 0690): the world scene on one detached host image with N
+// FH1 native renderer R1 (patches 0690, 0691): the world scene on one detached host image with N
 // samples. See fh1_scene_surface.h and rex/graphics/fh1_scene_pass.h.
 #include "fh1_scene_surface.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -11,6 +12,7 @@
 
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/vulkan/command_processor.h>
@@ -20,7 +22,10 @@
 #include <rex/graphics/vulkan/texture_cache.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/types.h>
 #include <rex/ui/vulkan/util.h>
+
+#include <fmt/format.h>
 
 namespace rex::graphics::vulkan {
 
@@ -59,6 +64,20 @@ bool EnvironmentFlag(const char* name) {
 constexpr uint32_t kPoisonColor = 0x3FFu | (0x3FFu << 20) | (3u << 30);
 constexpr uint32_t kPoisonDepth = 0x55555555u;
 
+// 0691: the static causes the cache itself decides (the path, the render scale, the split).
+sp::Reason CacheStaticReason(VulkanRenderTargetCache& cache, bool split) {
+  if (cache.GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
+    return sp::Reason::kStaticPath;
+  }
+  if (cache.draw_resolution_scale_x() != 1 || cache.draw_resolution_scale_y() != 1) {
+    return sp::Reason::kStaticScale;
+  }
+  if (split) {
+    return sp::Reason::kStaticSplit;
+  }
+  return sp::Reason::kNone;
+}
+
 }  // namespace
 
 std::unique_ptr<Fh1SceneSurface> Fh1SceneSurface::CreateFromEnvironment(
@@ -87,13 +106,27 @@ std::unique_ptr<Fh1SceneSurface> Fh1SceneSurface::CreateFromEnvironment(
         "TEST ONLY scene surface: not with the scene/HUD split (upscalers, native HUD): off");
     return nullptr;
   }
-  return std::make_unique<Fh1SceneSurface>(cache, samples);
+  return std::make_unique<Fh1SceneSurface>(cache, samples, true);
 }
 
-Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t samples)
+std::unique_ptr<Fh1SceneSurface> Fh1SceneSurface::CreateForMarks(VulkanRenderTargetCache& cache,
+                                                                 sp::Reason& reason_out) {
+  // As the test switch: the split's caches get none (the next mark asks again).
+  reason_out = CacheStaticReason(cache, cache.command_processor_.fh1_split_enabled());
+  if (reason_out != sp::Reason::kNone) {
+    return nullptr;
+  }
+  auto surface = std::make_unique<Fh1SceneSurface>(cache, 4, false);
+  surface->EnterMarks();
+  return surface;
+}
+
+Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t samples,
+                                 bool test_switch)
     : cache_(cache),
       samples_(samples),
-      msaa_(xenos::MsaaSamples(sp::GuestMsaa(samples))) {
+      msaa_(xenos::MsaaSamples(sp::GuestMsaa(samples))),
+      test_switch_(test_switch) {
   debug_fill_ = EnvironmentFlag("FORZA_TEST_SCENE_SURFACE_DEBUG");
   poison_ = EnvironmentFlag("FORZA_TEST_SCENE_EDRAM_POISON");
   fail_hand_off_every_ = sp::ParseFailEvery(std::getenv("FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF"));
@@ -108,6 +141,23 @@ Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t sample
   render_pass_key_.depth_and_color_used = 0b11;
   render_pass_key_.depth_format = xenos::DepthRenderTargetFormat::kD24FS8;
   render_pass_key_.color_0_view_format = xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+  const char* fault = std::getenv("FORZA_TEST_SCENE_SURFACE_FAULT");
+  if (!sp::ParseFaultSpec(fault, fault_spec_)) {
+    REXGPU_WARN("TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={} is not f2:<n> or "
+                "f3:<n>: no forced fault",
+                fault);
+  } else if (fault_spec_.every) {
+    REXGPU_WARN(
+        "TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={}: every {}th granted scene gets "
+        "an {} at its first draw (holds, re-arm and the run-ahead measure; never for play)",
+        fault, fault_spec_.every, fault_spec_.kind == sp::FaultKind::kF2 ? "F2" : "F3");
+  }
+  if (!test_switch_) {
+    REXGPU_INFO(
+        "Scene surface: the game's scene marks arrived: a granted scene is drawn once on a "
+        "1280x720 image with the samples it asks for (R1)");
+    return;
+  }
   static const char* const kPerturbNames[] = {"", "drop", "shift", "zbias"};
   REXGPU_WARN(
       "TEST ONLY scene surface ON: the one-pass scene goes to a detached 1280x720 {}x image "
@@ -167,21 +217,75 @@ bool Fh1SceneSurface::BeginDraw() {
   routed_ = false;
   clear_view_ = false;
   perturb_now_ = sp::Perturb::kNone;
-  if (refused_) {
-    return true;
-  }
-  sp::DrawFields f;
-  FieldsFromRegisters(cache_.register_file(), f);
-  const sp::Route route = scope_.OnDraw(f);
-  if (route.fault != sp::Fault::kNone) {
-    CountFault(route.fault);
-  }
-  if (route.opened) {
-    if (!EnsureImage()) {
-      CountFault(sp::Fault::kImage);
-      scope_.Abort();
+  sp::Route route;
+  if (marks_) {
+    // 0691: the marks' scope; outside one every draw is stock without a look at its registers.
+    if (!mark_scope_.open()) {
       return true;
     }
+    sp::DrawFields f;
+    FieldsFromRegisters(cache_.register_file(), f);
+    const sp::FaultKind forced = mark_scope_.state() == sp::MarkState::kArmed
+                                     ? sp::ForcedFault(fault_spec_, granted_scopes_)
+                                     : sp::FaultKind::kNone;
+    const sp::MarkRoute r = mark_scope_.OnDraw(f, forced);
+    if (r.torn) {
+      ++frame_.torn;
+    }
+    if (r.fault != sp::FaultKind::kNone) {
+      Fault(r.fault, r.reason);
+    }
+    if (r.other) {
+      if (OtherInSceneEdram(f)) {
+        Fault(sp::FaultKind::kF3, sp::Reason::kF3Overlap);
+      } else {
+        ++frame_.stock_in_scope;
+      }
+      return true;
+    }
+    if (r.opened && !EnsureImage()) {
+      mark_scope_.Refuse();
+      Fault(sp::FaultKind::kF2, sp::Reason::kF2Image);
+      return true;
+    }
+    route.routed = r.routed;
+    route.clear_view = r.clear_view;
+    route.no_target = r.no_target;
+    route.opened = r.opened;
+  } else {
+    if (refused_) {
+      return true;
+    }
+    sp::DrawFields f;
+    FieldsFromRegisters(cache_.register_file(), f);
+    route = scope_.OnDraw(f);
+    if (route.fault != sp::Fault::kNone) {
+      CountFault(route.fault);
+    }
+    if (route.opened) {
+      // 0691: a hold keeps the pattern's scope stock; the forced faults.
+      if (holds_.held(frame_index_)) {
+        scope_.Abort();
+        ++frame_.refused_scopes;
+        return true;
+      }
+      const sp::FaultKind forced = sp::ForcedFault(fault_spec_, ++granted_scopes_);
+      if (forced == sp::FaultKind::kF2) {
+        scope_.Abort();
+        Fault(sp::FaultKind::kF2, sp::Reason::kF2Forced);
+        return true;
+      }
+      if (!EnsureImage()) {
+        CountFault(sp::Fault::kImage);
+        scope_.Abort();
+        return true;
+      }
+      if (forced == sp::FaultKind::kF3) {
+        Fault(sp::FaultKind::kF3, sp::Reason::kF3Forced);
+      }
+    }
+  }
+  if (route.opened) {
     ++frame_.scopes;
     scope_routed_draws_ = 0;
     scope_first_pass_ = true;
@@ -200,6 +304,11 @@ bool Fh1SceneSurface::BeginDraw() {
   }
   if (route.no_target) {
     ++frame_.no_target_draws;
+  }
+  // 0691: a routed reader of this frame's WorldRender or WorldDepth with b133 set.
+  if (cache_.register_file()[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 + sp::kB133Word] &
+      (UINT32_C(1) << sp::kB133Bit)) [[unlikely]] {
+    NoteTileOrderRead();
   }
   const uint32_t index = scope_routed_draws_++;
   if (perturb_.kind != sp::Perturb::kNone && index == perturb_.draw) {
@@ -354,7 +463,7 @@ bool Fh1SceneSurface::UpdateRouted(bool is_rasterization_done,
     }
     if (normalized_color_mask & ~uint32_t(0xF)) {
       // Render targets 1-3 are not routed (none in the one-pass scene).
-      CountFault(sp::Fault::kExtraColorTargets);
+      Problem(sp::Fault::kExtraColorTargets, sp::FaultKind::kF3, sp::Reason::kF3ExtraTargets);
     }
   }
   // The debug fill first: it enters the image's render pass with nothing marked used, and this
@@ -418,13 +527,15 @@ void Fh1SceneSurface::NoteRoutedDrawPass(bool begins, bool query_open, uint32_t 
 }
 
 bool Fh1SceneSurface::TakesResolve(const draw_util::ResolveInfo& resolve_info) const {
-  if (!scope_.active()) {
+  if (marks_ ? !mark_scope_.active() : !scope_.active()) {
     return false;
   }
   sp::DrawFields f;
   FieldsFromRegisters(cache_.register_file(), f);
-  return scope_.TakesResolve(f, resolve_info.IsCopyingDepth(),
-                             resolve_info.rb_copy_control.copy_src_select);
+  const bool is_depth = resolve_info.IsCopyingDepth();
+  const uint32_t source = resolve_info.rb_copy_control.copy_src_select;
+  return marks_ ? mark_scope_.TakesResolve(f, is_depth, source)
+                : scope_.TakesResolve(f, is_depth, source);
 }
 
 bool Fh1SceneSurface::DumpBand(VulkanRenderTargetCache::RenderTarget* rt, uint32_t first_tile,
@@ -549,7 +660,7 @@ bool Fh1SceneSurface::CopyBand(const draw_util::ResolveInfo& band,
   return true;
 }
 
-bool Fh1SceneSurface::HandOff(const draw_util::ResolveInfo* resolve_info) {
+bool Fh1SceneSurface::HandOff(const draw_util::ResolveInfo* resolve_info, bool clearing_resolve) {
   using RenderTargetKey = VulkanRenderTargetCache::RenderTargetKey;
   RenderTargetKey color_key;
   color_key.base_tiles = sp::kColorBase;
@@ -566,9 +677,10 @@ bool Fh1SceneSurface::HandOff(const draw_util::ResolveInfo* resolve_info) {
                          (sp::kHeight / xenos::kEdramTileHeightSamples);
   cache_.update_reuse_valid_ = false;
   // FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF: as if a 1x target could not be made.
-  const bool fail = resolve_info && sp::FailsHandOff(fail_hand_off_every_, ++clearing_hand_offs_);
+  const bool fail =
+      clearing_resolve && sp::FailsHandOff(fail_hand_off_every_, ++clearing_hand_offs_);
   if (fail || !cache_.TakeOwnershipWithoutTransfer(color_key, tiles, depth_key, tiles)) {
-    CountFault(sp::Fault::kImage);
+    Problem(sp::Fault::kImage, sp::FaultKind::kF3, sp::Reason::kF3HandOff);
     return false;
   }
   ++frame_.hand_offs;
@@ -600,7 +712,7 @@ bool Fh1SceneSurface::Resolve(const draw_util::ResolveInfo& resolve_info,
   const bool is_depth = resolve_info.IsCopyingDepth();
   VulkanRenderTargetCache::RenderTarget* rt = image_[is_depth ? 0 : 1];
   if (!rt) {
-    CountFault(sp::Fault::kImage);
+    Problem(sp::Fault::kImage, sp::FaultKind::kF3, sp::Reason::kF3HandOff);
     return false;
   }
   const RegisterFile& regs = cache_.register_file();
@@ -624,7 +736,7 @@ bool Fh1SceneSurface::Resolve(const draw_util::ResolveInfo& resolve_info,
   bool copied = true;
   if (!at_origin) {
     // Both of the scene's resolves are of the whole surface; another is not copied.
-    CountFault(sp::Fault::kNotAtOrigin);
+    Problem(sp::Fault::kNotAtOrigin, sp::FaultKind::kF3, sp::Reason::kF3NotAtOrigin);
   } else if (resolve_info.copy_dest_extent_length) {
     const auto rb_copy_dest_info = regs.Get<reg::RB_COPY_DEST_INFO>();
     const uint32_t dest_pitch = regs.Get<reg::RB_COPY_DEST_PITCH>().copy_dest_pitch;
@@ -702,9 +814,15 @@ bool Fh1SceneSurface::Resolve(const draw_util::ResolveInfo& resolve_info,
   // bit. The clearing colour resolve ends the scene: the hand-off and the stock clear of the 1x
   // EDRAM, then the scope is Resolved. If the hand-off fails the resolve fails and the scope stays
   // active (fh1_scene_pass.h EndAtClearingColorResolve).
-  if (!is_depth && resolve_info.IsClearingColor() &&
-      !sp::EndAtClearingColorResolve(scope_, [&] { return HandOff(&resolve_info); })) {
-    return false;  // counted (ss_f_image) and logged by HandOff
+  if (!is_depth && resolve_info.IsClearingColor()) {
+    const auto hand_off = [&] { return HandOff(&resolve_info, true); };
+    if (!(marks_ ? sp::EndAtClearingColorResolve(mark_scope_, hand_off)
+                 : sp::EndAtClearingColorResolve(scope_, hand_off))) {
+      return false;  // counted (ss_f_image) and logged by HandOff
+    }
+    // 0691: what a PASS_END without a clearing colour resolve hands off with.
+    last_clear_ = resolve_info;
+    last_clear_valid_ = true;
   }
   return copied;
 }
@@ -712,11 +830,16 @@ bool Fh1SceneSurface::Resolve(const draw_util::ResolveInfo& resolve_info,
 void Fh1SceneSurface::BeginWalk(bool resumed) {
   predicting_ = true;
   walk_routed_ = false;
-  walk_scope_ = resumed && walk_resume_valid_ ? walk_resume_scope_ : scope_;
+  const bool resume = resumed && walk_resume_valid_;
+  walk_scope_ = resume ? walk_resume_scope_ : scope_;
+  walk_marks_ = resume ? walk_resume_marks_ : marks_;
+  walk_mark_scope_ = resume ? walk_resume_mark_scope_ : mark_scope_;
 }
 
 void Fh1SceneSurface::EndWalk(bool resumable) {
   walk_resume_scope_ = walk_scope_;
+  walk_resume_marks_ = walk_marks_;
+  walk_resume_mark_scope_ = walk_mark_scope_;
   walk_resume_valid_ = resumable;
   predicting_ = false;
   walk_routed_ = false;
@@ -724,7 +847,10 @@ void Fh1SceneSurface::EndWalk(bool resumable) {
 
 void Fh1SceneSurface::WalkDraw(const RegisterFile& regs) {
   walk_routed_ = false;
-  if (refused_) {
+  if (!walk_marks_ && refused_) {
+    return;
+  }
+  if (walk_marks_ && !walk_mark_scope_.open()) {
     return;
   }
   sp::DrawFields f;
@@ -732,18 +858,43 @@ void Fh1SceneSurface::WalkDraw(const RegisterFile& regs) {
   if (regs.Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy) {
     const auto copy_control = regs.Get<reg::RB_COPY_CONTROL>();
     const bool is_depth = copy_control.copy_src_select >= xenos::kMaxColorRenderTargets;
-    if (!is_depth && copy_control.color_clear_enable &&
-        walk_scope_.TakesResolve(f, false, copy_control.copy_src_select)) {
-      walk_scope_.OnClearingColorResolve();
+    if (!is_depth && copy_control.color_clear_enable) {
+      if (walk_marks_) {
+        if (walk_mark_scope_.TakesResolve(f, false, copy_control.copy_src_select)) {
+          walk_mark_scope_.OnClearingColorResolve();
+        }
+      } else if (walk_scope_.TakesResolve(f, false, copy_control.copy_src_select)) {
+        walk_scope_.OnClearingColorResolve();
+      }
     }
     return;
   }
-  walk_routed_ = walk_scope_.OnDraw(f).routed;
+  walk_routed_ = walk_marks_ ? walk_mark_scope_.OnDraw(f).routed : walk_scope_.OnDraw(f).routed;
 }
 
 void Fh1SceneSurface::WalkSwap() {
   walk_scope_.OnSwap();
+  walk_mark_scope_.OnSwap();
   walk_routed_ = false;
+}
+
+void Fh1SceneSurface::WalkMark(const uint32_t* words, uint32_t count) {
+  // As OnPassBegin and OnPassEnd would decide now (a wrong guess costs one pipeline).
+  walk_marks_ = true;
+  walk_routed_ = false;
+  if (count >= 2 && words[1] == fh1_host::kOpScenePassBegin) {
+    sp::BeginMark mark;
+    if (!sp::ParseBegin(words, count, mark)) {
+      return;
+    }
+    const uint32_t samples = test_switch_ ? samples_ : mark.samples;
+    const bool granted = sp::DecideGrant(mark, samples, StaticReason(), holds_.held(frame_index_),
+                                         told_capable_)
+                             .granted;
+    walk_mark_scope_.Begin(mark, granted);
+  } else if (count >= fh1_host::kScenePassEndWords && words[1] == fh1_host::kOpScenePassEnd) {
+    walk_mark_scope_.End(words[2]);
+  }
 }
 
 bool Fh1SceneSurface::PredictRenderPassKey(RenderPassKey& key_out) const {
@@ -756,16 +907,38 @@ bool Fh1SceneSurface::PredictRenderPassKey(RenderPassKey& key_out) const {
 
 void Fh1SceneSurface::Swap(uint64_t frame, bool refuse_next) {
   ++frame_.frames;
-  if (scope_.OnSwap()) {
+  if (marks_) {
+    // 0691: a scope still open is an F3 (no PASS_END); an active one hands off as at PASS_END.
+    HandleClose(mark_scope_.OnSwap());
+  } else if (scope_.OnSwap()) {
     // No clearing colour resolve: the ranges still get their owners (not cleared).
     CountFault(sp::Fault::kAtSwap);
-    HandOff(nullptr);
+    HandOff(nullptr, false);
   }
+  // 0691: the re-arm, and a static cause that changed: the feedback word at once.
+  const uint64_t held_before = holds_.frames_held();
+  if (holds_.OnFrameEnd(frame_index_)) {
+    ++frame_.rearms;
+    if (reason_logs_ < 16) {
+      ++reason_logs_;
+      REXGPU_INFO("Scene surface: the hold ended with frame {}: capable again ({} re-arms)",
+                  frame_index_, holds_.rearms());
+    }
+  }
+  frame_.frames_held += holds_.frames_held() - held_before;
+  ++frame_index_;
+  if (holds_.TakeNewlyStuck()) {
+    REXGPU_WARN(
+        "Scene surface: the {}th fault of one reason ({}): the scene stays off the image for the "
+        "rest of the session (a bug to report)",
+        sp::Holds::kStickAt, sp::ReasonName(holds_.stuck_reason()));
+  }
+  WriteFeedback(false);
   routed_ = false;
   clear_view_ = false;
   perturb_now_ = sp::Perturb::kNone;
   scope_render_pass_ = VK_NULL_HANDLE;
-  if (swapped_ ? refuse_next != refused_ : refuse_next) {
+  if (!marks_ && (swapped_ ? refuse_next != refused_ : refuse_next)) {
     REXGPU_WARN("TEST ONLY scene surface: {} (the scene/HUD split or VR stereo)",
                 refuse_next ? "refused from the next frame on" : "allowed again");
   }
@@ -777,9 +950,264 @@ void Fh1SceneSurface::Swap(uint64_t frame, bool refuse_next) {
   LogWarning(frame, false);
 }
 
+// 0691: the game's marks from now on (the first mark, or made for them).
+void Fh1SceneSurface::EnterMarks() {
+  if (marks_) {
+    return;
+  }
+  marks_ = true;
+  refused_ = false;
+  if (scope_.active()) {
+    // A pattern scope open at the first mark (not seen: the mark comes before the scene's first
+    // draw): its ranges get their owners, as at the swap.
+    HandOff(nullptr, false);
+  }
+  scope_ = sp::Scope();
+  if (test_switch_) {
+    REXGPU_WARN(
+        "TEST ONLY scene surface: the game's scene marks arrived: the scopes are the marks' from "
+        "now on (the pattern of the first draws is no longer used)");
+  }
+}
+
+sp::Reason Fh1SceneSurface::StaticReason() {
+  VulkanCommandProcessor& cp = cache_.command_processor_;
+  const sp::Reason reason = CacheStaticReason(cache_, cp.fh1_split_enabled());
+  if (reason != sp::Reason::kNone) {
+    return reason;
+  }
+  return cp.Fh1SceneStereoWanted() ? sp::Reason::kStaticVr : sp::Reason::kNone;
+}
+
+void Fh1SceneSurface::WriteFeedback(bool force) {
+  if (!marks_ || !feedback_address_) {
+    return;
+  }
+  const bool held = holds_.held(frame_index_);
+  const bool capable = !held && StaticReason() == sp::Reason::kNone;
+  const uint32_t word = sp::FeedbackWord(capable, held, last_reason_, last_serial_);
+  if (!force && feedback_valid_ && word == feedback_written_) {
+    return;
+  }
+  cache_.command_processor_.Fh1SceneWriteFeedback(feedback_address_, word);
+  feedback_written_ = word;
+  feedback_valid_ = true;
+  told_capable_ = capable;
+}
+
+void Fh1SceneSurface::SetSamples(uint32_t samples) {
+  Release(sp::FreeCause::kSamples);
+  samples_ = samples;
+  msaa_ = xenos::MsaaSamples(sp::GuestMsaa(samples));
+  render_pass_key_.msaa_samples = msaa_;
+  REXGPU_INFO("Scene surface: {}x from now on (asked by the game's scene)", samples_);
+}
+
+void Fh1SceneSurface::Fault(sp::FaultKind kind, sp::Reason reason) {
+  if (kind == sp::FaultKind::kF2) {
+    ++frame_.f2;
+  } else {
+    ++frame_.f3;
+  }
+  const sp::Fault column = sp::FaultColumnOf(reason);
+  if (column != sp::Fault::kNone) {
+    ++frame_.faults[size_t(column)];
+  }
+  last_reason_ = reason;
+  const uint32_t hold = holds_.Fault(reason, frame_index_);
+  if (hold) {
+    ++frame_.holds_begun;
+  }
+  if (reason_logs_ < 16) {
+    ++reason_logs_;
+    const RegisterFile& regs = cache_.register_file();
+    REXGPU_WARN(
+        "Scene surface: {} in frame {} ({}; the {}th of this reason; RB_SURFACE_INFO {:08X}, "
+        "RB_COLOR_INFO {:08X}, RB_DEPTH_INFO {:08X}, RB_DEPTHCONTROL {:08X}, RB_COLOR_MASK {:08X})",
+        sp::ReasonName(reason), frame_index_ + 1,
+        hold ? "a hold of " + std::to_string(hold) + " frames" : std::string("off for the session"),
+        holds_.faults(reason), regs[XE_GPU_REG_RB_SURFACE_INFO], regs[XE_GPU_REG_RB_COLOR_INFO],
+        regs[XE_GPU_REG_RB_DEPTH_INFO], regs[XE_GPU_REG_RB_DEPTHCONTROL],
+        regs[XE_GPU_REG_RB_COLOR_MASK]);
+  }
+  WriteFeedback(false);
+  cache_.command_processor_.Fh1SceneRunAheadRequest(uint32_t(kind), uint32_t(reason),
+                                                    frame_index_);
+}
+
+void Fh1SceneSurface::Problem(sp::Fault column, sp::FaultKind kind, sp::Reason reason) {
+  if (marks_) {
+    Fault(kind, reason);
+  } else {
+    CountFault(column);
+  }
+}
+
+void Fh1SceneSurface::HandleClose(const sp::MarkClose& closed) {
+  if (closed.serial_mismatch) {
+    ++frame_.serial_mismatch;
+  }
+  if (closed.empty) {
+    ++frame_.empty_scopes;
+  }
+  if (closed.unended) {
+    ++frame_.unended;
+  }
+  if (closed.hand_off) {
+    // No clearing colour resolve: the scene's ranges get their owners, cleared with the values of
+    // the last clearing colour resolve seen (ownership only before the first).
+    HandOff(last_clear_valid_ ? &last_clear_ : nullptr, false);
+  }
+  if (closed.fault != sp::FaultKind::kNone) {
+    Fault(closed.fault, closed.reason);
+  }
+}
+
+bool Fh1SceneSurface::OtherInSceneEdram(const sp::DrawFields& f) const {
+  if ((f.z_enable || f.stencil_enable) && sp::InSceneEdram(f.depth_base)) {
+    return true;
+  }
+  if (f.edram_mode != sp::kEdramModeColorDepth) {
+    return false;
+  }
+  const RegisterFile& regs = cache_.register_file();
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (!((f.color_mask >> (4 * i)) & 0xF)) {
+      continue;
+    }
+    const uint32_t base =
+        i ? regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]).color_base
+          : f.color_base;
+    if (sp::InSceneEdram(base)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void Fh1SceneSurface::NoteTileOrderRead() {
+  const Shader* ps = cache_.command_processor_.active_pixel_shader();
+  if (!ps || !sp::IsTileOrderReader(ps->ucode_data_hash())) {
+    return;
+  }
+  ++frame_.tile_order_reads;
+  if (!tile_order_logged_) {
+    tile_order_logged_ = true;
+    REXGPU_WARN(
+        "Scene surface: a routed draw of ps{:016X} reads this frame's scene with b133 set (the "
+        "tile-order read, R1-DESIGN 1.6): on the image it reads the whole previous frame "
+        "(tile_order_reads counts them)",
+        ps->ucode_data_hash());
+  }
+}
+
+void Fh1SceneSurface::OnPassBegin(const sp::BeginMark& mark, bool query_open) {
+  EnterMarks();
+  ++frame_.marks_begin;
+  if (query_open) {
+    ++frame_.query_span;
+  }
+  if (mark.feedback && !(mark.feedback & 3)) {
+    feedback_address_ = mark.feedback;
+  }
+  const uint32_t samples = test_switch_ ? samples_ : mark.samples;
+  const sp::Grant grant = sp::DecideGrant(mark, samples, StaticReason(),
+                                          holds_.held(frame_index_), told_capable_);
+  HandleClose(mark_scope_.Begin(mark, grant.granted));
+  if (grant.granted) {
+    if (samples != samples_) {
+      SetSamples(samples);
+    }
+    ++granted_scopes_;
+  } else if (mark.surface()) {
+    if (grant.fault != sp::FaultKind::kNone) {
+      Fault(grant.fault, grant.reason);
+    } else {
+      ++frame_.refused_scopes;
+      if (grant.reason != sp::Reason::kNone) {
+        last_reason_ = grant.reason;
+      }
+    }
+  } else {
+    ++frame_.probe_scopes;
+  }
+  last_serial_ = mark.serial;
+  WriteFeedback(true);
+}
+
+void Fh1SceneSurface::OnPassEnd(uint32_t serial, bool query_open) {
+  EnterMarks();
+  ++frame_.marks_end;
+  if (query_open) {
+    ++frame_.query_span;
+  }
+  HandleClose(mark_scope_.End(serial));
+}
+
+void Fh1SceneSurface::OnLedgerSegmentEnd(uint32_t label) {
+  if (!marks_) {
+    return;
+  }
+  const sp::Reason reason = mark_scope_.OnLedgerSegmentEnd(label);
+  if (reason != sp::Reason::kNone) {
+    Fault(sp::FaultKind::kF3, reason);
+  }
+}
+
+// 0691: the marks on the recorder (CommandProcessor::Fh1ScenePacket records them).
+void VulkanCommandProcessor::Fh1ScenePassMark(const uint32_t* words, uint32_t count) {
+  if (!render_target_cache_ || count < 3) {
+    return;
+  }
+  uint32_t reason = 0;
+  Fh1SceneSurface* surface = render_target_cache_->Fh1SceneSurfaceForMarks(reason);
+  if (words[1] == fh1_host::kOpScenePassBegin) {
+    sp::BeginMark mark;
+    if (!sp::ParseBegin(words, count, mark)) {
+      return;
+    }
+    if (!surface) {
+      // This cache cannot take the scene (the path, the render scale, the split): the game is
+      // told at each scene, and the next mark asks again.
+      if (mark.feedback && !(mark.feedback & 3)) {
+        Fh1SceneWriteFeedback(mark.feedback,
+                              sp::FeedbackWord(false, false, sp::Reason(reason), mark.serial));
+      }
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        REXGPU_INFO("Scene surface: the game's scene marks arrived; not here: {}",
+                    sp::ReasonName(sp::Reason(reason)));
+      }
+      return;
+    }
+    surface->OnPassBegin(mark, active_occlusion_query_.valid);
+  } else if (surface && words[1] == fh1_host::kOpScenePassEnd) {
+    surface->OnPassEnd(words[2], active_occlusion_query_.valid);
+  }
+}
+
+void VulkanCommandProcessor::Fh1SceneLedgerSegment(uint32_t label) {
+  if (render_target_cache_) {
+    if (Fh1SceneSurface* surface = render_target_cache_->fh1_scene_surface()) {
+      surface->OnLedgerSegmentEnd(label);
+    }
+  }
+}
+
+void VulkanCommandProcessor::Fh1SceneWriteFeedback(uint32_t address, uint32_t word) {
+  auto* p = memory_->TranslateVirtual<uint32_t*>(address);
+  if (!p) {
+    return;
+  }
+  std::atomic_ref<uint32_t>(*p).store(rex::byte_swap(word), std::memory_order_release);
+}
+
 void Fh1SceneSurface::LogWarning(uint64_t frame, bool force) {
   const uint64_t now = NowMs();
-  if (!force && now - last_warning_ms_ < 10000) {
+  // Test switches: a warning every 10 s; the game's marks alone: a line a minute.
+  const bool test = test_switch_ || fault_spec_.every;
+  if (!force && now - last_warning_ms_ < (test ? 10000u : 60000u)) {
     return;
   }
   last_warning_ms_ = now;
@@ -787,13 +1215,36 @@ void Fh1SceneSurface::LogWarning(uint64_t frame, bool force) {
   using sp::Fault;
   using sp::FreeCause;
   using sp::PassCause;
+  // 0691: the marks, the faults and the holds.
+  std::string protocol;
+  if (marks_ || fault_spec_.every) {
+    protocol = fmt::format(
+        "; {}: begin {}, end {}, probe scopes {}, refused scopes {}, F2 {}, F3 {}, torn {}, query "
+        "span {}, tile-order reads {}, stock in a scope {}, empty scopes {}, unended {}, serial "
+        "mismatches {}, holds begun {}, re-arms {}, frames held {}{}{}, image frees for a new "
+        "sample count {}, feedback {:08X}",
+        marks_ ? "marks" : "no marks (the pattern)", t.marks_begin, t.marks_end, t.probe_scopes,
+        t.refused_scopes, t.f2, t.f3, t.torn, t.query_span, t.tile_order_reads, t.stock_in_scope,
+        t.empty_scopes, t.unended, t.serial_mismatch, t.holds_begun, t.rearms, t.frames_held,
+        holds_.stuck() ? ", stuck: " : "",
+        holds_.stuck() ? sp::ReasonName(holds_.stuck_reason()) : "",
+        t.frees[size_t(FreeCause::kSamples)], feedback_written_);
+  }
+  if (!test) {
+    REXGPU_INFO(
+        "Scene surface ({}x, the game's marks): frame {}: frames {}, scopes {}, routed draws {}, "
+        "resolves {} (bands {}), hand-offs {}{}",
+        samples_, frame, t.frames, t.scopes, t.routed_draws, t.resolves, t.bands, t.hand_offs,
+        protocol);
+    return;
+  }
   REXGPU_WARN(
       "TEST ONLY scene surface ON ({}x): frame {}: frames {}, scopes {}, routed draws {} "
       "(clear view {}, no target {}), render passes in scopes {} (first {}, query begin {}, "
       "query end {}, resolve {}, other {}), resolves {} (bands {}), hand-offs {}; faults: not "
       "routed in a scope {}, extra colour targets {}, not at the origin {}, signature draws in "
       "Resolved {}, at the swap {}, image or 1x target not made {}; image frees: trim {}, cache "
-      "clear {}, shutdown {}; perturbed draws {}",
+      "clear {}, shutdown {}; perturbed draws {}{}",
       samples_, frame, t.frames, t.scopes, t.routed_draws, t.clear_view_draws, t.no_target_draws,
       t.render_passes_total(), t.render_passes[size_t(PassCause::kFirst)],
       t.render_passes[size_t(PassCause::kQueryBegin)],
@@ -803,7 +1254,7 @@ void Fh1SceneSurface::LogWarning(uint64_t frame, bool force) {
       t.faults[size_t(Fault::kNotAtOrigin)], t.faults[size_t(Fault::kResolvedSignatureDraw)],
       t.faults[size_t(Fault::kAtSwap)], t.faults[size_t(Fault::kImage)],
       t.frees[size_t(FreeCause::kTrim)], t.frees[size_t(FreeCause::kClearCache)],
-      t.frees[size_t(FreeCause::kShutdown)], t.perturbed);
+      t.frees[size_t(FreeCause::kShutdown)], t.perturbed, protocol);
 }
 
 const char* Fh1SceneSurface::CsvHeader() {
@@ -811,7 +1262,11 @@ const char* Fh1SceneSurface::CsvHeader() {
          "ss_rp_query_begin,ss_rp_query_end,ss_rp_resolve,ss_rp_other,ss_resolves,ss_bands,"
          "ss_hand_offs,ss_f_not_routed,ss_f_extra_rt,ss_f_not_at_origin,ss_f_resolved_draw,"
          "ss_f_at_swap,ss_f_image,ss_free_trim,ss_free_clear_cache,ss_free_shutdown,ss_perturbed,"
-         "ss_image_mb";
+         "ss_image_mb,"
+         // 0691
+         "ss_marks_begin,ss_marks_end,ss_probe_scopes,ss_refused_scopes,ss_f2,ss_f3,ss_torn,"
+         "ss_query_span,ss_tile_order_reads,ss_stock_in_scope,ss_empty_scopes,ss_unended,"
+         "ss_serial_mismatch,ss_holds_begun,ss_rearms,ss_frames_held,ss_free_samples,ss_feedback";
 }
 
 void Fh1SceneSurface::AppendCsvRow(std::string& row) const {
@@ -839,6 +1294,16 @@ void Fh1SceneSurface::AppendCsvRow(std::string& row) const {
       c.faults[size_t(sp::Fault::kImage)], c.frees[size_t(sp::FreeCause::kTrim)],
       c.frees[size_t(sp::FreeCause::kClearCache)], c.frees[size_t(sp::FreeCause::kShutdown)],
       c.perturbed, double(image_bytes) / 1048576.0);
+  row += text;
+  // 0691.
+  std::snprintf(text, sizeof(text),
+                ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+                ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+                ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu32,
+                c.marks_begin, c.marks_end, c.probe_scopes, c.refused_scopes, c.f2, c.f3, c.torn,
+                c.query_span, c.tile_order_reads, c.stock_in_scope, c.empty_scopes, c.unended,
+                c.serial_mismatch, c.holds_begun, c.rearms, c.frames_held,
+                c.frees[size_t(sp::FreeCause::kSamples)], feedback_written_);
   row += text;
 }
 
