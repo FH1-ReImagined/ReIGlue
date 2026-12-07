@@ -55,7 +55,8 @@ REXCVAR_DEFINE_BOOL(spirv_specialize_texture_signs, false, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(spirv_fast_pixel_math, false, "GPU/Vulkan",
                     "For weak GPUs, off by default: pixel shaders multiply plainly and may fuse "
                     "multiply-adds; the console's rule that 0 times anything is 0 is applied only "
-                    "where a product comes out not a number. Can change the picture a little")
+                    "where a product comes out not a number. Can change the picture a little. "
+                    "Does nothing on a GPU that does not keep NaN and Inf in shaders")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(spirv_implicit_lod_2d_quad, false, "GPU/Vulkan",
                     "For weak GPUs, off by default: 2D texture reads in pixel shaders let the GPU "
@@ -177,7 +178,7 @@ uint64_t SpirvShaderTranslator::GetDefaultPixelShaderModification(
   shader_modification.pixel.dynamic_addressable_register_count = dynamic_addressable_register_count;
   shader_modification.pixel.allow_contraction = features_.pixel_shader_contraction;
   shader_modification.pixel.texture_signs_specialized = features_.specialize_texture_signs;
-  shader_modification.pixel.fast_math = features_.fast_pixel_math;
+  shader_modification.pixel.fast_math = FastPixelMathUsable();
   shader_modification.pixel.implicit_lod_2d_quad = features_.implicit_lod_2d_quad;
   return shader_modification.value;
 }
@@ -229,7 +230,7 @@ std::string SpirvShaderTranslator::SwitchConfiguration() const {
   std::string words;
   if (features_.specialize_texture_signs)
     words += " specialize_texture_signs=1";
-  if (features_.fast_pixel_math)
+  if (FastPixelMathUsable())
     words += " fast_pixel_math=1";
   if (features_.implicit_lod_2d_quad)
     words += " implicit_lod_2d_quad=1";
@@ -382,9 +383,10 @@ void SpirvShaderTranslator::StartTranslation() {
   // and fused multiply-adds in pixel shaders, with the same exceptions as the contraction above
   // (depth must match between passes, memory exports stay exact). The depth test that fragment
   // shader interlock does in every pixel shader keeps the contraction it has without the switch
-  // (FSI_DepthStencilTest), for the same reason.
+  // (FSI_DepthStencilTest), for the same reason. Only where the shader keeps NaN and Inf
+  // (FastPixelMathUsable), also for a modification with the bit from elsewhere.
   fast_pixel_math_ = is_pixel_shader() && !is_depth_only_fragment_shader_ &&
-                     GetSpirvShaderModification().pixel.fast_math &&
+                     FastPixelMathUsable() && GetSpirvShaderModification().pixel.fast_math &&
                      !current_shader().writes_depth() && !IsMemoryExportUsed();
   depth_allow_contraction_ = is_pixel_shader() && !is_depth_only_fragment_shader_ &&
                              GetSpirvShaderModification().pixel.allow_contraction &&

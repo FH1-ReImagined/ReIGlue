@@ -447,6 +447,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // ReIGlue 1240, the switches for weak GPUs (off by default; the cvars of the same
     // names): set in the default pixel shader modification.
     bool specialize_texture_signs;
+    // Does nothing without signed_zero_inf_nan_preserve_float32 (FastPixelMathUsable).
     bool fast_pixel_math;
     bool implicit_lod_2d_quad;
   };
@@ -492,6 +493,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // ReIGlue 1240: the words of the switches for weak GPUs that are on (" name=1" each), the end
   // of DescribeConfiguration; "" with all off.
   std::string SwitchConfiguration() const;
+  // ReIGlue 1240: spirv_fast_pixel_math tests products for NaN, and a driver may assume that no
+  // value is NaN or Inf unless the shader keeps them (SignedZeroInfNanPreserve, written only with
+  // signed_zero_inf_nan_preserve_float32); it could then drop the test, and 0 * Inf would make
+  // NaN in the picture. Without the feature the switch does nothing: no modification bit, no
+  // configuration word, the SPIR-V as with it off.
+  bool FastPixelMathUsable() const {
+    return features_.fast_pixel_math && features_.signed_zero_inf_nan_preserve_float32;
+  }
   // FH1 (#648, patch 0440): the FM4 shadow fetch's dev-test variables FH1_FM4_SHADOW_COMPONENT
   // and FH1_FM4_SHADOW_FLOOR (read once a process), which change its SPIR-V. As configuration
   // words (" fh1_fm4_shadow_component=N fh1_fm4_shadow_floor=F") only when one of them is set, so

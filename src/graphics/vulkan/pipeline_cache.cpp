@@ -386,6 +386,12 @@ bool VulkanPipelineCache::Initialize() {
   shader_translator_ = CreateShaderTranslator();
   // FH1 (patch 0580): what the SPIR-V depends on besides the shaders, for the offline translator.
   REXGPU_INFO("SPIR-V translator configuration: {}", shader_translator_->DescribeConfiguration());
+  if (shader_translator_arguments_.features.fast_pixel_math &&
+      !shader_translator_arguments_.features.signed_zero_inf_nan_preserve_float32) {
+    REXGPU_WARN(
+        "spirv_fast_pixel_math is on, but the GPU does not keep NaN and Inf in shaders "
+        "(shaderSignedZeroInfNanPreserveFloat32): the switch does nothing");
+  }
 
   if (edram_fragment_shader_interlock) {
     std::vector<uint8_t> depth_only_fragment_shader_code =

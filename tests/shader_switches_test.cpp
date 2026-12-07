@@ -2,12 +2,14 @@
 // spirv_fast_pixel_math, spirv_implicit_lod_2d_quad), translated from hand-written Xenos
 // microcode by the plugin's own translator sources (as rexglue-shaders does), no GPU:
 //  - all switches off: the SPIR-V, the default modifications and the configuration words are
-//    the ones the translator gave before the switches existed (XXH3 values recorded then);
+//    the ones the translator gave before the switches existed (XXH3 values recorded then), also
+//    with pixel_shader_contraction, without and with fragment shader interlock;
 //  - each switch on: its change and only that one, in the SPIR-V and in the keys (the pixel
 //    shader modification, which pipeline descriptions and their hashes hold, and the
 //    configuration words the shader pack's identity is made of);
-//  - fast pixel math: the products it writes evaluated for 0 * Inf, 0 * NaN, 0 * x, x * 0 and
-//    -0, against the console's rule (0 * anything = +0) the switch-off SPIR-V applies;
+//  - fast pixel math: the products it writes evaluated for 0 * Inf, 0 * NaN, 0 * x, x * 0, -0,
+//    a denormal and Inf - Inf, against the console's rule (0 * anything = +0) the switch-off
+//    SPIR-V applies; and that it does nothing where the shader cannot keep NaN and Inf;
 //  - where a switch must not apply: fast pixel math in a shader writing depth and in the depth
 //    test of fragment shader interlock, implicit LOD in a program with a jump or a loop;
 //  - stored pipeline descriptions taking the start's switch bits.
@@ -267,6 +269,35 @@ constexpr const char* kGoldenConfiguration =
     "native_2x_msaa_with_attachments=1 native_2x_msaa_no_attachments=1 "
     "edram_fragment_shader_interlock=0 draw_resolution_scale_x=1 draw_resolution_scale_y=1 "
     "raster_scale_x=1 raster_scale_y=1 fh1_dirt_seam_fix=1 modification_version=0x20261018";
+// The same with pixel_shader_contraction (macOS), without and with fragment shader interlock
+// (ReIGlue 488c545): the contraction the switches must leave as it was, in the shader and in the
+// interlock depth test.
+constexpr Golden kGoldenContraction[] = {
+    {UINT64_C(0xB41909A653FFD3D6), UINT64_C(0x0002000400000000)},  // ps mul r0, r1, r2
+    {UINT64_C(0xE8E2973B768810CC), UINT64_C(0x0002000400000000)},  // ps mad r0, r1, r2, r3
+    {UINT64_C(0xD857C62EDB5BBD90), UINT64_C(0x0002000400000000)},  // ps muls r0.x, r1
+    {UINT64_C(0x7D08AC679966F33E), UINT64_C(0x0002000400000000)},  // ps dp4 r0, r1, r2
+    {UINT64_C(0x90E0CE2C7E936D15), UINT64_C(0x0002000400000000)},  // ps tfetch2D
+    {UINT64_C(0x7CF0DF4540002084), UINT64_C(0x0002000400000000)},  // ps tfetch2D tf13
+    {UINT64_C(0x6C9D6BBBD137290D), UINT64_C(0x0002000400000000)},  // ps predicated tfetch2D
+    {UINT64_C(0x50EF2CB337C253F3),
+     UINT64_C(0x0002000400000000)},  // ps tfetch2D in a predicated exec
+    {UINT64_C(0xBC52883E0829BD78), UINT64_C(0x0000000000080000)},  // vs mul r0, r1, r2
+    {UINT64_C(0xD9D8658833D78764), UINT64_C(0x0000000000080000)},  // vs tfetch2D
+};
+constexpr Golden kGoldenContractionInterlock[] = {
+    {UINT64_C(0x044E05E1D4B8622B), UINT64_C(0x0002000400000000)},  // ps mul r0, r1, r2
+    {UINT64_C(0xFB3D52F8A50C8F4C), UINT64_C(0x0002000400000000)},  // ps mad r0, r1, r2, r3
+    {UINT64_C(0x482613F188BAC8D1), UINT64_C(0x0002000400000000)},  // ps muls r0.x, r1
+    {UINT64_C(0x318E0A3D49166E3E), UINT64_C(0x0002000400000000)},  // ps dp4 r0, r1, r2
+    {UINT64_C(0x7B0F2040FB2191EE), UINT64_C(0x0002000400000000)},  // ps tfetch2D
+    {UINT64_C(0x1C85579CF2D7EE71), UINT64_C(0x0002000400000000)},  // ps tfetch2D tf13
+    {UINT64_C(0x94637424670392FF), UINT64_C(0x0002000400000000)},  // ps predicated tfetch2D
+    {UINT64_C(0xA5488D79B6E01F0A),
+     UINT64_C(0x0002000400000000)},  // ps tfetch2D in a predicated exec
+    {UINT64_C(0xBC52883E0829BD78), UINT64_C(0x0000000000080000)},  // vs mul r0, r1, r2
+    {UINT64_C(0xD9D8658833D78764), UINT64_C(0x0000000000080000)},  // vs tfetch2D
+};
 
 // ---- SPIR-V reading --------------------------------------------------------------------------
 
@@ -713,9 +744,47 @@ int main(int argc, char** argv) {
   }
   if (print_golden) {
     std::printf("configuration: %s\n", off_translator->DescribeConfiguration().c_str());
+  } else {
+    CHECK(off_translator->DescribeConfiguration() == kGoldenConfiguration);
+  }
+
+  // (a) With pixel_shader_contraction, without and with fragment shader interlock: also as
+  // before (the contraction of the shader and of the interlock depth test, which fast pixel
+  // math keeps apart).
+  for (const bool interlock : {false, true}) {
+    const Golden* golden = interlock ? kGoldenContractionInterlock : kGoldenContraction;
+    CHECK(print_golden || std::size(kGoldenContraction) == programs.size());
+    SpirvShaderTranslator::Features features = BaseFeatures();
+    features.pixel_shader_contraction = true;
+    features.fragment_shader_sample_interlock = interlock;
+    auto translator = MakeTranslator(features, interlock);
+    if (print_golden) {
+      std::printf("%s:\n", interlock ? "contraction + interlock" : "contraction");
+    }
+    for (size_t i = 0; i < programs.size(); ++i) {
+      const uint64_t modification = DefaultModification(*translator, programs[i].type);
+      const std::vector<uint32_t> spirv = Translate(*translator, programs[i], modification);
+      if (print_golden) {
+        std::printf("    {UINT64_C(0x%016llX), UINT64_C(0x%016llX)},  // %s\n",
+                    (unsigned long long)Hash(spirv), (unsigned long long)modification,
+                    programs[i].name);
+        continue;
+      }
+      if (Hash(spirv) != golden[i].spirv_hash || modification != golden[i].modification) {
+        std::fprintf(stderr,
+                     "%s, contraction%s: SPIR-V %016llX modification %016llX, before %016llX "
+                     "%016llX\n",
+                     programs[i].name, interlock ? " + interlock" : "",
+                     (unsigned long long)Hash(spirv), (unsigned long long)modification,
+                     (unsigned long long)golden[i].spirv_hash,
+                     (unsigned long long)golden[i].modification);
+        CHECK(false);
+      }
+    }
+  }
+  if (print_golden) {
     return 0;
   }
-  CHECK(off_translator->DescribeConfiguration() == kGoldenConfiguration);
   for (const std::vector<uint32_t>& spirv : off) {
     CHECK(SpecConstants(spirv).empty());
     CHECK(CountOpcode(spirv, spv::OpIsNan) == 0);
@@ -832,6 +901,10 @@ int main(int argc, char** argv) {
           {"Inf * 5", kInf, 5.0f, 0.0f, kInf, kInf},
           {"2 * 3", 2.0f, 3.0f, 0.0f, 6.0f, 6.0f},
           {"-2 * 3", -2.0f, 3.0f, 0.0f, -6.0f, -6.0f},
+          // A denormal operand is not 0 to the rule's IEEE compare either: where the GPU keeps
+          // denormals (as the CPU here) both forms differ from the console the same way.
+          {"denormal * Inf", 1e-40f, kInf, 0.0f, kInf, kInf},
+          {"denormal * 5", 1e-40f, 5.0f, 0.0f, 1e-40f * 5.0f, 1e-40f * 5.0f},
       };
       CheckProducts("mul", off[index_of("ps mul r0, r1, r2")], on[index_of("ps mul r0, r1, r2")],
                     products, 4);
@@ -847,6 +920,10 @@ int main(int argc, char** argv) {
           {"-0 * 5 + -0 (the rule gives +0, a plain one -0)", -0.0f, 5.0f, -0.0f, 0.0f, -0.0f},
           {"NaN * 5 + 1 (the rule keeps the NaN)", kNaN, 5.0f, 1.0f, kNaN, 1.0f},
           {"2 * 3 + 1", 2.0f, 3.0f, 1.0f, 7.0f, 7.0f},
+          // An infinite product plus the opposite infinity: NaN with the rule, the addend here.
+          {"Inf * 2 - Inf", kInf, 2.0f, -kInf, kNaN, -kInf},
+          {"1e30 * 1e30 - Inf (the product overflows)", 1e30f, 1e30f, -kInf, kNaN, -kInf},
+          {"-Inf * 2 + Inf", -kInf, 2.0f, kInf, kNaN, kInf},
       };
       CheckProducts("mad", off[index_of("ps mad r0, r1, r2, r3")],
                     on[index_of("ps mad r0, r1, r2, r3")], multiply_adds, 4);
@@ -926,6 +1003,34 @@ int main(int argc, char** argv) {
     CHECK(FMulsAllNoContraction(a, &any_fmul) && any_fmul);
     CHECK(!FMulsAllNoContraction(b, &any_fmul) && any_fmul);
     CHECK(CountOpcode(b, spv::OpIsNan) > 0);
+  }
+
+  // Fast pixel math needs the shader to keep NaN and Inf (SignedZeroInfNanPreserve, only with
+  // signed_zero_inf_nan_preserve_float32): without it a driver may take no value to be NaN and
+  // drop the NaN test. There the switch does nothing: the same keys, and the switch-off SPIR-V,
+  // also for a modification that has the bit (as from a store written on another GPU).
+  {
+    SpirvShaderTranslator::Features features = BaseFeatures();
+    features.signed_zero_inf_nan_preserve_float32 = false;
+    auto plain_off = MakeTranslator(features);
+    features.fast_pixel_math = true;
+    auto plain_fast = MakeTranslator(features);
+    CHECK(plain_fast->DescribeConfiguration() == plain_off->DescribeConfiguration());
+    CHECK(plain_fast->GetDefaultPixelShaderModification(0) ==
+          plain_off->GetDefaultPixelShaderModification(0));
+    for (const Program& program : programs) {
+      const uint64_t modification = DefaultModification(*plain_off, program.type);
+      CHECK(DefaultModification(*plain_fast, program.type) == modification);
+      const std::vector<uint32_t> a = Translate(*plain_off, program, modification);
+      CHECK(Translate(*plain_fast, program, modification) == a);
+      if (program.type == xenos::ShaderType::kPixel) {
+        CHECK(Translate(*plain_fast, program, modification | (UINT64_C(1) << 56)) == a);
+        CHECK(CountOpcode(a, spv::OpIsNan) == 0);
+      }
+    }
+    CHECK(CountGlsl(Translate(*plain_fast, programs[index_of("ps mul r0, r1, r2")],
+                              DefaultModification(*plain_fast, xenos::ShaderType::kPixel)),
+                    GLSLstd450NMin) > 0);
   }
 
   // Stored pipeline descriptions take the start's switch bits (with their hash updated), and a
