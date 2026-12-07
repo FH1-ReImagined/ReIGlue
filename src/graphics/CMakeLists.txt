@@ -64,6 +64,7 @@ set(REXGPU_XENOS_VULKAN_SOURCES
     vulkan/pipeline_cache.cpp
     vulkan/primitive_processor.cpp
     vulkan/render_target_cache.cpp
+    vulkan/resolve_specialization.cpp
     vulkan/shader.cpp
     vulkan/shared_memory.cpp
     vulkan/texture_cache.cpp

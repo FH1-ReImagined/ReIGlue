@@ -16,7 +16,9 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <rex/assert.h>
@@ -86,6 +88,42 @@ class TextureCache {
   virtual void BeginFrame();
 
   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+
+  // ReIGlue 1260 (FH1 #1032): resolves into textures, both off by default.
+  //  - into_current (resolve_into_current_textures): a texture that was up to date and whose
+  //    memory the resolve wrote in part loads only the rows of 32-row tile rows the resolve wrote,
+  //    right after the resolve, and is up to date again; the same as loading it whole, because
+  //    the rest of its memory did not change. No change to the picture.
+  //  - partial_into_outdated (resolve_partial_into_outdated_textures): a texture that was out
+  //    of date, at the resolve's destination, which the resolve writes from its top left corner
+  //    but not to its bottom, loads the rows the resolve wrote and is up to date again; its
+  //    rows below keep what it held before instead of what was written to that memory since.
+  //    Can change the picture where the game samples those rows.
+  // Both only for single-level, single-slice tiled 2D textures of blocks of at least 4 bytes,
+  // scaled like the resolve, without texture packs and outside VR's second eye. Call
+  // BeginResolveIntoTextures before the resolve's MarkRangeAsResolved and
+  // EndResolveIntoTextures after it, on the GPU thread.
+  struct ResolveIntoTextures {
+    // The memory the resolve writes (unscaled), from RB_COPY_DEST_BASE.
+    uint32_t extent_start;
+    uint32_t extent_length;
+    uint32_t dest_base;
+    // The destination's row pitch in bytes and bytes per block (for partial_into_outdated).
+    uint32_t dest_row_pitch_bytes;
+    uint32_t dest_bytes_per_block;
+    // The rows and the width (in blocks) the resolve writes from the destination's top left.
+    uint32_t rows;
+    uint32_t width;
+    // No destination offset and not a 3D or array destination: the resolve starts at block
+    // (0, 0) of a texture at dest_base.
+    bool from_origin;
+  };
+  void SetResolveIntoTextures(bool into_current, bool partial_into_outdated);
+  bool resolves_into_textures() const {
+    return resolve_into_current_ || resolve_partial_into_outdated_;
+  }
+  void BeginResolveIntoTextures(const ResolveIntoTextures& resolve);
+  void EndResolveIntoTextures();
   bool HasScaledResolveRange(uint32_t address, uint32_t length) {
     return IsRangeScaledResolved(address, length);
   }
@@ -335,7 +373,22 @@ class TextureCache {
     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
 
     PackState pack_state_;
+
+    // ReIGlue 1260: whether the texture has been loaded at least once.
+    bool loaded_once_ = false;
+
+    friend class TextureCache;
   };
+
+ public:
+  // ReIGlue 1260: the rows of a texture of this key and layout that bytes [first, end) of its
+  // base level are in, rounded out to tile rows of 32 (row_first, row_count; row_count 0 for
+  // none). False if the texture is not one resolves into textures load in part.
+  static bool GetResolveRowBand(const TextureKey& key,
+                                const texture_util::TextureGuestLayout& layout, uint32_t first,
+                                uint32_t end, uint32_t& row_first_out, uint32_t& row_count_out);
+
+ protected:
 
   // Rules of data access in load shaders:
   // - Source reading (from the shared memory or the scaled resolve buffer):
@@ -589,6 +642,13 @@ class TextureCache {
   // into the texture object.
   virtual bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                                      bool load_mips) = 0;
+  // ReIGlue 1260: loads rows [row_first, row_first + row_count) of the base level only (a texture
+  // GetResolveRowBand accepts; row_first a multiple of 32), exactly as the whole load would load
+  // them, the other rows left as they are. False if the implementation cannot (the texture is
+  // then loaded whole when used).
+  virtual bool LoadTextureBaseRowsImpl(Texture& texture, uint32_t row_first, uint32_t row_count) {
+    return false;
+  }
 
   // Converts a texture fetch constant to a texture key, normalizing and
   // validating the values, or creating an invalid key, and also gets the
@@ -697,6 +757,32 @@ class TextureCache {
   // so need to recheck if textures aren't outdated, disregarding whether fetch
   // constants have been changed.
   std::atomic<bool> texture_became_outdated_{false};
+
+  // ReIGlue 1260: resolves into textures.
+  bool resolve_into_current_ = false;
+  bool resolve_partial_into_outdated_ = false;
+  // Between BeginResolveIntoTextures and EndResolveIntoTextures: the base level watches that
+  // the resolve fires on this thread are noted (textures that were up to date).
+  bool resolve_capturing_ = false;
+  std::thread::id resolve_thread_;
+  ResolveIntoTextures resolve_ = {};
+  std::vector<Texture*> resolve_captured_;
+  struct ResolveTarget {
+    Texture* texture;
+    uint32_t row_first;
+    uint32_t row_count;
+    bool partial_outdated;
+  };
+  std::vector<ResolveTarget> resolve_targets_;
+  // With partial_into_outdated: the textures by base address.
+  std::unordered_multimap<uint32_t, Texture*> textures_by_base_;
+  // Counts for the log, and the texture keys a partial resolve applied to (logged once each).
+  uint64_t resolve_into_current_count_ = 0;
+  uint64_t resolve_into_current_rows_ = 0;
+  uint64_t resolve_into_current_unwritten_ = 0;
+  uint64_t resolve_partial_count_ = 0;
+  uint64_t resolve_into_textures_logged_ = 0;
+  std::unordered_set<TextureKey, TextureKey::Hasher> resolve_partial_logged_keys_;
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount> texture_bindings_;
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch

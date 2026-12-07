@@ -55,6 +55,20 @@ REXCVAR_DEFINE_BOOL(
 REXCVAR_DEFINE_BOOL(vulkan_force_base_mip, false, "GPU/Vulkan",
     "Work around texture filtering artifacts by sampling 2D textures at their base mip");
 
+// ReIGlue 1260 (FH1 #1032).
+REXCVAR_DEFINE_BOOL(resolve_into_current_textures, false, "GPU/Vulkan",
+                    "For weak GPUs, off by default: a resolve that writes part of a texture "
+                    "that was up to date loads only the rows it wrote into that texture right "
+                    "away, instead of the whole texture reloading when it is next used. Should "
+                    "not change the picture")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(resolve_partial_into_outdated_textures, false, "GPU/Vulkan",
+                    "For weak GPUs, off by default, can change the picture: a resolve from the "
+                    "top left corner that covers only the top rows of a texture that was out of "
+                    "date loads those rows and marks the texture up to date; the rows below keep "
+                    "their older contents instead of what else was written to that memory")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex::graphics::vulkan {
 
 // Generated with `xb buildshaders`.
@@ -1483,7 +1497,8 @@ bool VulkanTextureCache::LoadScaledTextureDirect(VulkanTexture& texture) {
   }
   constants.guest_pitch_aligned = texture.guest_layout().base.row_pitch_bytes / 4;
   constants.size_blocks[0] = key.GetWidth() * sx;
-  constants.size_blocks[1] = key.GetHeight() * sy;
+  // ReIGlue 1260: the first rows only (from row 0).
+  constants.size_blocks[1] = (load_rows_.active ? load_rows_.count : key.GetHeight()) * sy;
   constants.size_blocks[2] = 1;
   auto& commands = command_processor_.deferred_command_buffer();
   VkDescriptorSet descriptors[] = {dest, source};
@@ -1494,6 +1509,17 @@ bool VulkanTextureCache::LoadScaledTextureDirect(VulkanTexture& texture) {
   commands.CmdVkDispatch((constants.size_blocks[0] + 127) / 128, (constants.size_blocks[1] + 7) / 8,
                          1);
   return true;
+}
+
+bool VulkanTextureCache::LoadTextureBaseRowsImpl(Texture& texture, uint32_t row_first,
+                                                 uint32_t row_count) {
+  if (!row_count || row_first % 32 || row_first + row_count > texture.key().GetHeight()) {
+    return false;
+  }
+  load_rows_ = {true, row_first, row_count};
+  const bool loaded = LoadTextureDataFromResidentMemoryImpl(texture, true, false);
+  load_rows_ = {};
+  return loaded;
 }
 
 bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
@@ -1508,21 +1534,33 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                          (uint64_t(texture_key.GetWidth()) << 20) ^ texture_key.GetHeight() ^
                          (uint64_t(texture_key.scaled_resolve) << 52) ^
                          (uint64_t(texture_key.mip_max_level) << 53) ^
-                         (uint64_t(load_mips) << 46) ^ (uint64_t(load_base) << 47);
+                         (uint64_t(load_mips) << 46) ^ (uint64_t(load_base) << 47) ^
+                         (uint64_t(load_rows_.active) << 45);
     gpu_zone_id = profile->FindZone(key);
     if (gpu_zone_id == Fh1GpuProfile::kNoZone) {
       gpu_zone_id = profile->AddZone(
-          key, fmt::format("~tex {} {}x{} mips {}{}{}{}", FormatInfo::Get(texture_key.format)->name,
+          key, fmt::format("~tex {} {}x{} mips {}{}{}{}{}", FormatInfo::Get(texture_key.format)->name,
                            texture_key.GetWidth(), texture_key.GetHeight(),
                            texture_key.mip_max_level + 1, texture_key.scaled_resolve ? " resolved" : "",
-                           load_base ? "" : " (mips only)", load_mips ? "" : " (base only)"));
+                           load_base ? "" : " (mips only)", load_mips ? "" : " (base only)",
+                           load_rows_.active ? " (rows after a resolve)" : ""));
     }
   }
   Fh1GpuZoneScope gpu_zone(gpu_zone_commands, gpu_zone_id);
 
   if (load_base && !texture_key.mip_max_level && !vulkan_texture.force_load_3d_tiling() &&
       vulkan_texture.storage_view()) {
+    // ReIGlue 1260: the direct load writes the image from its top row: rows from 0 only.
+    if (load_rows_.active && load_rows_.first) {
+      return false;
+    }
     return LoadScaledTextureDirect(vulkan_texture);
+  }
+  // ReIGlue 1260: rows of one level, written to the image itself.
+  if (load_rows_.active &&
+      (!load_base || load_mips || texture_key.mip_max_level ||
+       vulkan_texture.upload_texture() != &vulkan_texture)) {
+    return false;
   }
 
   // Get the pipeline.
@@ -1570,6 +1608,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       return false;
     }
     load_shader_info_float_convert = &GetLoadShaderInfo(load_shader_float_convert);
+    if (load_rows_.active) {
+      return false;  // ReIGlue 1260: not the two-pass float conversion.
+    }
   }
 
   // Get the guest layout.
@@ -1579,6 +1620,14 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   bool is_3d_tiling = is_3d || vulkan_texture.force_load_3d_tiling();
   uint32_t width = texture_key.GetWidth();
   uint32_t height = texture_key.GetHeight();
+  // ReIGlue 1260: rows of the base level are loaded as a texture of those rows whose memory
+  // starts at their first tile row (TextureCache::GetResolveRowBand).
+  uint32_t rows_offset_bytes = 0;
+  if (load_rows_.active) {
+    height = load_rows_.count;
+    rows_offset_bytes = load_rows_.first / 32 * vulkan_texture.guest_layout().base.row_pitch_bytes *
+                        32;
+  }
   uint32_t depth_or_array_size = texture_key.GetDepthOrArraySize();
   uint32_t depth = is_3d ? depth_or_array_size : 1;
   uint32_t array_size = is_3d ? 1 : depth_or_array_size;
@@ -1727,11 +1776,18 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     if (!descriptor_set_source_base) {
       return false;
     }
-    uint32_t source_base_start_unscaled = texture_key.base_page << 12;
+    uint32_t source_base_start_unscaled = (texture_key.base_page << 12) + rows_offset_bytes;
+    // ReIGlue 1260: with rows, from their first tile row to the end of the last.
+    const uint32_t source_base_size =
+        load_rows_.active
+            ? std::min(vulkan_texture.GetGuestBaseSize() - rows_offset_bytes,
+                       (load_rows_.count + 31) / 32 *
+                           vulkan_texture.guest_layout().base.row_pitch_bytes * 32)
+            : vulkan_texture.GetGuestBaseSize();
     uint64_t source_base_start;
     uint64_t source_base_range;
     if (texture_key.scaled_resolve) {
-      if (!GetScaledResolveRange(source_base_start_unscaled, vulkan_texture.GetGuestBaseSize(),
+      if (!GetScaledResolveRange(source_base_start_unscaled, source_base_size,
                                  load_shader_info.source_bpe_log2, source_base_start,
                                  source_base_range)) {
         return false;
@@ -1739,8 +1795,8 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       write_descriptor_set_source_base_buffer_info.buffer = scaled_resolve_buffer_;
     } else {
       source_base_start = source_base_start_unscaled;
-      source_base_range = rex::align(uint64_t(vulkan_texture.GetGuestBaseSize()),
-                                     uint64_t(source_length_alignment));
+      source_base_range =
+          rex::align(uint64_t(source_base_size), uint64_t(source_length_alignment));
       if (source_base_range > uint64_t(SharedMemory::kBufferSize) - source_base_start) {
         return false;
       }
@@ -2095,7 +2151,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     copy_region.imageSubresource.baseArrayLayer = 0;
     copy_region.imageSubresource.layerCount = array_size;
     copy_region.imageOffset.x = 0;
-    copy_region.imageOffset.y = 0;
+    // ReIGlue 1260: rows of the base level go to their place.
+    copy_region.imageOffset.y =
+        load_rows_.active ? int32_t(load_rows_.first * texture_resolution_scale_y) : 0;
     copy_region.imageOffset.z = 0;
     copy_region.imageExtent.width =
         std::max((width * texture_resolution_scale_x) >> level, UINT32_C(1));
@@ -2693,6 +2751,14 @@ void VulkanTextureCache::UseScaledResolveBufferForWrite(uint64_t written_start_s
 }
 
 bool VulkanTextureCache::Initialize() {
+  // ReIGlue 1260.
+  SetResolveIntoTextures(REXCVAR_GET(resolve_into_current_textures),
+                         REXCVAR_GET(resolve_partial_into_outdated_textures));
+  if (resolves_into_textures()) {
+    REXGPU_INFO("Resolves into textures: up-to-date textures {}, outdated textures in part {}",
+                REXCVAR_GET(resolve_into_current_textures) ? "on" : "off",
+                REXCVAR_GET(resolve_partial_into_outdated_textures) ? "on" : "off");
+  }
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanInstance::Functions& ifn = vulkan_device->vulkan_instance()->functions();
   const VkPhysicalDevice physical_device = vulkan_device->physical_device();

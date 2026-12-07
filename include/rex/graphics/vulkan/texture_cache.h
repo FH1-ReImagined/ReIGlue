@@ -152,6 +152,8 @@ class VulkanTextureCache final : public TextureCache {
 
   bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                              bool load_mips) override;
+  // ReIGlue 1260: LoadTextureDataFromResidentMemoryImpl for some rows of the base level.
+  bool LoadTextureBaseRowsImpl(Texture& texture, uint32_t row_first, uint32_t row_count) override;
 
   void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) override;
 
@@ -370,6 +372,13 @@ class VulkanTextureCache final : public TextureCache {
   HostFormatPair host_formats_[64];
 
   bool LoadScaledTextureDirect(VulkanTexture& texture);
+  // ReIGlue 1260: while LoadTextureBaseRowsImpl loads, the rows of the base level it loads.
+  struct LoadRows {
+    bool active = false;
+    uint32_t first = 0;
+    uint32_t count = 0;
+  };
+  LoadRows load_rows_;
   VkPipelineLayout load_image_pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline load_image_pipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
