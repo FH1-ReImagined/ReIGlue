@@ -1379,8 +1379,8 @@ void TextureCache::SetResolveIntoTextures(bool into_current, bool partial_into_o
 }
 
 bool TextureCache::GetResolveRowBand(const TextureKey& key,
-                                     const texture_util::TextureGuestLayout& layout,
-                                     uint32_t first, uint32_t end, uint32_t& row_first_out,
+                                     const texture_util::TextureGuestLayout& layout, uint32_t first,
+                                     uint32_t end, uint32_t& row_first_out,
                                      uint32_t& row_count_out) {
   row_first_out = 0;
   row_count_out = 0;
@@ -1475,8 +1475,7 @@ void TextureCache::EndResolveIntoTextures() {
       const uint64_t end = extent_end > base ? extent_end - base : 0;
       uint32_t row_first, row_count;
       if (!GetResolveRowBand(key, texture->guest_layout(), uint32_t(std::min(first, end)),
-                             uint32_t(std::min(end, uint64_t(UINT32_MAX))), row_first,
-                             row_count) ||
+                             uint32_t(std::min(end, uint64_t(UINT32_MAX))), row_first, row_count) ||
           (!row_first && row_count >= key.GetHeight())) {
         continue;  // All of it: the usual load when it is used.
       }
@@ -1493,9 +1492,8 @@ void TextureCache::EndResolveIntoTextures() {
       const uint32_t tile_row_bytes = layout.base.row_pitch_bytes * 32;
       const uint32_t band_offset = target.row_first / 32 * tile_row_bytes;
       const uint32_t band_start = (key.base_page << 12) + band_offset;
-      const uint32_t band_length =
-          std::min(layout.base.level_data_extent_bytes - band_offset,
-                   (target.row_count + 31) / 32 * tile_row_bytes);
+      const uint32_t band_length = std::min(layout.base.level_data_extent_bytes - band_offset,
+                                            (target.row_count + 31) / 32 * tile_row_bytes);
       const bool resident =
           key.scaled_resolve
               ? EnsureScaledResolveMemoryCommitted(band_start, band_length, 4)
@@ -1516,9 +1514,9 @@ void TextureCache::EndResolveIntoTextures() {
         REXGPU_DEBUG(
             "Resolve partial into an outdated texture: {} {}x{} at {:08X}{}: rows 0 to {} loaded "
             "after a resolve of {}x{} from its corner, rows {} to {} kept from before",
-            FormatInfo::Get(key.format)->name, key.GetWidth(), key.GetHeight(),
-            key.base_page << 12, key.scaled_resolve ? " (scaled)" : "", target.row_count - 1,
-            resolve_.width, resolve_.rows, target.row_count, key.GetHeight() - 1);
+            FormatInfo::Get(key.format)->name, key.GetWidth(), key.GetHeight(), key.base_page << 12,
+            key.scaled_resolve ? " (scaled)" : "", target.row_count - 1, resolve_.width,
+            resolve_.rows, target.row_count, key.GetHeight() - 1);
       }
     } else if (target.row_count) {
       ++resolve_into_current_count_;

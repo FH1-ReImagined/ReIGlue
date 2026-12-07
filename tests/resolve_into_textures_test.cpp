@@ -71,8 +71,12 @@ Memory& TestMemory() {
   REQUIRE(initialized);
   return memory;
 }
-BaseHeap& E0() { return *TestMemory().LookupHeap(0xE0000000); }
-uint32_t E0Address(uint32_t physical) { return 0xE0000000 + physical - 0x1000; }
+BaseHeap& E0() {
+  return *TestMemory().LookupHeap(0xE0000000);
+}
+uint32_t E0Address(uint32_t physical) {
+  return 0xE0000000 + physical - 0x1000;
+}
 void GuestStore(uint32_t physical, uint32_t value) {
   *TestMemory().TranslateVirtual<volatile uint32_t*>(E0Address(physical)) = value;
 }
@@ -121,9 +125,7 @@ class TestCache final : public TextureCache {
  protected:
   uint32_t GetHostFormatSwizzle(TextureKey) const override { return 0; }
   uint32_t GetMaxHostTextureWidthHeight(xenos::DataDimension) const override { return 8192; }
-  uint32_t GetMaxHostTextureDepthOrArraySize(xenos::DataDimension) const override {
-    return 2048;
-  }
+  uint32_t GetMaxHostTextureDepthOrArraySize(xenos::DataDimension) const override { return 2048; }
   class TestTexture final : public Texture {
    public:
     TestTexture(TextureCache& cache, const TextureKey& key) : Texture(cache, key) {}
@@ -136,8 +138,7 @@ class TestCache final : public TextureCache {
     loads.push_back({&texture, base, mips, false, 0, 0});
     return true;
   }
-  bool LoadTextureBaseRowsImpl(Texture& texture, uint32_t row_first,
-                               uint32_t row_count) override {
+  bool LoadTextureBaseRowsImpl(Texture& texture, uint32_t row_first, uint32_t row_count) override {
     loads.push_back({&texture, true, false, true, row_first, row_count});
     return true;
   }
@@ -183,9 +184,11 @@ TextureCache::ResolveIntoTextures Resolve(uint32_t start, uint32_t length, uint3
 
 void DoResolve(TestCache& cache, const TextureCache::ResolveIntoTextures& resolve,
                bool into_textures = true) {
-  if (into_textures) cache.BeginResolveIntoTextures(resolve);
+  if (into_textures)
+    cache.BeginResolveIntoTextures(resolve);
   cache.MarkRangeAsResolved(resolve.extent_start, resolve.extent_length);
-  if (into_textures) cache.EndResolveIntoTextures();
+  if (into_textures)
+    cache.EndResolveIntoTextures();
 }
 
 constexpr uint32_t kTileRow1024 = 1024 * 4 * 32;  // 1024 texels of 4 bytes, 32 rows
@@ -223,8 +226,8 @@ void RowBands() {
   CHECK(TextureCache::GetResolveRowBand(key, layout, 0, 17 * kTileRow1024, first, count));
   CHECK(first == 0 && count == 544);
   // Bytes inside tile rows 2 and 3.
-  CHECK(TextureCache::GetResolveRowBand(key, layout, 2 * kTileRow1024 + 100,
-                                        3 * kTileRow1024 + 5, first, count));
+  CHECK(TextureCache::GetResolveRowBand(key, layout, 2 * kTileRow1024 + 100, 3 * kTileRow1024 + 5,
+                                        first, count));
   CHECK(first == 64 && count == 64);
   // Past the end: clamped to the texture.
   CHECK(TextureCache::GetResolveRowBand(key, layout, 31 * kTileRow1024, 40 * kTileRow1024, first,
@@ -278,7 +281,8 @@ struct Fixture {
 // Guest memory for the textures of these cases.
 void AllocateGuest() {
   static bool allocated = false;
-  if (allocated) return;
+  if (allocated)
+    return;
   allocated = true;
   REQUIRE(E0().AllocFixed(E0Address(0x0A000000), 0x02000000, 0x1000, kCommit, kReadWrite));
 }
@@ -294,21 +298,22 @@ std::vector<uint32_t> Script(TestCache& cache, bool into_textures) {
       cache.Find(MakeKey(0x0B000000, 1024, 1024, xenos::TextureFormat::k_5_6_5)),
   };
   auto note = [&]() {
-    for (auto* texture : textures) states.push_back(TestCache::Outdated(texture));
+    for (auto* texture : textures)
+      states.push_back(TestCache::Outdated(texture));
   };
-  for (auto* texture : textures) REQUIRE(texture && cache.Load(texture));
+  for (auto* texture : textures)
+    REQUIRE(texture && cache.Load(texture));
   note();
   // Part of the first texture (tile rows 2 and 3), all of the second, part of the third and
   // the fourth.
-  DoResolve(cache, Resolve(0x0A000000 + 2 * kTileRow1024, 2 * kTileRow1024, 0x0A000000, 4096, 4,
-                           64, 1024),
+  DoResolve(cache,
+            Resolve(0x0A000000 + 2 * kTileRow1024, 2 * kTileRow1024, 0x0A000000, 4096, 4, 64, 1024),
             into_textures);
   note();
   DoResolve(cache, Resolve(0x0A400000, 32 * kTileRow1024, 0x0A400000, 4096, 4, 1024, 1024),
             into_textures);
   note();
-  DoResolve(cache, Resolve(0x0A800000, kTileRow1024, 0x0A800000, 4096, 4, 32, 1024),
-            into_textures);
+  DoResolve(cache, Resolve(0x0A800000, kTileRow1024, 0x0A800000, 4096, 4, 32, 1024), into_textures);
   DoResolve(cache, Resolve(0x0B000000, 0x10000, 0x0B000000, 2048, 2, 32, 1024), into_textures);
   note();
   // The CPU writes rows of the first texture far from the resolve.
@@ -318,7 +323,8 @@ std::vector<uint32_t> Script(TestCache& cache, bool into_textures) {
   DoResolve(cache, Resolve(0x0A400000, 17 * kTileRow1024, 0x0A400000, 4096, 4, 520, 520),
             into_textures);
   note();
-  for (auto* texture : textures) cache.Load(texture);
+  for (auto* texture : textures)
+    cache.Load(texture);
   note();
   return states;
 }
@@ -356,12 +362,13 @@ void IntoCurrent() {
   auto* mips = cache.Find(MakeKey(0x0A800000, 1024, 1024, xenos::TextureFormat::k_8_8_8_8, 10));
   auto* t565 = cache.Find(MakeKey(0x0B000000, 1024, 1024, xenos::TextureFormat::k_5_6_5));
   REQUIRE(t && mips && t565);
-  for (auto* texture : {t, mips, t565}) REQUIRE(cache.Load(texture));
+  for (auto* texture : {t, mips, t565})
+    REQUIRE(cache.Load(texture));
   cache.loads.clear();
 
   // Tile rows 2 and 3 of t: those rows loaded, up to date.
-  DoResolve(cache, Resolve(0x0A000000 + 2 * kTileRow1024 + 64, kTileRow1024, 0x0A000000, 4096, 4,
-                           32, 64));
+  DoResolve(cache,
+            Resolve(0x0A000000 + 2 * kTileRow1024 + 64, kTileRow1024, 0x0A000000, 4096, 4, 32, 64));
   CHECK(cache.loads.size() == 1 && cache.loads[0].texture == t && cache.loads[0].rows &&
         cache.loads[0].row_first == 64 && cache.loads[0].row_count == 64);
   CHECK(TestCache::Outdated(t) == 0);
@@ -386,8 +393,8 @@ void IntoCurrent() {
   REQUIRE(t720 && cache.Load(t720));
   cache.loads.clear();
   const uint32_t tile_row_1280 = 1280 * 4 * 32;
-  DoResolve(cache, Resolve(0x0B800000 + 22 * tile_row_1280, tile_row_1280, 0x0B800000, 5120, 4,
-                           16, 1280));
+  DoResolve(cache,
+            Resolve(0x0B800000 + 22 * tile_row_1280, tile_row_1280, 0x0B800000, 5120, 4, 16, 1280));
   CHECK(cache.loads.size() == 1 && cache.loads[0].row_first == 704 &&
         cache.loads[0].row_count == 16 && TestCache::Outdated(t720) == 0);
 }
@@ -404,8 +411,9 @@ void PartialIntoOutdated() {
     REQUIRE(t && cache.Load(t));
     // Other writes of the GPU to its memory (not a resolve into textures; with into current
     // textures on, such a resolve would load those rows): out of date.
-    DoResolve(cache, Resolve(base + 25 * kTileRow1024, 0x1000, base + 25 * kTileRow1024, 4096, 4,
-                             8, 8), false);
+    DoResolve(cache,
+              Resolve(base + 25 * kTileRow1024, 0x1000, base + 25 * kTileRow1024, 4096, 4, 8, 8),
+              false);
     REQUIRE(TestCache::Outdated(t) != 0);
     cache.loads.clear();
     // Not from the corner, another pitch, another block size, all of its rows: nothing.
@@ -443,8 +451,9 @@ void PartialIntoOutdated() {
     const uint32_t base = 0x0A400000;
     auto* t = cache.Find(MakeKey(base, 1024, 1024, xenos::TextureFormat::k_24_8));
     REQUIRE(t && cache.Load(t));
-    DoResolve(cache, Resolve(base + 25 * kTileRow1024, 0x1000, base + 25 * kTileRow1024, 4096, 4,
-                             8, 8), false);
+    DoResolve(cache,
+              Resolve(base + 25 * kTileRow1024, 0x1000, base + 25 * kTileRow1024, 4096, 4, 8, 8),
+              false);
     cache.loads.clear();
     DoResolve(cache, Resolve(base, 17 * kTileRow1024, base, 4096, 4, 520, 520));
     CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
@@ -456,13 +465,13 @@ void Scaled() {
   AllocateGuest();
   Fixture f(true, true, 2);
   TestCache& cache = *f.cache;
-  auto* scaled = cache.Find(MakeKey(0x0A000000, 1024, 1024, xenos::TextureFormat::k_8_8_8_8, 0,
-                                    true));
+  auto* scaled =
+      cache.Find(MakeKey(0x0A000000, 1024, 1024, xenos::TextureFormat::k_8_8_8_8, 0, true));
   auto* unscaled = cache.Find(MakeKey(0x0A000000, 1024, 1024, xenos::TextureFormat::k_8_8_8_8));
   REQUIRE(scaled && unscaled && cache.Load(scaled) && cache.Load(unscaled));
   cache.loads.clear();
-  DoResolve(cache, Resolve(0x0A000000 + 2 * kTileRow1024, 2 * kTileRow1024, 0x0A000000, 4096, 4,
-                           64, 1024));
+  DoResolve(cache, Resolve(0x0A000000 + 2 * kTileRow1024, 2 * kTileRow1024, 0x0A000000, 4096, 4, 64,
+                           1024));
   // The scaled texture loads its rows; the unscaled one, which the scaled resolve did not
   // write, is outdated as before.
   CHECK(cache.loads.size() == 1 && cache.loads[0].texture == scaled &&

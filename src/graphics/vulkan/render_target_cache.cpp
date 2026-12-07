@@ -703,8 +703,9 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
           device->functions().vkDestroyPipeline(device->device(), pipeline, nullptr);
         },
         []() { rex::thread::set_current_thread_name("Vulkan Resolve Specialize"); });
-    REXGPU_INFO("Resolve copy pipelines: specialized per kind of resolve, built in the "
-                "background (resolve_specialized_pipelines)");
+    REXGPU_INFO(
+        "Resolve copy pipelines: specialized per kind of resolve, built in the "
+        "background (resolve_specialized_pipelines)");
   }
 
   if (path_ == Path::kHostRenderTargets) {
@@ -6824,9 +6825,8 @@ void VulkanRenderTargetCache::BeginResolveIntoTextures(const draw_util::ResolveI
           ? 4
           : FormatInfo::Get(xenos::TextureFormat(copy_info.copy_dest_info.copy_dest_format))
                 ->bytes_per_block();
-  resolve.dest_row_pitch_bytes =
-      (copy_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5) *
-      resolve.dest_bytes_per_block;
+  resolve.dest_row_pitch_bytes = (copy_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5) *
+                                 resolve.dest_bytes_per_block;
   resolve.rows = copy_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2;
   resolve.width = uint32_t(copy_info.coordinate_info.width_div_8)
                   << xenos::kResolveAlignmentPixelsLog2;
@@ -6907,10 +6907,9 @@ VkPipeline VulkanRenderTargetCache::BuildResolveSpecializedPipeline(
                  draw_util::resolve_copy_shader_info[key.shader].debug_name,
                  module ? "specialized reads" : "not specialized",
                  module ? fmt::format("{}/{} {}/{} {}/{} {}/{}", rewrite.specialized_uses[0],
-                                      rewrite.uses[0], rewrite.specialized_uses[1],
-                                      rewrite.uses[1], rewrite.specialized_uses[2],
-                                      rewrite.uses[2], rewrite.specialized_uses[3],
-                                      rewrite.uses[3])
+                                      rewrite.uses[0], rewrite.specialized_uses[1], rewrite.uses[1],
+                                      rewrite.specialized_uses[2], rewrite.uses[2],
+                                      rewrite.specialized_uses[3], rewrite.uses[3])
                         : rewrite.error);
   }
   if (!module) {

@@ -89,7 +89,8 @@ class BackgroundPipelineBuilder {
   bool Idle() {
     TakeResults();
     for (const auto& entry : entries_) {
-      if (entry.second.state == State::kQueued) return false;
+      if (entry.second.state == State::kQueued)
+        return false;
     }
     return true;
   }
@@ -138,7 +139,8 @@ class BackgroundPipelineBuilder {
     for (auto& [key, handle] : results) {
       auto it = entries_.find(key);
       if (it == entries_.end()) {
-        if (handle && destroy_) destroy_(handle);
+        if (handle && destroy_)
+          destroy_(handle);
         continue;
       }
       if (handle) {

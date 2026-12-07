@@ -4,11 +4,12 @@
 //    conservative cases (a phi, an unknown instruction, a field across specialized and dynamic
 //    bits);
 //  - every resolve copy shader (9 kinds, unscaled and scaled): the rewrite succeeds for the fast
-//    ones and refuses the full ones (float math) unless allowed; taking out what it added (the specialization constants, their decorations and one select after
-//    each load of a push constant word) gives back the original module word for word, so a
-//    specialized pipeline runs the generic shader with only those reads changed; with
-//    spirv-val and spirv-opt (paths as the arguments, from CMake, if found) each rewritten module
-//    validates, and with a key's constants frozen spirv-opt folds the shader smaller;
+//    ones and refuses the full ones (float math) unless allowed; taking out what it added (the
+//    specialization constants, their decorations and one select after each load of a push constant
+//    word) gives back the original module word for word, so a specialized pipeline runs the generic
+//    shader with only those reads changed; with spirv-val and spirv-opt (paths as the arguments,
+//    from CMake, if found) each rewritten module validates, and with a key's constants frozen
+//    spirv-opt folds the shader smaller;
 //  - the keys and the specialization data;
 //  - the background builder: Get never waits for a build, a build runs once per key, a failed
 //    build (a lost device) leaves the generic pipeline, the entry limit, and Shutdown joining
@@ -75,10 +76,10 @@ class Asm {
  public:
   Asm() {
     words_ = {0x07230203, 0x00010000, 0, 0, 0};
-    uint_ = Emit(21, {Id(), 32, 0}, 1);       // OpTypeInt
-    v2_ = Emit(23, {Id(), uint_, 2}, 1);      // OpTypeVector
-    int_ = Emit(21, {Id(), 32, 1}, 1);        // OpTypeInt signed
-    bool_ = Emit(20, {Id()}, 1);              // OpTypeBool
+    uint_ = Emit(21, {Id(), 32, 0}, 1);          // OpTypeInt
+    v2_ = Emit(23, {Id(), uint_, 2}, 1);         // OpTypeVector
+    int_ = Emit(21, {Id(), 32, 1}, 1);           // OpTypeInt signed
+    bool_ = Emit(20, {Id()}, 1);                 // OpTypeBool
     block_ = Emit(30, {Id(), uint_, uint_}, 1);  // OpTypeStruct
     const uint32_t block_pointer = Emit(32, {Id(), 9, block_}, 1);
     word_pointer_ = Emit(32, {Id(), 9, uint_}, 1);
@@ -90,7 +91,7 @@ class Asm {
     c1_ = Const(1);
     function_at_ = words_.size();
     Raw(54, {void_, Id(), 0, function_type});  // OpFunction
-    Raw(248, {Id()});                         // OpLabel
+    Raw(248, {Id()});                          // OpLabel
   }
   uint32_t Id() { return next_id_++; }
   uint32_t Const(uint32_t value) {
@@ -99,7 +100,8 @@ class Asm {
     std::vector<uint32_t> instruction = {(4u << 16) | 43, uint_, id, value};
     words_.insert(words_.begin() + (function_at_ ? function_at_ : words_.size()),
                   instruction.begin(), instruction.end());
-    if (function_at_) function_at_ += 4;
+    if (function_at_)
+      function_at_ += 4;
     return id;
   }
   uint32_t Composite(uint32_t a, uint32_t b) {
@@ -243,8 +245,8 @@ void TestDemandedBits() {
   // push constant; word 1 (specialized: bits 16:21) is read whole and keeps it.
   {
     Asm a;
-    const uint32_t c24 = a.Const(24), c15 = a.Const(15), c12 = a.Const(12),
-                   c13 = a.Const(13), c2047 = a.Const(2047);
+    const uint32_t c24 = a.Const(24), c15 = a.Const(15), c12 = a.Const(12), c13 = a.Const(13),
+                   c2047 = a.Const(2047);
     const uint32_t w = a.LoadWord(0);
     const uint32_t format_shift = a.Op(kShr, a.uint_type(), {w, c24});
     a.UseAll(a.Op(kAnd, a.uint_type(), {format_shift, c15}));
@@ -300,10 +302,14 @@ struct Shader {
 #define SHADER(name, scaled) \
   {#name, shaders::name, sizeof(shaders::name) / sizeof(uint32_t), scaled}
 const Shader kShaders[] = {
-    SHADER(resolve_fast_32bpp_1x2xmsaa_cs, false), SHADER(resolve_fast_32bpp_4xmsaa_cs, false),
-    SHADER(resolve_fast_64bpp_1x2xmsaa_cs, false), SHADER(resolve_fast_64bpp_4xmsaa_cs, false),
-    SHADER(resolve_full_8bpp_cs, false),           SHADER(resolve_full_16bpp_cs, false),
-    SHADER(resolve_full_32bpp_cs, false),          SHADER(resolve_full_64bpp_cs, false),
+    SHADER(resolve_fast_32bpp_1x2xmsaa_cs, false),
+    SHADER(resolve_fast_32bpp_4xmsaa_cs, false),
+    SHADER(resolve_fast_64bpp_1x2xmsaa_cs, false),
+    SHADER(resolve_fast_64bpp_4xmsaa_cs, false),
+    SHADER(resolve_full_8bpp_cs, false),
+    SHADER(resolve_full_16bpp_cs, false),
+    SHADER(resolve_full_32bpp_cs, false),
+    SHADER(resolve_full_64bpp_cs, false),
     SHADER(resolve_full_128bpp_cs, false),
     SHADER(resolve_fast_32bpp_1x2xmsaa_scaled_cs, true),
     SHADER(resolve_fast_32bpp_4xmsaa_scaled_cs, true),
@@ -366,7 +372,8 @@ bool WriteFile(const std::string& path, const std::vector<uint32_t>& code) {
 
 std::vector<uint32_t> ReadFile(const std::string& path) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
-  if (!file) return {};
+  if (!file)
+    return {};
   const size_t size = size_t(file.tellg());
   std::vector<uint32_t> code(size / 4);
   file.seekg(0);
@@ -380,11 +387,14 @@ void CountBody(const std::vector<uint32_t>& code, uint32_t& instructions, uint32
   bool in_function = false;
   for (size_t i = 5; i < code.size();) {
     const uint32_t op = code[i] & 0xFFFF, count = code[i] >> 16;
-    if (!count) break;
-    if (op == 54) in_function = true;
+    if (!count)
+      break;
+    if (op == 54)
+      in_function = true;
     if (in_function) {
       ++instructions;
-      if (op == 250 || op == 251) ++branches;
+      if (op == 250 || op == 251)
+        ++branches;
     }
     i += count;
   }
@@ -398,8 +408,8 @@ std::array<uint32_t, 4> TypicalWords(uint32_t index) {
   const bool source_64bpp = index == 2 || index == 3 || index == 8;
   const uint32_t source_format = source_64bpp ? (index == 8 ? 15 : 7) : 0;
   static const uint32_t dest_formats[] = {6, 6, 32, 32, 2, 4, 6, 26, 38};
-  const uint32_t edram = 80 | (msaa << 10) | (5 << 13) | (source_format << 24) |
-                         (uint32_t(source_64bpp) << 28);
+  const uint32_t edram =
+      80 | (msaa << 10) | (5 << 13) | (source_format << 24) | (uint32_t(source_64bpp) << 28);
   const uint32_t coordinate = 1 | (40 << 5) | (2 << 16) | (2 << 19);
   const uint32_t dest_info = 2 | (dest_formats[index] << 7);
   const uint32_t dest_coordinate = 40 | (23 << 10) | (msaa ? (6u << 28) : 0);
@@ -456,14 +466,12 @@ void TestShaders() {
     for (uint32_t i = 1; i < rs::kSpecConstantCount; ++i) {
       values += " " + std::to_string(i) + ":" + std::to_string(data[i]);
     }
-    CHECK(std::system((g_spirv_opt + " -O " + base + ".spv -o " + base + ".opt.spv").c_str()) ==
-          0);
-    CHECK(std::system((g_spirv_opt + " --set-spec-const-default-value \"" + values +
-                       "\" --freeze-spec-const -O " + base + ".spec.spv -o " + base +
-                       ".spec.opt.spv")
-                          .c_str()) == 0);
-    uint32_t generic_instructions, generic_branches, specialized_instructions,
-        specialized_branches;
+    CHECK(std::system((g_spirv_opt + " -O " + base + ".spv -o " + base + ".opt.spv").c_str()) == 0);
+    CHECK(
+        std::system((g_spirv_opt + " --set-spec-const-default-value \"" + values +
+                     "\" --freeze-spec-const -O " + base + ".spec.spv -o " + base + ".spec.opt.spv")
+                        .c_str()) == 0);
+    uint32_t generic_instructions, generic_branches, specialized_instructions, specialized_branches;
     CountBody(ReadFile(base + ".opt.spv"), generic_instructions, generic_branches);
     CountBody(ReadFile(base + ".spec.opt.spv"), specialized_instructions, specialized_branches);
     std::printf("  spirv-opt -O: %u instructions, %u branches; specialized: %u, %u\n",
@@ -526,7 +534,8 @@ struct Gate {
 template <typename F>
 bool Eventually(F f) {
   for (int i = 0; i < 2000; ++i) {
-    if (f()) return true;
+    if (f())
+      return true;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   return false;
@@ -647,7 +656,12 @@ void TestBuilder() {
   {
     bool built = false;
     Builder builder(
-        4, [&](const int&) { built = true; return uintptr_t(1); }, [](uintptr_t) {});
+        4,
+        [&](const int&) {
+          built = true;
+          return uintptr_t(1);
+        },
+        [](uintptr_t) {});
     builder.Shutdown();
     CHECK(!built && builder.counts().requested == 0);
   }
@@ -657,8 +671,10 @@ void TestBuilder() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc > 1) g_spirv_val = argv[1];
-  if (argc > 2) g_spirv_opt = argv[2];
+  if (argc > 1)
+    g_spirv_val = argv[1];
+  if (argc > 2)
+    g_spirv_opt = argv[2];
   if (!g_spirv_val.empty()) {
     const char* temp = std::getenv("TMPDIR");
     g_temp = std::string(temp ? temp : "/tmp") + "/resolve_specialization_test";

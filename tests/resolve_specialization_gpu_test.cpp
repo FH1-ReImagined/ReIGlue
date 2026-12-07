@@ -67,16 +67,17 @@ namespace {
 
 constexpr int kSkip = 77;
 
-#define FAIL(...)                    \
-  do {                               \
+#define FAIL(...)                      \
+  do {                                 \
     std::fprintf(stderr, __VA_ARGS__); \
-    std::fprintf(stderr, "\n");      \
-    std::exit(1);                    \
+    std::fprintf(stderr, "\n");        \
+    std::exit(1);                      \
   } while (0)
-#define VK_CHECK(x)                                                        \
-  do {                                                                     \
-    VkResult result_ = (x);                                                \
-    if (result_ != VK_SUCCESS) FAIL("%s:%d: %s = %d", __FILE__, __LINE__, #x, int(result_)); \
+#define VK_CHECK(x)                                                 \
+  do {                                                              \
+    VkResult result_ = (x);                                         \
+    if (result_ != VK_SUCCESS)                                      \
+      FAIL("%s:%d: %s = %d", __FILE__, __LINE__, #x, int(result_)); \
   } while (0)
 
 // ---- Shaders --------------------------------------------------------------------------------
@@ -92,9 +93,14 @@ struct Shader {
   uint32_t dest_bpb_log2;
   uint32_t group_width_log2;
 };
-#define SHADER(name, bpb_log2, group_log2)                                              \
-  {#name, shaders::name##_cs, sizeof(shaders::name##_cs) / 4, shaders::name##_scaled_cs, \
-   sizeof(shaders::name##_scaled_cs) / 4, bpb_log2, group_log2}
+#define SHADER(name, bpb_log2, group_log2) \
+  {#name,                                  \
+   shaders::name##_cs,                     \
+   sizeof(shaders::name##_cs) / 4,         \
+   shaders::name##_scaled_cs,              \
+   sizeof(shaders::name##_scaled_cs) / 4,  \
+   bpb_log2,                               \
+   group_log2}
 const Shader kShaders[9] = {
     SHADER(resolve_fast_32bpp_1x2xmsaa, 2, 6), SHADER(resolve_fast_32bpp_4xmsaa, 2, 6),
     SHADER(resolve_fast_64bpp_1x2xmsaa, 3, 5), SHADER(resolve_fast_64bpp_4xmsaa, 3, 5),
@@ -105,21 +111,25 @@ const Shader kShaders[9] = {
 
 // ---- Vulkan ---------------------------------------------------------------------------------
 
-#define VK_FUNCTIONS(X)                                                                   \
-  X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties)    \
-  X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties)     \
-  X(vkGetPhysicalDeviceFeatures) X(vkCreateDevice) X(vkGetDeviceProcAddr)
-#define VK_DEVICE_FUNCTIONS(X)                                                             \
-  X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer)              \
-  X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) \
-  X(vkMapMemory) X(vkCreateShaderModule) X(vkDestroyShaderModule)                          \
-  X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout)  \
-  X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline)              \
-  X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets)          \
-  X(vkUpdateDescriptorSets) X(vkCreateCommandPool) X(vkDestroyCommandPool)                 \
-  X(vkAllocateCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer)              \
-  X(vkEndCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)                    \
-  X(vkCmdPushConstants) X(vkCmdDispatch) X(vkQueueSubmit) X(vkQueueWaitIdle)
+#define VK_FUNCTIONS(X)                                                                  \
+  X(vkDestroyInstance)                                                                   \
+  X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties)                         \
+      X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
+          X(vkGetPhysicalDeviceFeatures) X(vkCreateDevice) X(vkGetDeviceProcAddr)
+#define VK_DEVICE_FUNCTIONS(X)                                                                     \
+  X(vkDestroyDevice)                                                                               \
+  X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements)        \
+      X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory)                     \
+          X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout)          \
+              X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+                  X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool)       \
+                      X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets)                       \
+                          X(vkUpdateDescriptorSets) X(vkCreateCommandPool) X(vkDestroyCommandPool) \
+                              X(vkAllocateCommandBuffers) X(vkResetCommandBuffer)                  \
+                                  X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                    \
+                                      X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)              \
+                                          X(vkCmdPushConstants) X(vkCmdDispatch) X(vkQueueSubmit)  \
+                                              X(vkQueueWaitIdle)
 
 #define DECLARE(name) PFN_##name name = nullptr;
 VK_FUNCTIONS(DECLARE)
@@ -130,15 +140,18 @@ PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 bool LoadVulkan() {
 #if defined(_WIN32)
   HMODULE library = LoadLibraryA("vulkan-1.dll");
-  if (!library) return false;
+  if (!library)
+    return false;
   vkGetInstanceProcAddr =
       reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(library, "vkGetInstanceProcAddr"));
 #else
   void* library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
 #if defined(__APPLE__)
-  if (!library) library = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+  if (!library)
+    library = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
 #endif
-  if (!library) return false;
+  if (!library)
+    return false;
   vkGetInstanceProcAddr =
       reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "vkGetInstanceProcAddr"));
 #endif
@@ -169,7 +182,8 @@ class Device {
         break;
       }
     }
-    if (family_ == UINT32_MAX) return;
+    if (family_ == UINT32_MAX)
+      return;
     VkPhysicalDeviceFeatures supported;
     vkGetPhysicalDeviceFeatures(physical, &supported);
     VkPhysicalDeviceFeatures features = {};
@@ -185,8 +199,7 @@ class Device {
     device_info.pQueueCreateInfos = &queue_info;
     device_info.pEnabledFeatures = &features;
     VK_CHECK(vkCreateDevice(physical, &device_info, nullptr, &device_));
-#define LOAD(name) \
-  name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device_, #name));
+#define LOAD(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device_, #name));
     VK_DEVICE_FUNCTIONS(LOAD)
 #undef LOAD
     vkGetDeviceQueue(device_, family_, 0, &queue_);
@@ -236,15 +249,20 @@ class Device {
     VK_CHECK(vkAllocateCommandBuffers(device_, &command_buffer_info, &command_buffer_));
   }
   ~Device() {
-    if (!device_) return;
-    for (auto& pipeline : pipelines_) vkDestroyPipeline(device_, pipeline.second, nullptr);
+    if (!device_)
+      return;
+    for (auto& pipeline : pipelines_)
+      vkDestroyPipeline(device_, pipeline.second, nullptr);
     for (Buffer* buffer : {&edram_, &dest_}) {
-      if (buffer->buffer) vkDestroyBuffer(device_, buffer->buffer, nullptr);
-      if (buffer->memory) vkFreeMemory(device_, buffer->memory, nullptr);
+      if (buffer->buffer)
+        vkDestroyBuffer(device_, buffer->buffer, nullptr);
+      if (buffer->memory)
+        vkFreeMemory(device_, buffer->memory, nullptr);
     }
     vkDestroyCommandPool(device_, command_pool_, nullptr);
     vkDestroyDescriptorPool(device_, pool_, nullptr);
-    for (VkPipelineLayout layout : layouts_) vkDestroyPipelineLayout(device_, layout, nullptr);
+    for (VkPipelineLayout layout : layouts_)
+      vkDestroyPipelineLayout(device_, layout, nullptr);
     vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
     vkDestroyDevice(device_, nullptr);
   }
@@ -272,7 +290,8 @@ class Device {
         }
       }
     }
-    if (type == UINT32_MAX) FAIL("no host-visible memory on %s", name_.c_str());
+    if (type == UINT32_MAX)
+      FAIL("no host-visible memory on %s", name_.c_str());
     VkMemoryAllocateInfo allocate_info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     allocate_info.allocationSize = requirements.size;
     allocate_info.memoryTypeIndex = type;
@@ -306,7 +325,8 @@ class Device {
   VkPipeline Pipeline(const std::string& name, bool scaled, const uint32_t* code, size_t words,
                       const VkSpecializationInfo* specialization) {
     auto it = pipelines_.find(name);
-    if (it != pipelines_.end()) return it->second;
+    if (it != pipelines_.end())
+      return it->second;
     VkShaderModuleCreateInfo module_info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     module_info.codeSize = words * 4;
     module_info.pCode = code;
@@ -333,8 +353,8 @@ class Device {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkBeginCommandBuffer(command_buffer_, &begin));
     vkCmdBindPipeline(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, layouts_[scaled], 0,
-                            2, sets_, 0, nullptr);
+    vkCmdBindDescriptorSets(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, layouts_[scaled], 0, 2,
+                            sets_, 0, nullptr);
     vkCmdPushConstants(command_buffer_, layouts_[scaled], VK_SHADER_STAGE_COMPUTE_BIT, 0,
                        scaled ? 16 : 20, constants);
     vkCmdDispatch(command_buffer_, groups_x, groups_y, 1);
@@ -449,8 +469,8 @@ Case MakeCase(Random& random, uint32_t index, bool scaled, uint32_t scale_x, uin
   c.height_div_8 = 1 + random.Below(scaled ? 4 : 8);
   // ResolveEdramInfo.
   c.words[0] = (1 + random.Below(160)) | (msaa << 10) | (uint32_t(is_depth) << 12) |
-               (random.Below(2048) << 13) | (source_format << 24) |
-               (uint32_t(source_64bpp) << 28) | (random.Below(2) << 29);
+               (random.Below(2048) << 13) | (source_format << 24) | (uint32_t(source_64bpp) << 28) |
+               (random.Below(2) << 29);
   // ResolveCoordinateInfo.
   c.words[1] = random.Below(10) | (random.Below(2) << 4) | (c.width_div_8 << 5) |
                ((scaled ? scale_x : 1) << 16) | ((scaled ? scale_y : 1) << 19);
@@ -460,11 +480,25 @@ Case MakeCase(Random& random, uint32_t index, bool scaled, uint32_t scale_x, uin
     dest_format = random.Below(64);  // Not a known format.
   } else {
     switch (index) {
-      case 0: case 1: case 6: dest_format = random.Pick(kDest32); break;
-      case 2: case 3: case 7: dest_format = random.Pick(kDest64); break;
-      case 4: dest_format = random.Pick(kDest8); break;
-      case 5: dest_format = random.Pick(kDest16); break;
-      default: dest_format = random.Pick(kDest128); break;
+      case 0:
+      case 1:
+      case 6:
+        dest_format = random.Pick(kDest32);
+        break;
+      case 2:
+      case 3:
+      case 7:
+        dest_format = random.Pick(kDest64);
+        break;
+      case 4:
+        dest_format = random.Pick(kDest8);
+        break;
+      case 5:
+        dest_format = random.Pick(kDest16);
+        break;
+      default:
+        dest_format = random.Pick(kDest128);
+        break;
     }
   }
   const bool array = random.Below(5) == 0;
@@ -491,13 +525,12 @@ uint64_t DestBound(const Case& c, const Shader& shader, bool scaled, uint32_t sc
   const uint32_t x_max = ((c.words[3] >> 20) & 15) * 8 + c.width_div_8 * 8 + 8;
   const uint32_t y_max = ((c.words[3] >> 24) & 15) * 8 + c.height_div_8 * 8 + 8;
   const uint32_t bpb = shader.dest_bpb_log2;
-  const uint64_t bound_2d = (uint64_t(x_max >> 5) + uint64_t(y_max >> 5) * pitch + 2)
-                            << (bpb + 10);
+  const uint64_t bound_2d = (uint64_t(x_max >> 5) + uint64_t(y_max >> 5) * pitch + 2) << (bpb + 10);
   const uint64_t bound_3d =
-      ((uint64_t(2) * (height << 1) + (y_max >> 4) + 2) * pitch + (x_max >> 5) + 2)
-      << (bpb + 11);
+      ((uint64_t(2) * (height << 1) + (y_max >> 4) + 2) * pitch + (x_max >> 5) + 2) << (bpb + 11);
   uint64_t bound = std::max(bound_2d, bound_3d);
-  if (scaled) bound *= scale_x * scale_y;
+  if (scaled)
+    bound *= scale_x * scale_y;
   return bound + (scaled ? 0 : c.words[4]) + 65536;
 }
 
@@ -542,8 +575,8 @@ int main(int argc, char** argv) {
   rs::Rewrite rewrites[9][2];
   for (uint32_t i = 0; i < shader_count; ++i) {
     const bool allow_float = i >= rs::kShaderCount;
-    if (!rs::RewriteResolveShader(kShaders[i].unscaled, kShaders[i].unscaled_words,
-                                  rewrites[i][0], allow_float) ||
+    if (!rs::RewriteResolveShader(kShaders[i].unscaled, kShaders[i].unscaled_words, rewrites[i][0],
+                                  allow_float) ||
         !rs::RewriteResolveShader(kShaders[i].scaled, kShaders[i].scaled_words, rewrites[i][1],
                                   allow_float)) {
       FAIL("rewrite of %s failed", kShaders[i].name);
@@ -569,8 +602,8 @@ int main(int argc, char** argv) {
     uint64_t cases_run = 0, bytes_compared = 0, float_cases = 0, float_cases_differing = 0;
     for (const Scale& scale : scales) {
       const uint32_t edram_size = kEdramBytes * scale.x * scale.y;
-      FillEdram(device.edram().mapped, edram_size, 0x9E3779B97F4A7C15ull ^ scale.x ^
-                                                       (uint64_t(scale.y) << 8));
+      FillEdram(device.edram().mapped, edram_size,
+                0x9E3779B97F4A7C15ull ^ scale.x ^ (uint64_t(scale.y) << 8));
       for (uint32_t index = 0; index < shader_count; ++index) {
         const Shader& shader = kShaders[index];
         const rs::Rewrite& rewrite = rewrites[index][scale.scaled];
@@ -578,9 +611,8 @@ int main(int argc, char** argv) {
         const size_t words = scale.scaled ? shader.scaled_words : shader.unscaled_words;
         const std::string tag = std::string(shader.name) + (scale.scaled ? " scaled" : "");
         const VkPipeline generic = device.Pipeline(tag, scale.scaled, code, words, nullptr);
-        const VkPipeline defaults = device.Pipeline(tag + " defaults", scale.scaled,
-                                                    rewrite.code.data(), rewrite.code.size(),
-                                                    nullptr);
+        const VkPipeline defaults = device.Pipeline(
+            tag + " defaults", scale.scaled, rewrite.code.data(), rewrite.code.size(), nullptr);
         // Every source format the shader takes, then random cases.
         std::vector<int> formats;
         if (index < 2) {
@@ -591,15 +623,15 @@ int main(int argc, char** argv) {
           formats.assign(std::begin(kColor32), std::end(kColor32));
           formats.insert(formats.end(), std::begin(kColor64), std::end(kColor64));
         }
-        for (uint32_t i = 0; i < random_cases; ++i) formats.push_back(-1);
-        Random random{0xD1B54A32D192ED03ull ^ (uint64_t(index) << 32) ^ (scale.x << 4) ^
-                      scale.y};
+        for (uint32_t i = 0; i < random_cases; ++i)
+          formats.push_back(-1);
+        Random random{0xD1B54A32D192ED03ull ^ (uint64_t(index) << 32) ^ (scale.x << 4) ^ scale.y};
         for (int format : formats) {
           const Case c = MakeCase(random, index, scale.scaled, scale.x, scale.y, format);
           const uint64_t bound = DestBound(c, shader, scale.scaled, scale.x, scale.y);
           const uint64_t checked = std::min<uint64_t>(bound * 2 + (1 << 20), kDestBytes);
-          if (bound > kDestBytes / 2) FAIL("destination bound too large: %llu",
-                                           (unsigned long long)bound);
+          if (bound > kDestBytes / 2)
+            FAIL("destination bound too large: %llu", (unsigned long long)bound);
           const uint32_t groups_x =
               (c.width_div_8 * 8 * scale.x + (1u << shader.group_width_log2) - 1) >>
               shader.group_width_log2;
@@ -610,14 +642,12 @@ int main(int argc, char** argv) {
           for (uint32_t i = 0; i < rs::kSpecConstantCount; ++i) {
             entries[i] = {i, i * 4, 4};
           }
-          VkSpecializationInfo info = {rs::kSpecConstantCount, entries, sizeof(data),
-                                       data.data()};
+          VkSpecializationInfo info = {rs::kSpecConstantCount, entries, sizeof(data), data.data()};
           char key_name[128];
           std::snprintf(key_name, sizeof(key_name), " %08X %08X %08X %08X", key.bits[0],
                         key.bits[1], key.bits[2], key.bits[3]);
-          const VkPipeline specialized = device.Pipeline(tag + key_name, scale.scaled,
-                                                         rewrite.code.data(),
-                                                         rewrite.code.size(), &info);
+          const VkPipeline specialized = device.Pipeline(
+              tag + key_name, scale.scaled, rewrite.code.data(), rewrite.code.size(), &info);
           uint8_t* dest = device.dest().mapped;
           std::memset(dest, kPattern, checked);
           device.Dispatch(generic, scale.scaled, c.words, groups_x, groups_y);
@@ -629,8 +659,10 @@ int main(int argc, char** argv) {
           }
           generic_out.assign(dest, dest + bound);
           bool wrote = false;
-          for (uint64_t i = 0; i < bound && !wrote; ++i) wrote = dest[i] != kPattern;
-          if (!wrote) FAIL("%s: the case wrote nothing", tag.c_str());
+          for (uint64_t i = 0; i < bound && !wrote; ++i)
+            wrote = dest[i] != kPattern;
+          if (!wrote)
+            FAIL("%s: the case wrote nothing", tag.c_str());
           for (VkPipeline pipeline : {defaults, specialized}) {
             std::memset(dest, kPattern, checked);
             device.Dispatch(pipeline, scale.scaled, c.words, groups_x, groups_y);
@@ -638,7 +670,8 @@ int main(int argc, char** argv) {
                 std::any_of(dest + bound, dest + checked,
                             [](uint8_t b) { return b != kPattern; })) {
               uint64_t first = 0, differing = 0;
-              while (first < bound && dest[first] == generic_out[first]) ++first;
+              while (first < bound && dest[first] == generic_out[first])
+                ++first;
               for (uint64_t i = first & ~uint64_t(3); i < bound; i += 4) {
                 if (std::memcmp(dest + i, generic_out.data() + i, 4)) {
                   if (differing++ < 8) {
@@ -654,12 +687,12 @@ int main(int argc, char** argv) {
               std::fprintf(stderr,
                            "%s%s: %s differs from the generic shader at byte %llu (words %08X "
                            "%08X %08X %08X %08X)\n",
-                           tag.c_str(), key_name,
-                           pipeline == defaults ? "defaults" : "specialized",
+                           tag.c_str(), key_name, pipeline == defaults ? "defaults" : "specialized",
                            (unsigned long long)first, c.words[0], c.words[1], c.words[2],
                            c.words[3], c.words[4]);
               // A full shader's specialized pipeline may differ (float folding): counted.
-              if (index < rs::kShaderCount || pipeline == defaults) std::exit(1);
+              if (index < rs::kShaderCount || pipeline == defaults)
+                std::exit(1);
               ++float_cases_differing;
               break;
             }

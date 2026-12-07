@@ -68,7 +68,9 @@ bool IsAnnotation(uint32_t op) {
 
 // Debug instructions (OpSourceContinued, OpSource, OpSourceExtension, OpName, OpMemberName,
 // OpString, OpLine, OpNoLine, OpModuleProcessed) name ids but do not use their values.
-bool IsDebug(uint32_t op) { return (op >= 2 && op <= 8) || op == 317 || op == 330; }
+bool IsDebug(uint32_t op) {
+  return (op >= 2 && op <= 8) || op == 317 || op == 330;
+}
 
 // Bits up to and including the highest set one: an add, a subtraction or a multiplication's bit
 // i depends only on the operands' bits 0...i.
@@ -107,7 +109,8 @@ class Module {
       const uint32_t* w = Words(index);
       switch (op) {
         case kOpTypeBool:
-          if (count >= 2) bool_type_ = w[1];
+          if (count >= 2)
+            bool_type_ = w[1];
           break;
         case kOpTypeFloat:
           has_float_ = true;
@@ -115,7 +118,8 @@ class Module {
         case kOpTypeInt:
           if (count >= 4) {
             types_[w[1]] = {32 == w[2], 1};
-            if (w[2] == 32 && w[3] == 0) uint_type_ = w[1];
+            if (w[2] == 32 && w[3] == 0)
+              uint_type_ = w[1];
           }
           break;
         case kOpTypeVector:
@@ -127,10 +131,12 @@ class Module {
           }
           break;
         case kOpTypePointer:
-          if (count >= 4) pointers_[w[1]] = {w[2], w[3]};
+          if (count >= 4)
+            pointers_[w[1]] = {w[2], w[3]};
           break;
         case kOpConstant:
-          if (count == 4 && IsInt32(w[1], 1)) constants_[w[2]] = {w[3], 0, 0, 0};
+          if (count == 4 && IsInt32(w[1], 1))
+            constants_[w[2]] = {w[3], 0, 0, 0};
           break;
         case kOpConstantComposite:
           if (count >= 4 && count - 3 <= 4) {
@@ -144,7 +150,8 @@ class Module {
               }
               values[i - 3] = constituent->second[0];
             }
-            if (all) constants_[w[2]] = values;
+            if (all)
+              constants_[w[2]] = values;
           }
           break;
         case kOpVariable:
@@ -221,7 +228,8 @@ class Module {
       case kOpBitwiseAnd:
       case kOpBitwiseOr:
       case kOpBitwiseXor: {
-        if (count != 5 || (word != 3 && word != 4)) return kAllBits;
+        if (count != 5 || (word != 3 && word != 4))
+          return kAllBits;
         const Bits result = Demand(w[2]);
         auto other = constants_.find(w[word == 3 ? 4 : 3]);
         for (uint32_t i = 0; i < 4; ++i) {
@@ -231,19 +239,23 @@ class Module {
         return out;
       }
       case kOpNot: {
-        if (count != 4 || word != 3) return kAllBits;
+        if (count != 4 || word != 3)
+          return kAllBits;
         return Demand(w[2]);
       }
       case kOpShiftRightLogical:
       case kOpShiftLeftLogical:
       case kOpShiftRightArithmetic: {
-        if (count != 5 || word != 3) return kAllBits;
+        if (count != 5 || word != 3)
+          return kAllBits;
         auto shift = constants_.find(w[4]);
-        if (shift == constants_.end()) return kAllBits;
+        if (shift == constants_.end())
+          return kAllBits;
         const Bits result = Demand(w[2]);
         for (uint32_t i = 0; i < 4; ++i) {
           const uint32_t s = shift->second[i];
-          if (s >= 32) return kAllBits;
+          if (s >= 32)
+            return kAllBits;
           if (op == kOpShiftRightLogical) {
             out[i] = result[i] << s;
           } else if (op == kOpShiftLeftLogical) {
@@ -257,7 +269,8 @@ class Module {
         return out;
       }
       case kOpBitcast: {
-        if (count != 4 || word != 3) return kAllBits;
+        if (count != 4 || word != 3)
+          return kAllBits;
         const uint32_t from = ValueType(w[3]);
         if (!IsInt32(w[1], ComponentCount(from)) || !IsInt32(from, ComponentCount(w[1]))) {
           return kAllBits;
@@ -266,7 +279,8 @@ class Module {
       }
       case kOpBitFieldUExtract:
       case kOpBitFieldSExtract: {
-        if (count != 6 || word != 3) return kAllBits;
+        if (count != 6 || word != 3)
+          return kAllBits;
         auto offset = constants_.find(w[4]);
         auto bit_count = constants_.find(w[5]);
         if (offset == constants_.end() || bit_count == constants_.end() ||
@@ -274,7 +288,8 @@ class Module {
           return kAllBits;
         }
         const uint32_t o = offset->second[0], c = bit_count->second[0];
-        if (o >= 32 || c > 32 - o) return kAllBits;
+        if (o >= 32 || c > 32 - o)
+          return kAllBits;
         const uint32_t field = c == 32 ? ~UINT32_C(0) : (UINT32_C(1) << c) - 1;
         const uint32_t result = Demand(w[2])[0];
         out[0] = (result & field) << o;
@@ -286,7 +301,8 @@ class Module {
       case kOpIAdd:
       case kOpISub:
       case kOpIMul: {
-        if (count != 5 || (word != 3 && word != 4)) return kAllBits;
+        if (count != 5 || (word != 3 && word != 4))
+          return kAllBits;
         const Bits result = Demand(w[2]);
         for (uint32_t i = 0; i < 4; ++i) {
           out[i] = LowBitsUpToHighest(result[i]);
@@ -300,15 +316,18 @@ class Module {
           return kAllBits;
         }
         for (uint32_t i = 3; i < count; ++i) {
-          if (ComponentCount(ValueType(w[i])) != 1) return kAllBits;
+          if (ComponentCount(ValueType(w[i])) != 1)
+            return kAllBits;
         }
         out[0] = Demand(w[2])[word - 3];
         return out;
       }
       case kOpCompositeExtract: {
-        if (count != 5 || word != 3) return kAllBits;
+        if (count != 5 || word != 3)
+          return kAllBits;
         const uint32_t component = w[4];
-        if (component >= 4 || !IsInt32(w[1], 1)) return kAllBits;
+        if (component >= 4 || !IsInt32(w[1], 1))
+          return kAllBits;
         out[component] = Demand(w[2])[0];
         return out;
       }
@@ -551,11 +570,11 @@ bool RewriteResolveShader(const uint32_t* code, size_t word_count, Rewrite& out,
   size_t next_load = 0;
   for (size_t index = 0; index < module.instructions_.size(); ++index) {
     if (index == decorations_at) {
-      code_out.insert(code_out.end(), {(4u << 16) | kOpDecorate, enable_id, kDecorationSpecId,
-                                       kSpecIdEnable});
+      code_out.insert(code_out.end(),
+                      {(4u << 16) | kOpDecorate, enable_id, kDecorationSpecId, kSpecIdEnable});
       for (uint32_t i = 0; i < kWordCount; ++i) {
-        code_out.insert(code_out.end(), {(4u << 16) | kOpDecorate, word_ids[i],
-                                         kDecorationSpecId, kSpecIdWordFirst + i});
+        code_out.insert(code_out.end(), {(4u << 16) | kOpDecorate, word_ids[i], kDecorationSpecId,
+                                         kSpecIdWordFirst + i});
       }
     }
     if (index == functions_begin) {
@@ -598,8 +617,7 @@ bool RewriteResolveShader(const uint32_t* code, size_t word_count, Rewrite& out,
   return true;
 }
 
-std::array<uint32_t, 4> DemandedBitsForTest(const uint32_t* code, size_t word_count,
-                                            uint32_t id) {
+std::array<uint32_t, 4> DemandedBitsForTest(const uint32_t* code, size_t word_count, uint32_t id) {
   Module module(code, word_count);
   std::string error;
   if (!module.Parse(error)) {

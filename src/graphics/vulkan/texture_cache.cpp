@@ -1533,17 +1533,17 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     const uint64_t key = (uint64_t(0x7D) << 56) ^ (uint64_t(texture_key.format) << 40) ^
                          (uint64_t(texture_key.GetWidth()) << 20) ^ texture_key.GetHeight() ^
                          (uint64_t(texture_key.scaled_resolve) << 52) ^
-                         (uint64_t(texture_key.mip_max_level) << 53) ^
-                         (uint64_t(load_mips) << 46) ^ (uint64_t(load_base) << 47) ^
-                         (uint64_t(load_rows_.active) << 45);
+                         (uint64_t(texture_key.mip_max_level) << 53) ^ (uint64_t(load_mips) << 46) ^
+                         (uint64_t(load_base) << 47) ^ (uint64_t(load_rows_.active) << 45);
     gpu_zone_id = profile->FindZone(key);
     if (gpu_zone_id == Fh1GpuProfile::kNoZone) {
       gpu_zone_id = profile->AddZone(
-          key, fmt::format("~tex {} {}x{} mips {}{}{}{}{}", FormatInfo::Get(texture_key.format)->name,
-                           texture_key.GetWidth(), texture_key.GetHeight(),
-                           texture_key.mip_max_level + 1, texture_key.scaled_resolve ? " resolved" : "",
-                           load_base ? "" : " (mips only)", load_mips ? "" : " (base only)",
-                           load_rows_.active ? " (rows after a resolve)" : ""));
+          key,
+          fmt::format("~tex {} {}x{} mips {}{}{}{}{}", FormatInfo::Get(texture_key.format)->name,
+                      texture_key.GetWidth(), texture_key.GetHeight(),
+                      texture_key.mip_max_level + 1, texture_key.scaled_resolve ? " resolved" : "",
+                      load_base ? "" : " (mips only)", load_mips ? "" : " (base only)",
+                      load_rows_.active ? " (rows after a resolve)" : ""));
     }
   }
   Fh1GpuZoneScope gpu_zone(gpu_zone_commands, gpu_zone_id);
@@ -1557,9 +1557,8 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     return LoadScaledTextureDirect(vulkan_texture);
   }
   // ReIGlue 1260: rows of one level, written to the image itself.
-  if (load_rows_.active &&
-      (!load_base || load_mips || texture_key.mip_max_level ||
-       vulkan_texture.upload_texture() != &vulkan_texture)) {
+  if (load_rows_.active && (!load_base || load_mips || texture_key.mip_max_level ||
+                            vulkan_texture.upload_texture() != &vulkan_texture)) {
     return false;
   }
 
@@ -1625,8 +1624,8 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   uint32_t rows_offset_bytes = 0;
   if (load_rows_.active) {
     height = load_rows_.count;
-    rows_offset_bytes = load_rows_.first / 32 * vulkan_texture.guest_layout().base.row_pitch_bytes *
-                        32;
+    rows_offset_bytes =
+        load_rows_.first / 32 * vulkan_texture.guest_layout().base.row_pitch_bytes * 32;
   }
   uint32_t depth_or_array_size = texture_key.GetDepthOrArraySize();
   uint32_t depth = is_3d ? depth_or_array_size : 1;
@@ -1779,11 +1778,10 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     uint32_t source_base_start_unscaled = (texture_key.base_page << 12) + rows_offset_bytes;
     // ReIGlue 1260: with rows, from their first tile row to the end of the last.
     const uint32_t source_base_size =
-        load_rows_.active
-            ? std::min(vulkan_texture.GetGuestBaseSize() - rows_offset_bytes,
-                       (load_rows_.count + 31) / 32 *
-                           vulkan_texture.guest_layout().base.row_pitch_bytes * 32)
-            : vulkan_texture.GetGuestBaseSize();
+        load_rows_.active ? std::min(vulkan_texture.GetGuestBaseSize() - rows_offset_bytes,
+                                     (load_rows_.count + 31) / 32 *
+                                         vulkan_texture.guest_layout().base.row_pitch_bytes * 32)
+                          : vulkan_texture.GetGuestBaseSize();
     uint64_t source_base_start;
     uint64_t source_base_range;
     if (texture_key.scaled_resolve) {
@@ -1795,8 +1793,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       write_descriptor_set_source_base_buffer_info.buffer = scaled_resolve_buffer_;
     } else {
       source_base_start = source_base_start_unscaled;
-      source_base_range =
-          rex::align(uint64_t(source_base_size), uint64_t(source_length_alignment));
+      source_base_range = rex::align(uint64_t(source_base_size), uint64_t(source_length_alignment));
       if (source_base_range > uint64_t(SharedMemory::kBufferSize) - source_base_start) {
         return false;
       }

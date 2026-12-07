@@ -66,9 +66,7 @@ struct Key {
   uint32_t shader = 0;
   std::array<uint32_t, kWordCount> bits = {};
 
-  bool operator==(const Key& other) const {
-    return shader == other.shader && bits == other.bits;
-  }
+  bool operator==(const Key& other) const { return shader == other.shader && bits == other.bits; }
   bool operator!=(const Key& other) const { return !(*this == other); }
   struct Hasher {
     size_t operator()(const Key& key) const {

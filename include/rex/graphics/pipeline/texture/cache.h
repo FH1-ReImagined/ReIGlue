@@ -389,7 +389,6 @@ class TextureCache {
                                 uint32_t end, uint32_t& row_first_out, uint32_t& row_count_out);
 
  protected:
-
   // Rules of data access in load shaders:
   // - Source reading (from the shared memory or the scaled resolve buffer):
   //   - Guest data may be stored in a sparsely-allocated buffer, or, in
