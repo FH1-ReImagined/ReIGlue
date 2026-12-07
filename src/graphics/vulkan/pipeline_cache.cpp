@@ -1716,7 +1716,9 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
   modification.pixel.interpolator_mask = interpolator_mask;
   modification.pixel.interpolators_centroid =
       interpolator_mask & ~xenos::GetInterpolatorSamplingPattern(
-                              regs.Get<reg::RB_SURFACE_INFO>().msaa_samples,
+                              // FH1 (0690): the scene image's count for its draws (test only).
+                              render_target_cache_.Fh1SceneSamples(
+                                  regs.Get<reg::RB_SURFACE_INFO>().msaa_samples),
                               regs.Get<reg::SQ_CONTEXT_MISC>().sc_sample_cntl,
                               regs.Get<reg::SQ_INTERPOLATOR_CNTL>().sampling_pattern);
 
