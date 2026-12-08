@@ -1679,7 +1679,7 @@ spv::Id SpirvShaderTranslator::FSI_AddSampleOffset(spv::Id sample_0_address, uin
 
 void SpirvShaderTranslator::FSI_DepthStencilTest(spv::Id msaa_samples,
                                                  bool sample_mask_potentially_narrowed_previouly) {
-  // ReIGlue 1240: spirv_fast_pixel_math does not reach the depth math (the per-sample depth and
+  // ReIGlue 1270: spirv_fast_pixel_math does not reach the depth math (the per-sample depth and
   // the polygon offset), so it gives the same depth as a draw without it or without a pixel
   // shader (the depth-only fragment shader) and the depth test stays the same between passes.
   const bool allow_contraction = builder_->allow_contraction;

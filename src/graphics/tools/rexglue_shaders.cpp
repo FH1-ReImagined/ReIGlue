@@ -139,7 +139,7 @@ struct Configuration {
     if (key == "implicit_cube_lod") return flag(f.implicit_cube_lod);
     if (key == "fh1_native_viewport") return flag(f.fh1_native_viewport);
     if (key == "pixel_shader_contraction") return flag(f.pixel_shader_contraction);
-    // ReIGlue 1240 (written only when on).
+    // ReIGlue 1270 (written only when on).
     if (key == "specialize_texture_signs")
       return flag(f.specialize_texture_signs);
     if (key == "fast_pixel_math")
@@ -259,7 +259,7 @@ bool ReadPairs(const std::filesystem::path& path, std::set<std::pair<uint64_t, u
 }
 
 // The pairs the warm-up translates for a pipeline store: every vertex shader, and the pixel
-// shader where there is one, with the switch bits of this configuration (1240), as the
+// shader where there is one, with the switch bits of this configuration (1270), as the
 // warm-up takes them.
 bool ReadPipelineStore(const std::filesystem::path& path, uint32_t api,
                        uint64_t default_pixel_modification,

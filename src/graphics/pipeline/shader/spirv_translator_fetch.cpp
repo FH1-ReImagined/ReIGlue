@@ -1408,7 +1408,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
       // All 32 bits containing the values for 4 fetch constants (use
       // OpBitFieldUExtract to get the signednesses for the specific components
       // of this texture).
-      // ReIGlue 1240: a specialization constant with spirv_specialize_texture_signs.
+      // ReIGlue 1270: a specialization constant with spirv_specialize_texture_signs.
       spv::Id swizzled_signs_word = TextureSignsWord(
           fetch_constant_index,
           builder_->createLoad(
@@ -1574,7 +1574,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // here produced checkerboard car reflections and bloom blowouts. This
         // matches the captured shader's reference result and retains mip bias
         // and filtering. Guest register gradients and explicit LOD stay explicit.
-        // ReIGlue 1240 (spirv_implicit_lod_2d_quad, after ShiftGlue 98e12bc): the same for 2D
+        // ReIGlue 1270 (spirv_implicit_lod_2d_quad, after ShiftGlue 98e12bc): the same for 2D
         // fetches in pixel shaders that every pixel of the quad runs (IsInstructionQuadUniform),
         // where implicit derivatives are defined; the level differs only at level transitions.
         const bool implicit_lod =

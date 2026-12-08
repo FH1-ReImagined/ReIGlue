@@ -118,7 +118,7 @@ class VulkanPipelineCache {
   bool EnsureShadersTranslated(VulkanShader::VulkanTranslation* vertex_shader,
                                VulkanShader::VulkanTranslation* pixel_shader);
   // TODO(Triang3l): Return a deferred creation handle.
-  // ReIGlue 1240: with spirv_specialize_texture_signs, the pipeline with the bound textures'
+  // ReIGlue 1270: with spirv_specialize_texture_signs, the pipeline with the bound textures'
   // signs specialized once it is built (UseSpecializedPipeline); else ConfigureGenericPipeline's.
   bool ConfigurePipeline(
       VulkanShader::VulkanTranslation* vertex_shader, VulkanShader::VulkanTranslation* pixel_shader,
@@ -305,7 +305,7 @@ class VulkanPipelineCache {
                     uint32_t(b.mip_filter) << 9 | uint32_t(b.aniso_filter) << 11);
   }
 
-  // ReIGlue 1240 (spirv_specialize_texture_signs): the specialization constants' values for the
+  // ReIGlue 1270 (spirv_specialize_texture_signs): the specialization constants' values for the
   // textures in `used_texture_mask`, `signs_of(fetch constant)` (the swizzled signs byte) each,
   // packed as the system constant packs them (word = fetch constant / 4, byte = fetch constant
   // % 4); the bytes of other fetch constants 0.
@@ -321,7 +321,7 @@ class VulkanPipelineCache {
     return words;
   }
 
-  // ReIGlue 1240: stored pipeline descriptions (a description_hash and a description each)
+  // ReIGlue 1270: stored pipeline descriptions (a description_hash and a description each)
   // written by a start with other switches for weak GPUs take this start's switch bits (from
   // `default_pixel_modification`, the draws' pixel shader modifications have them), with their
   // hash updated, so the warm-up builds the pipelines play uses; a description then there twice
@@ -421,7 +421,7 @@ class VulkanPipelineCache {
     VkShaderModule geometry_shader = VK_NULL_HANDLE;
     // VK_NULL_HANDLE when dynamic rendering is used.
     VkRenderPass render_pass = VK_NULL_HANDLE;
-    // ReIGlue 1240: the pixel shader's texture signs specialization constants (built without
+    // ReIGlue 1270: the pixel shader's texture signs specialization constants (built without
     // the driver cache file, whose entries are the description's own pipeline's).
     bool specialize_texture_signs = false;
     TextureSignsWords texture_signs{};
@@ -649,7 +649,7 @@ class VulkanPipelineCache {
   // Previously used pipeline, to avoid lookups if the state wasn't changed.
   const std::pair<const PipelineDescription, Pipeline>* last_pipeline_ = nullptr;
 
-  // ReIGlue 1240 (spirv_specialize_texture_signs, after ShiftGlue efcbb82): pipelines whose
+  // ReIGlue 1270 (spirv_specialize_texture_signs, after ShiftGlue efcbb82): pipelines whose
   // pixel shader has the signs of the bound textures as specialization constants, by the
   // description and those signs, so a draw with other signs gets another one. Each is built on
   // a thread of its own in the background (never waited for, never stored); until it is, the
@@ -678,7 +678,7 @@ class VulkanPipelineCache {
   };
   std::unordered_map<SpecializedKey, std::unique_ptr<SpecializedPipeline>, SpecializedKeyHasher>
       specialized_pipelines_;
-  // The pipeline of the draw's description (all of ConfigurePipeline before ReIGlue 1240).
+  // The pipeline of the draw's description (all of ConfigurePipeline before ReIGlue 1270).
   bool ConfigureGenericPipeline(
       VulkanShader::VulkanTranslation* vertex_shader, VulkanShader::VulkanTranslation* pixel_shader,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,

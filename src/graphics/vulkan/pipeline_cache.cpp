@@ -921,7 +921,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
         });
   }
   pipeline_stored_descriptions = std::move(pipeline_storage.kept);
-  // ReIGlue 1240: descriptions stored by a start with other switches for weak GPUs take this
+  // ReIGlue 1270: descriptions stored by a start with other switches for weak GPUs take this
   // start's switch bits.
   {
     const size_t switched = TakeStartSwitchBits(
@@ -1307,7 +1307,7 @@ void VulkanPipelineCache::ImportShaderPrebuild(
   }
   const prebuild::SelectResult selected = prebuild::Select(list.entries, target);
   // A shared list may come from a device with a different SPIR-V contraction policy (macOS), or
-  // a start with other switches for weak GPUs (ReIGlue 1240, all platforms). Use the same
+  // a start with other switches for weak GPUs (ReIGlue 1270, all platforms). Use the same
   // device default as GetCurrentPixelShaderModification before hashing or queuing translations,
   // so the prebuilt pipeline matches the first draw.
   const SpirvShaderTranslator::Modification default_pixel_modification(
@@ -1506,7 +1506,7 @@ double VulkanPipelineCache::EndSubmission(int32_t wait_ms) {
 }
 
 void VulkanPipelineCache::Shutdown() {
-  // ReIGlue 1240: the specialization thread first too.
+  // ReIGlue 1270: the specialization thread first too.
   ShutdownSpecializationThread();
   // Shut down creation threads before destroying any pipelines they may touch.
   if (!creation_threads_.empty()) {
@@ -1849,7 +1849,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
                                 pipeline_out, pipeline_layout_out, pipeline_handle_out)) {
     return false;
   }
-  // ReIGlue 1240: only for a pixel shader translated with spirv_specialize_texture_signs, and a
+  // ReIGlue 1270: only for a pixel shader translated with spirv_specialize_texture_signs, and a
   // description's pipeline that is ready (a placeholder or one still being built is skipped by
   // the draw as before). ConfigureGenericPipeline leaves last_pipeline_ at it then.
   if (pixel_shader && pipeline_handle_out && *pipeline_handle_out &&
@@ -4644,7 +4644,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     shader_stage_geometry.pName = "main";
     shader_stage_geometry.pSpecializationInfo = nullptr;
   }
-  // ReIGlue 1240: for a pipeline with the texture signs specialized, the specialization data of
+  // ReIGlue 1270: for a pipeline with the texture signs specialized, the specialization data of
   // its pixel shader (unused otherwise).
   std::array<VkSpecializationMapEntry, SpirvShaderTranslator::kTextureSignsWordCount>
       texture_signs_entries;
@@ -4673,7 +4673,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     }
     shader_stage_fragment.module = creation_arguments.pixel_shader->shader_module();
     assert_true(shader_stage_fragment.module != VK_NULL_HANDLE);
-    // ReIGlue 1240: the specialization constants of the texture signs (TextureSignsWord).
+    // ReIGlue 1270: the specialization constants of the texture signs (TextureSignsWord).
     if (creation_arguments.specialize_texture_signs) {
       shader_stage_fragment.pSpecializationInfo = &texture_signs_specialization;
     }
@@ -5029,7 +5029,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_create_info,
                                                   nullptr, &pipeline);
   } else if (creation_arguments.specialize_texture_signs) {
-    // ReIGlue 1240: never stored either, and the driver cache file's entry for the description
+    // ReIGlue 1270: never stored either, and the driver cache file's entry for the description
     // is its own pipeline's.
     const auto create_start = std::chrono::steady_clock::now();
     create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_create_info,

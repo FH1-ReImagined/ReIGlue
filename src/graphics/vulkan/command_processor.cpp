@@ -1207,6 +1207,9 @@ struct FrameCostState {
   bool csv_tried = false;
   // FH1 (#614): the lookahead's totals at the previous frame end (per-frame deltas for the CSV).
   uint64_t skipped_frames = 0, skipped_draws = 0, queued_ahead = 0;
+  // FH1 (0691): the header has the scene surface's columns (a surface made later for the game's
+  // marks has none in this file).
+  bool scene_columns = false;
 };
 
 FrameCostState& GetFrameCostState() {
@@ -1302,6 +1305,7 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
         // FH1 (0690, test only): the scene surface's columns.
         if (scene_surface) {
           std::fputs(Fh1SceneSurface::CsvHeader(), state.csv);
+          state.scene_columns = true;
         }
         std::fputc('\n', state.csv);
       }
@@ -1343,7 +1347,7 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
                  frame.held, frame.skipped_draws, frame.queued_ahead,
                  frame.readback_buffers_created, frame.readback_buffers_freed,
                  frame.readback_free_ms, frame.cpu_invalidations, frame.cpu_invalidation_ms);
-    if (scene_surface) {
+    if (scene_surface && state.scene_columns) {
       std::string scene_row;
       scene_surface->AppendCsvRow(scene_row);
       std::fputs(scene_row.c_str(), state.csv);
@@ -5316,10 +5320,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   if (fh1_test_aids_) [[unlikely]] {
     Fh1TestAidsSwap();
   }
-  // FH1 (0690, test only): the scene surface's frame end; the split and VR stereo refuse it.
+  // FH1 (0690, 0691): the scene surface's frame end; the split and VR stereo refuse it.
   if (render_target_cache_ && render_target_cache_->fh1_scene_surface()) {
     render_target_cache_->fh1_scene_surface()->Swap(frame_current_,
                                                     fh1_split_enabled_ || Fh1StereoWanted());
+    Fh1SceneRecorderSwap();
   }
 
   if (!graphics_system_)

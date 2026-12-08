@@ -99,7 +99,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // the alternative u the vertex shader outputs when its fh1_dirt_seam is set.
       uint32_t fh1_dirt_seam : 1;
       uint32_t fh1_dirt_seam_interpolator : 4;
-      // ReIGlue 1240, the switches for weak GPUs, each set from the translator's Features
+      // ReIGlue 1270, the switches for weak GPUs, each set from the translator's Features
       // (GetDefaultPixelShaderModification), so that their SPIR-V is a translation and a
       // pipeline of its own. 0 with the switch off, as before the switches existed: a start with
       // them off keeps every key and every byte.
@@ -444,7 +444,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     bool implicit_cube_lod;
     bool fh1_native_viewport;
     bool pixel_shader_contraction;
-    // ReIGlue 1240, the switches for weak GPUs (off by default; the cvars of the same
+    // ReIGlue 1270, the switches for weak GPUs (off by default; the cvars of the same
     // names): set in the default pixel shader modification.
     bool specialize_texture_signs;
     // Does nothing without signed_zero_inf_nan_preserve_float32 (FastPixelMathUsable).
@@ -452,7 +452,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     bool implicit_lod_2d_quad;
   };
 
-  // ReIGlue 1240: the specialization constants of the texture signs, one per word of the
+  // ReIGlue 1270: the specialization constants of the texture signs, one per word of the
   // swizzled signs system constant (the signs of fetch constants 4 * i to 4 * i + 3, a byte
   // each), IDs kSpecConstantTextureSignsFirst + i. Their default, kTextureSignsDynamic, reads
   // the system constant as without the switch, so a pipeline made without specialization data
@@ -460,7 +460,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
   static constexpr uint32_t kSpecConstantTextureSignsFirst = 64;
   static constexpr uint32_t kTextureSignsWordCount = 8;
   static constexpr uint32_t kTextureSignsDynamic = UINT32_MAX;
-  // ReIGlue 1240: `pixel_modification` with the switch bits of
+  // ReIGlue 1270: `pixel_modification` with the switch bits of
   // `default_pixel_modification` (GetDefaultPixelShaderModification): a pipeline from a stored
   // or prebuilt list made with other switches is the one this start's draws use.
   static uint64_t WithDefaultSwitchBits(uint64_t pixel_modification,
@@ -490,10 +490,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // depends on, as "key=value" words: logged when the Vulkan pipeline cache starts, and read by
   // the offline translator (rexglue-shaders translate --config) to translate exactly as it.
   std::string DescribeConfiguration() const;
-  // ReIGlue 1240: the words of the switches for weak GPUs that are on (" name=1" each), the end
+  // ReIGlue 1270: the words of the switches for weak GPUs that are on (" name=1" each), the end
   // of DescribeConfiguration; "" with all off.
   std::string SwitchConfiguration() const;
-  // ReIGlue 1240: spirv_fast_pixel_math tests products for NaN, and a driver may assume that no
+  // ReIGlue 1270: spirv_fast_pixel_math tests products for NaN, and a driver may assume that no
   // value is NaN or Inf unless the shader keeps them (SignedZeroInfNanPreserve, written only with
   // signed_zero_inf_nan_preserve_float32); it could then drop the test, and 0 * Inf would make
   // NaN in the picture. Without the feature the switch does nothing: no modification bit, no
@@ -746,14 +746,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // replaces the value with +0 if the minimum of the two operands is 0. This
   // must be called with absolute values of operands - use GetAbsoluteOperand!
   spv::Id ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs, spv::Id operand_1_abs);
-  // ReIGlue 1240 (spirv_fast_pixel_math): the multiply rule applied only where the plain result
+  // ReIGlue 1270 (spirv_fast_pixel_math): the multiply rule applied only where the plain result
   // came out NaN: replaced by `replacement` (+0 if spv::NoResult).
   spv::Id ZeroIfNan(spv::Id value, int num_components, spv::Id replacement = spv::NoResult);
-  // ReIGlue 1240: the word of the texture signs for a fetch constant: the specialization
+  // ReIGlue 1270: the word of the texture signs for a fetch constant: the specialization
   // constant with the switch (falling back to the system constant word loaded, which is
   // returned as it is without the switch).
   spv::Id TextureSignsWord(uint32_t fetch_constant_index, spv::Id system_constant_word);
-  // ReIGlue 1240: whether every pixel of a 2x2 quad runs the instruction being translated: no
+  // ReIGlue 1270: whether every pixel of a 2x2 quad runs the instruction being translated: no
   // per-pixel predicate around it, and no loops, jumps or calls anywhere in the program (so the
   // derivatives of implicit LOD are defined).
   bool IsInstructionQuadUniform() const;
@@ -885,12 +885,12 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // Is currently writing the empty depth-only pixel shader, such as for depth
   // and stencil testing with fragment shader interlock.
   bool is_depth_only_fragment_shader_ = false;
-  // ReIGlue 1240: spirv_fast_pixel_math for the pixel shader being translated.
+  // ReIGlue 1270: spirv_fast_pixel_math for the pixel shader being translated.
   bool fast_pixel_math_ = false;
-  // ReIGlue 1240: the builder's allow_contraction without spirv_fast_pixel_math, which the depth
+  // ReIGlue 1270: the builder's allow_contraction without spirv_fast_pixel_math, which the depth
   // test of fragment shader interlock keeps with the switch.
   bool depth_allow_contraction_ = false;
-  // ReIGlue 1240: the specialization constants made for the shader being translated.
+  // ReIGlue 1270: the specialization constants made for the shader being translated.
   spv::Id spec_texture_signs_[kTextureSignsWordCount];
 
   std::unique_ptr<SpirvBuilder> builder_;

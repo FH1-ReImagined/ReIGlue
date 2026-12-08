@@ -41,7 +41,7 @@ spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id ope
       const_float_vectors_0_[num_components - 1], value);
 }
 
-// ReIGlue 1240 (spirv_fast_pixel_math), after ShiftGlue 180da5b and its NaN check c057fb2
+// ReIGlue 1270 (spirv_fast_pixel_math), after ShiftGlue 180da5b and its NaN check c057fb2
 // (Brandon G. Neri; see NOTICE): a NaN product stands for the 0 * Inf (or 0 * NaN) the multiply
 // rule makes 0, so it is checked after the multiply instead of testing the operands before it,
 // which leaves multiply-adds free to fuse. It differs where a nonzero operand is already NaN (0
@@ -297,12 +297,12 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
                                               used_result_components);
         result = builder_->createNoContractionBinOp(spv::OpFAdd, result_type, result, addend);
         if (multiplicands_different && fast_pixel_math_) {
-          // ReIGlue 1240: after the add, so that the driver can still fuse it: a NaN sum from a
+          // ReIGlue 1270: after the add, so that the driver can still fuse it: a NaN sum from a
           // 0 * Inf product is the addend alone.
           result = ZeroIfNan(result, int(used_result_component_count), addend);
         }
       } else if (multiplicands_different && fast_pixel_math_) {
-        result = ZeroIfNan(result, int(used_result_component_count));  // ReIGlue 1240
+        result = ZeroIfNan(result, int(used_result_component_count));  // ReIGlue 1270
       }
       return result;
     }

@@ -42,7 +42,7 @@ REXCVAR_DEFINE_BOOL(spirv_pixel_shader_contraction, REX_PLATFORM_MAC, "GPU/Vulka
     "Allow fused arithmetic in Apple GPU color shaders; avoids material filtering artifacts")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
-// ReIGlue 1240: three shortcuts in the translated shaders for weak GPUs, after Pinyon
+// ReIGlue 1270: three shortcuts in the translated shaders for weak GPUs, after Pinyon
 // Shift's ShiftGlue (efcbb82, 180da5b with c057fb2, 98e12bc; see NOTICE). Off by default on
 // every platform and GPU; each one is in the pixel shader modification, so its shaders and
 // pipelines are their own, and with it off nothing changes.
@@ -127,7 +127,7 @@ SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const 
   }
 }
 
-// ReIGlue 1240 (spirv_specialize_texture_signs), after ShiftGlue efcbb82 (Brandon G. Neri; see
+// ReIGlue 1270 (spirv_specialize_texture_signs), after ShiftGlue efcbb82 (Brandon G. Neri; see
 // NOTICE): only in pixel shaders whose modification asks for it; otherwise the word loaded from
 // the system constant, as before.
 spv::Id SpirvShaderTranslator::TextureSignsWord(uint32_t fetch_constant_index,
@@ -150,7 +150,7 @@ spv::Id SpirvShaderTranslator::TextureSignsWord(uint32_t fetch_constant_index,
       spec, system_constant_word);
 }
 
-// ReIGlue 1240 (spirv_implicit_lod_2d_quad), after ShiftGlue 98e12bc (Brandon G. Neri; see
+// ReIGlue 1270 (spirv_implicit_lod_2d_quad), after ShiftGlue 98e12bc (Brandon G. Neri; see
 // NOTICE): implicit derivatives are undefined where some pixels of a quad skip the fetch, which
 // speckled foliage and signs when every 2D fetch used implicit LOD.
 // The program's labels are the targets of its jumps and calls and the ends of its loops
@@ -225,7 +225,7 @@ std::string SpirvShaderTranslator::DescribeConfiguration() const {
 }
 
 std::string SpirvShaderTranslator::SwitchConfiguration() const {
-  // ReIGlue 1240: only when on, so that the words of a start with them off (and the shader pack
+  // ReIGlue 1270: only when on, so that the words of a start with them off (and the shader pack
   // identity made from them) stay as they were.
   std::string words;
   if (features_.specialize_texture_signs)
@@ -379,7 +379,7 @@ void SpirvShaderTranslator::StartTranslation() {
   // this SDK's existing SM3 zero/NaN rules, and keep positions, depth and
   // memory exports precise. Strict Metal color shaders showed fine grids in
   // normally filtered vehicle materials on M4 Pro; the contracted path does not.
-  // ReIGlue 1240 (spirv_fast_pixel_math, after ShiftGlue 180da5b and c057fb2): plain products
+  // ReIGlue 1270 (spirv_fast_pixel_math, after ShiftGlue 180da5b and c057fb2): plain products
   // and fused multiply-adds in pixel shaders, with the same exceptions as the contraction above
   // (depth must match between passes, memory exports stay exact). The depth test that fragment
   // shader interlock does in every pixel shader keeps the contraction it has without the switch

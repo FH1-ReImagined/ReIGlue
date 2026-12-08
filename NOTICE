@@ -69,7 +69,7 @@ ShiftGlue
   checked against xenia-canary's cases: a fused vmaddfp and vnmsubfp (0416),
   vmaxfp and vminfp with its NaN, zero and denormal rules (0417), and
   vmsum3fp128 and vmsum4fp128 summed in float64 in vectors (0418).
-  The SPIR-V translator's three switches for weak GPUs (1240) port its
+  The SPIR-V translator's three switches for weak GPUs (1270) port its
   spirv_specialize_texture_signs (efcbb82: the texture signs as
   specialization constants, pipelines keyed by the bound textures' signs),
   the multiply part of its spirv_fast_pixel_math (180da5b, with the NaN check

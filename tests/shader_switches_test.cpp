@@ -1,4 +1,4 @@
-// The SPIR-V translator's switches for weak GPUs (ReIGlue 1240: spirv_specialize_texture_signs,
+// The SPIR-V translator's switches for weak GPUs (ReIGlue 1270: spirv_specialize_texture_signs,
 // spirv_fast_pixel_math, spirv_implicit_lod_2d_quad), translated from hand-written Xenos
 // microcode by the plugin's own translator sources (as rexglue-shaders does), no GPU:
 //  - all switches off: the SPIR-V, the default modifications and the configuration words are

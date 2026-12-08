@@ -37,6 +37,12 @@ add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
 target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.scene_pass COMMAND fh1_scene_pass_test)
 
+# FH1 (0691): the game's scene marks, the contract of a granted scope, F2/F3, the re-arm and the
+# feedback word, header only.
+add_executable(fh1_scene_protocol_test fh1_scene_protocol_test.cpp)
+target_include_directories(fh1_scene_protocol_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.scene_protocol COMMAND fh1_scene_protocol_test)
+
 # FH1 (0690): the scene surface's band resolves against the game's recorded tile resolves, with
 # the SDK's tiled address math (texture util and the format table it reads; lzcnt from math).
 if(MSVC)
@@ -168,7 +174,7 @@ add_executable(shader_pack_file_test shader_pack_file_test.cpp)
 target_include_directories(shader_pack_file_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME vulkan.shader_pack_file COMMAND shader_pack_file_test)
 
-# The SPIR-V translator's switches for weak GPUs (1240), on hand-written microcode: off gives
+# The SPIR-V translator's switches for weak GPUs (1270), on hand-written microcode: off gives
 # the SPIR-V and keys of before, each switch only its change. Built from the plugin's translator
 # sources, as rexglue-shaders is (the plugin exports none of them); no GPU.
 if(REXGLUE_USE_VULKAN)
