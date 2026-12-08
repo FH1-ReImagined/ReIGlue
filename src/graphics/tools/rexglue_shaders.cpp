@@ -139,6 +139,13 @@ struct Configuration {
     if (key == "implicit_cube_lod") return flag(f.implicit_cube_lod);
     if (key == "fh1_native_viewport") return flag(f.fh1_native_viewport);
     if (key == "pixel_shader_contraction") return flag(f.pixel_shader_contraction);
+    // ReIGlue 1270 (written only when on).
+    if (key == "specialize_texture_signs")
+      return flag(f.specialize_texture_signs);
+    if (key == "fast_pixel_math")
+      return flag(f.fast_pixel_math);
+    if (key == "implicit_lod_2d_quad")
+      return flag(f.implicit_lod_2d_quad);
     if (key == "native_2x_msaa_with_attachments") return flag(native_2x_msaa_with_attachments);
     if (key == "native_2x_msaa_no_attachments") return flag(native_2x_msaa_no_attachments);
     if (key == "edram_fragment_shader_interlock") return flag(edram_fragment_shader_interlock);
@@ -252,8 +259,10 @@ bool ReadPairs(const std::filesystem::path& path, std::set<std::pair<uint64_t, u
 }
 
 // The pairs the warm-up translates for a pipeline store: every vertex shader, and the pixel
-// shader where there is one.
+// shader where there is one, with the switch bits of this configuration (1270), as the
+// warm-up takes them.
 bool ReadPipelineStore(const std::filesystem::path& path, uint32_t api,
+                       uint64_t default_pixel_modification,
                        std::set<std::pair<uint64_t, uint64_t>>& out) {
   std::FILE* file = std::fopen(path.string().c_str(), "rb");
   if (!file) return false;
@@ -274,7 +283,10 @@ bool ReadPipelineStore(const std::filesystem::path& path, uint32_t api,
     if (XXH3_64bits(record.data() + 8, kRecord - 8) != description_hash) break;
     std::memcpy(q, record.data() + VulkanPipelineCache::kPipelineStoreShadersOffset, sizeof(q));
     out.emplace(q[0], q[1]);
-    if (q[2]) out.emplace(q[2], q[3]);
+    if (q[2]) {
+      out.emplace(q[2],
+                  SpirvShaderTranslator::WithDefaultSwitchBits(q[3], default_pixel_modification));
+    }
   }
   std::fclose(file);
   return true;
@@ -382,7 +394,10 @@ int TranslateCommand(int argc, char** argv) {
     }
   }
   for (const auto& p : pipeline_files) {
-    if (!ReadPipelineStore(p, config.edram_fragment_shader_interlock ? 1u : 0u, pairs)) return 2;
+    if (!ReadPipelineStore(p, config.edram_fragment_shader_interlock ? 1u : 0u,
+                           translator->GetDefaultPixelShaderModification(0), pairs)) {
+      return 2;
+    }
   }
   if (defaults) {
     for (const auto& [hash, s] : stored) {

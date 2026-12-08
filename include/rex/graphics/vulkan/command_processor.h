@@ -281,6 +281,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   // The returned reference is valid until a cache clear.
   VkDescriptorSetLayout GetTextureDescriptorSetLayout(bool is_vertex, size_t texture_count,
                                                       size_t sampler_count);
+  // ReIGlue 1270: the signs of the textures bound for the draw being issued (requested before
+  // its pipeline is configured), for the pipeline cache's specialized pipelines.
+  uint8_t GetActiveTextureSwizzledSigns(uint32_t fetch_constant_index) const;
+
   // The returned reference is valid until a cache clear.
   const VulkanPipelineCache::PipelineLayoutProvider* GetPipelineLayout(size_t texture_count_pixel,
                                                                        size_t sampler_count_pixel,

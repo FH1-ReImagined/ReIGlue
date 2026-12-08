@@ -42,6 +42,30 @@ REXCVAR_DEFINE_BOOL(spirv_pixel_shader_contraction, REX_PLATFORM_MAC, "GPU/Vulka
     "Allow fused arithmetic in Apple GPU color shaders; avoids material filtering artifacts")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+// ReIGlue 1270: three shortcuts in the translated shaders for weak GPUs, after Pinyon
+// Shift's ShiftGlue (efcbb82, 180da5b with c057fb2, 98e12bc; see NOTICE). Off by default on
+// every platform and GPU; each one is in the pixel shader modification, so its shaders and
+// pipelines are their own, and with it off nothing changes.
+REXCVAR_DEFINE_BOOL(spirv_specialize_texture_signs, false, "GPU/Vulkan",
+                    "For weak GPUs, off by default: each pipeline also gets a copy built in the "
+                    "background with the signs of the textures it draws with (unsigned, signed, "
+                    "biased or gamma) fixed when it is created, so the GPU skips a check in every "
+                    "texture read. Should not change the picture; more pipelines are built")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(spirv_fast_pixel_math, false, "GPU/Vulkan",
+                    "For weak GPUs, off by default: pixel shaders multiply plainly and may fuse "
+                    "multiply-adds; the console's rule that 0 times anything is 0 is applied only "
+                    "where a product comes out not a number. Can change the picture a little. "
+                    "Does nothing on a GPU that does not keep NaN and Inf in shaders")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(spirv_implicit_lod_2d_quad, false, "GPU/Vulkan",
+                    "For weak GPUs, off by default: 2D texture reads in pixel shaders let the GPU "
+                    "pick the mipmap level where all four pixels of a 2x2 block run the read (no "
+                    "per-pixel condition around it, and no loop, jump or call anywhere in the "
+                    "shader), instead of computing it in the shader. Can change the picture a "
+                    "little where the mipmap level changes")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex::graphics {
 
 SpirvShaderTranslator::Features::Features(bool all)
@@ -61,7 +85,10 @@ SpirvShaderTranslator::Features::Features(bool all)
       sample_rate_shading(all),
       implicit_cube_lod(false),
       fh1_native_viewport(false),
-      pixel_shader_contraction(false) {}
+      pixel_shader_contraction(false),
+      specialize_texture_signs(false),
+      fast_pixel_math(false),
+      implicit_lod_2d_quad(false) {}
 
 SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const vulkan_device)
     : max_storage_buffer_range(vulkan_device->properties().maxStorageBufferRange),
@@ -84,7 +111,10 @@ SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const 
       fh1_native_viewport(REXCVAR_GET(forza_native_width) > 0 &&
                           REXCVAR_GET(forza_native_height) > 0),
       pixel_shader_contraction(vulkan_device->properties().vendorID == 0x106B &&
-                               REXCVAR_GET(spirv_pixel_shader_contraction)) {
+                               REXCVAR_GET(spirv_pixel_shader_contraction)),
+      specialize_texture_signs(REXCVAR_GET(spirv_specialize_texture_signs)),
+      fast_pixel_math(REXCVAR_GET(spirv_fast_pixel_math)),
+      implicit_lod_2d_quad(REXCVAR_GET(spirv_implicit_lod_2d_quad)) {
   const uint32_t vulkan_api_version = vulkan_device->properties().apiVersion;
   if (vulkan_api_version >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
     spirv_version = spv::Spv_1_5;
@@ -95,6 +125,41 @@ SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const 
   } else {
     spirv_version = spv::Spv_1_0;
   }
+}
+
+// ReIGlue 1270 (spirv_specialize_texture_signs), after ShiftGlue efcbb82 (Brandon G. Neri; see
+// NOTICE): only in pixel shaders whose modification asks for it; otherwise the word loaded from
+// the system constant, as before.
+spv::Id SpirvShaderTranslator::TextureSignsWord(uint32_t fetch_constant_index,
+                                                spv::Id system_constant_word) {
+  if (!is_pixel_shader() || is_depth_only_fragment_shader_ ||
+      !GetSpirvShaderModification().pixel.texture_signs_specialized) {
+    return system_constant_word;
+  }
+  const uint32_t word = (fetch_constant_index >> 2) & (kTextureSignsWordCount - 1);
+  spv::Id& spec = spec_texture_signs_[word];
+  if (spec == spv::NoResult) {
+    spec = builder_->makeUintConstant(kTextureSignsDynamic, true);
+    builder_->addDecoration(spec, spv::DecorationSpecId,
+                            int(kSpecConstantTextureSignsFirst + word));
+  }
+  return builder_->createTriOp(
+      spv::OpSelect, type_uint_,
+      builder_->createBinOp(spv::OpINotEqual, type_bool_, spec,
+                            builder_->makeUintConstant(kTextureSignsDynamic)),
+      spec, system_constant_word);
+}
+
+// ReIGlue 1270 (spirv_implicit_lod_2d_quad), after ShiftGlue 98e12bc (Brandon G. Neri; see
+// NOTICE): implicit derivatives are undefined where some pixels of a quad skip the fetch, which
+// speckled foliage and signs when every 2D fetch used implicit LOD.
+// The program's labels are the targets of its jumps and calls and the ends of its loops
+// (ShaderTranslator), so a program with any of them anywhere keeps explicit gradients.
+bool SpirvShaderTranslator::IsInstructionQuadUniform() const {
+  return !cf_instruction_predicate_merge_ &&
+         !(cf_exec_conditional_merge_ &&
+           cf_exec_bool_constant_or_predicate_ == kCfExecBoolConstantPredicate) &&
+         current_shader().label_addresses().empty();
 }
 
 uint64_t SpirvShaderTranslator::GetDefaultVertexShaderModification(
@@ -112,6 +177,9 @@ uint64_t SpirvShaderTranslator::GetDefaultPixelShaderModification(
   Modification shader_modification;
   shader_modification.pixel.dynamic_addressable_register_count = dynamic_addressable_register_count;
   shader_modification.pixel.allow_contraction = features_.pixel_shader_contraction;
+  shader_modification.pixel.texture_signs_specialized = features_.specialize_texture_signs;
+  shader_modification.pixel.fast_math = FastPixelMathUsable();
+  shader_modification.pixel.implicit_lod_2d_quad = features_.implicit_lod_2d_quad;
   return shader_modification.value;
 }
 
@@ -153,7 +221,20 @@ std::string SpirvShaderTranslator::DescribeConfiguration() const {
       int(native_2x_msaa_with_attachments_), int(native_2x_msaa_no_attachments_),
       int(edram_fragment_shader_interlock_), draw_resolution_scale_x_, draw_resolution_scale_y_,
       raster_scale_x_, raster_scale_y_, int(REXCVAR_GET(fh1_dirt_seam_fix)),
-      Modification::kVersion) + Fh1Fm4ShadowConfiguration();
+      Modification::kVersion) + SwitchConfiguration() + Fh1Fm4ShadowConfiguration();
+}
+
+std::string SpirvShaderTranslator::SwitchConfiguration() const {
+  // ReIGlue 1270: only when on, so that the words of a start with them off (and the shader pack
+  // identity made from them) stay as they were.
+  std::string words;
+  if (features_.specialize_texture_signs)
+    words += " specialize_texture_signs=1";
+  if (FastPixelMathUsable())
+    words += " fast_pixel_math=1";
+  if (features_.implicit_lod_2d_quad)
+    words += " implicit_lod_2d_quad=1";
+  return words;
 }
 
 unsigned SpirvShaderTranslator::Fh1Fm4ShadowComponent() {
@@ -298,9 +379,20 @@ void SpirvShaderTranslator::StartTranslation() {
   // this SDK's existing SM3 zero/NaN rules, and keep positions, depth and
   // memory exports precise. Strict Metal color shaders showed fine grids in
   // normally filtered vehicle materials on M4 Pro; the contracted path does not.
-  builder_->allow_contraction = is_pixel_shader() && !is_depth_only_fragment_shader_ &&
-      GetSpirvShaderModification().pixel.allow_contraction &&
-      !current_shader().writes_depth() && !IsMemoryExportUsed();
+  // ReIGlue 1270 (spirv_fast_pixel_math, after ShiftGlue 180da5b and c057fb2): plain products
+  // and fused multiply-adds in pixel shaders, with the same exceptions as the contraction above
+  // (depth must match between passes, memory exports stay exact). The depth test that fragment
+  // shader interlock does in every pixel shader keeps the contraction it has without the switch
+  // (FSI_DepthStencilTest), for the same reason. Only where the shader keeps NaN and Inf
+  // (FastPixelMathUsable), also for a modification with the bit from elsewhere.
+  fast_pixel_math_ = is_pixel_shader() && !is_depth_only_fragment_shader_ &&
+                     FastPixelMathUsable() && GetSpirvShaderModification().pixel.fast_math &&
+                     !current_shader().writes_depth() && !IsMemoryExportUsed();
+  depth_allow_contraction_ = is_pixel_shader() && !is_depth_only_fragment_shader_ &&
+                             GetSpirvShaderModification().pixel.allow_contraction &&
+                             !current_shader().writes_depth() && !IsMemoryExportUsed();
+  builder_->allow_contraction = depth_allow_contraction_ || fast_pixel_math_;
+  std::fill(std::begin(spec_texture_signs_), std::end(spec_texture_signs_), spv::NoResult);
 
   builder_->addCapability(IsSpirvTessEvalShader() ? spv::CapabilityTessellation
                                                   : spv::CapabilityShader);

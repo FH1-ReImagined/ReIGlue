@@ -26,6 +26,9 @@ spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id ope
                                                       spv::Id operand_1_abs) {
   EnsureBuildPointAvailable();
   int num_components = builder_->getNumComponents(value);
+  if (fast_pixel_math_) {
+    return ZeroIfNan(value, num_components);
+  }
   assert_true(builder_->getNumComponents(operand_0_abs) == num_components);
   assert_true(builder_->getNumComponents(operand_1_abs) == num_components);
   return builder_->createTriOp(
@@ -36,6 +39,24 @@ spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id ope
                                                            operand_0_abs, operand_1_abs),
                             const_float_vectors_0_[num_components - 1]),
       const_float_vectors_0_[num_components - 1], value);
+}
+
+// ReIGlue 1270 (spirv_fast_pixel_math), after ShiftGlue 180da5b and its NaN check c057fb2
+// (Brandon G. Neri; see NOTICE): a NaN product stands for the 0 * Inf (or 0 * NaN) the multiply
+// rule makes 0, so it is checked after the multiply instead of testing the operands before it,
+// which leaves multiply-adds free to fuse. It differs where a nonzero operand is already NaN (0
+// too here, NaN with the rule), in the sign of a zero product (IEEE here, +0 with the rule), and
+// in a multiply-add whose product is infinite and whose addend is the opposite infinity (the
+// addend here, NaN with the rule). Plain IEEE products without even this check turned 0 * Inf
+// into NaN velocity in FH1's per-pixel velocity shader in Pinyon Shift (c057fb2), which its
+// motion blur smeared over the distant scene. A driver may drop the NaN test unless the shader
+// keeps NaN and Inf, so the switch needs SignedZeroInfNanPreserve (FastPixelMathUsable).
+spv::Id SpirvShaderTranslator::ZeroIfNan(spv::Id value, int num_components, spv::Id replacement) {
+  return builder_->createTriOp(
+      spv::OpSelect, type_float_vectors_[num_components - 1],
+      builder_->createUnaryOp(spv::OpIsNan, type_bool_vectors_[num_components - 1], value),
+      replacement != spv::NoResult ? replacement : const_float_vectors_0_[num_components - 1],
+      value);
 }
 
 void SpirvShaderTranslator::KillPixel(spv::Id condition,
@@ -192,7 +213,7 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
       uint32_t multiplicands_different =
           used_result_components &
           ~instr.vector_operands[0].GetIdenticalComponents(instr.vector_operands[1]);
-      if (multiplicands_different) {
+      if (multiplicands_different && !fast_pixel_math_) {
         // Shader Model 3: +0 or denormal * anything = +-0.
         spv::Id different_operands[2] = {multiplicands[0], multiplicands[1]};
         spv::Id different_result = result;
@@ -272,10 +293,16 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
       if (instr.vector_opcode == ucode::AluVectorOpcode::kMad) {
         // Not replacing true `0 + term` with conditional selection of the term
         // because +0 + -0 should result in +0, not -0.
-        result = builder_->createNoContractionBinOp(
-            spv::OpFAdd, result_type, result,
-            GetOperandComponents(operand_storage[2], instr.vector_operands[2],
-                                 used_result_components));
+        spv::Id addend = GetOperandComponents(operand_storage[2], instr.vector_operands[2],
+                                              used_result_components);
+        result = builder_->createNoContractionBinOp(spv::OpFAdd, result_type, result, addend);
+        if (multiplicands_different && fast_pixel_math_) {
+          // ReIGlue 1270: after the add, so that the driver can still fuse it: a NaN sum from a
+          // 0 * Inf product is the addend alone.
+          result = ZeroIfNan(result, int(used_result_component_count), addend);
+        }
+      } else if (multiplicands_different && fast_pixel_math_) {
+        result = ZeroIfNan(result, int(used_result_component_count));  // ReIGlue 1270
       }
       return result;
     }

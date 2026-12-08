@@ -173,3 +173,36 @@ add_test(NAME vulkan.driver_cache_file COMMAND driver_cache_file_test)
 add_executable(shader_pack_file_test shader_pack_file_test.cpp)
 target_include_directories(shader_pack_file_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME vulkan.shader_pack_file COMMAND shader_pack_file_test)
+
+# The SPIR-V translator's switches for weak GPUs (1270), on hand-written microcode: off gives
+# the SPIR-V and keys of before, each switch only its change. Built from the plugin's translator
+# sources, as rexglue-shaders is (the plugin exports none of them); no GPU.
+if(REXGLUE_USE_VULKAN)
+    add_executable(shader_switches_test shader_switches_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/util/draw.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_builder.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_alu.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_memexport.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_rb.cpp)
+    target_include_directories(shader_switches_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+        $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(shader_switches_test PRIVATE
+        $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS> REX_INLINE_BIT_SCANS=1)
+    target_compile_options(shader_switches_test PRIVATE -Wno-unused-variable)
+    target_link_libraries(shader_switches_test PRIVATE
+        rexruntime xxHash::xxhash Vulkan::Headers GPUOpen::VulkanMemoryAllocator
+        glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler)
+    set_target_properties(shader_switches_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+    add_test(NAME gpu.shader_switches COMMAND shader_switches_test)
+endif()

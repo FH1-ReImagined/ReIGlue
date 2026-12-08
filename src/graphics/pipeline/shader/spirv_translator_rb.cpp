@@ -1679,6 +1679,11 @@ spv::Id SpirvShaderTranslator::FSI_AddSampleOffset(spv::Id sample_0_address, uin
 
 void SpirvShaderTranslator::FSI_DepthStencilTest(spv::Id msaa_samples,
                                                  bool sample_mask_potentially_narrowed_previouly) {
+  // ReIGlue 1270: spirv_fast_pixel_math does not reach the depth math (the per-sample depth and
+  // the polygon offset), so it gives the same depth as a draw without it or without a pixel
+  // shader (the depth-only fragment shader) and the depth test stays the same between passes.
+  const bool allow_contraction = builder_->allow_contraction;
+  builder_->allow_contraction = depth_allow_contraction_;
   bool is_early = FSI_IsDepthStencilEarly();
   bool shader_writes_depth = current_shader().writes_depth();
   bool implicit_early_z_write_allowed = current_shader().implicit_early_z_write_allowed();
@@ -2282,6 +2287,7 @@ void SpirvShaderTranslator::FSI_DepthStencilTest(spv::Id msaa_samples,
           if_depth_stencil_enabled.createMergePhi(late_write_depth_stencil[i], const_uint_0_);
     }
   }
+  builder_->allow_contraction = allow_contraction;
 }
 
 std::array<spv::Id, 2> SpirvShaderTranslator::FSI_ClampAndPackColor(spv::Id color_float4,
