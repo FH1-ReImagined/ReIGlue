@@ -121,8 +121,7 @@ std::unique_ptr<Fh1SceneSurface> Fh1SceneSurface::CreateForMarks(VulkanRenderTar
   return surface;
 }
 
-Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t samples,
-                                 bool test_switch)
+Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t samples, bool test_switch)
     : cache_(cache),
       samples_(samples),
       msaa_(xenos::MsaaSamples(sp::GuestMsaa(samples))),
@@ -144,9 +143,10 @@ Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t sample
   render_pass_key_.color_0_view_format = xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
   const char* fault = std::getenv("FORZA_TEST_SCENE_SURFACE_FAULT");
   if (!sp::ParseFaultSpec(fault, fault_spec_)) {
-    REXGPU_WARN("TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={} is not f2:<n>, "
-                "f3:<n>, f3end:<n> or f3swap:<n>: no forced fault",
-                fault);
+    REXGPU_WARN(
+        "TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={} is not f2:<n>, "
+        "f3:<n>, f3end:<n> or f3swap:<n>: no forced fault",
+        fault);
   } else if (fault_spec_.every) {
     static const char* const kAt[] = {"its first draw", "its PASS_END", "the swap"};
     REXGPU_WARN(
@@ -457,8 +457,7 @@ void Fh1SceneSurface::FreeRetired(bool all) {
     return;
   }
   const uint64_t completed = cache_.command_processor_.GetCompletedSubmission();
-  const ui::vulkan::VulkanDevice* const vulkan_device =
-      cache_.command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice* const vulkan_device = cache_.command_processor_.GetVulkanDevice();
   size_t kept = 0;
   for (Retired& retired : retired_) {
     if (!all && retired.submission > completed) {
@@ -466,8 +465,8 @@ void Fh1SceneSurface::FreeRetired(bool all) {
       continue;
     }
     if (retired.framebuffer != VK_NULL_HANDLE) {
-      vulkan_device->functions().vkDestroyFramebuffer(vulkan_device->device(),
-                                                      retired.framebuffer, nullptr);
+      vulkan_device->functions().vkDestroyFramebuffer(vulkan_device->device(), retired.framebuffer,
+                                                      nullptr);
     }
     for (VulkanRenderTargetCache::RenderTarget* rt : retired.image) {
       delete static_cast<VulkanRenderTargetCache::VulkanRenderTarget*>(rt);
@@ -985,9 +984,9 @@ void Fh1SceneSurface::WalkMark(const uint32_t* words, uint32_t count) {
     }
     const uint32_t samples = sp::FlippedSamples(flip_samples_, granted_scopes_,
                                                 test_switch_ ? switch_samples_ : mark.samples);
-    const bool granted = sp::DecideGrant(mark, samples, StaticReason(), holds_.held(frame_index_),
-                                         told_capable_)
-                             .granted;
+    const bool granted =
+        sp::DecideGrant(mark, samples, StaticReason(), holds_.held(frame_index_), told_capable_)
+            .granted;
     walk_mark_scope_.Begin(mark, granted);
   } else if (count >= fh1_host::kScenePassEndWords && words[1] == fh1_host::kOpScenePassEnd) {
     walk_mark_scope_.End(words[2]);
@@ -1139,8 +1138,7 @@ void Fh1SceneSurface::Fault(sp::FaultKind kind, sp::Reason reason) {
         regs[XE_GPU_REG_RB_COLOR_MASK]);
   }
   WriteFeedback(false);
-  cache_.command_processor_.Fh1SceneRunAheadRequest(uint32_t(kind), uint32_t(reason),
-                                                    frame_index_);
+  cache_.command_processor_.Fh1SceneRunAheadRequest(uint32_t(kind), uint32_t(reason), frame_index_);
 }
 
 void Fh1SceneSurface::Problem(sp::Fault column, sp::FaultKind kind, sp::Reason reason) {
@@ -1222,8 +1220,8 @@ void Fh1SceneSurface::OnPassBegin(const sp::BeginMark& mark, bool query_open) {
   HandleClose(mark_scope_.Close());
   const uint32_t samples = sp::FlippedSamples(flip_samples_, granted_scopes_,
                                               test_switch_ ? switch_samples_ : mark.samples);
-  const sp::Grant grant = sp::DecideGrant(mark, samples, StaticReason(),
-                                          holds_.held(frame_index_), told_capable_);
+  const sp::Grant grant =
+      sp::DecideGrant(mark, samples, StaticReason(), holds_.held(frame_index_), told_capable_);
   mark_scope_.Open(mark, grant.granted);
   if (grant.granted) {
     if (samples != samples_) {
@@ -1345,17 +1343,17 @@ void Fh1SceneSurface::LogWarning(uint64_t frame, bool force) {
         "mismatches {}, holds begun {}, re-arms {}, frames held {}{}{}, image frees for a new "
         "sample count {}, feedback {:08X}",
         marks_ ? "marks" : "no marks (the pattern)", t.marks_begin, t.marks_end, t.probe_scopes,
-        t.refused_scopes, t.f2, t.f3, holds_.faults_in_hold(), t.torn, t.query_span, t.tile_order_reads, t.stock_in_scope,
-        t.empty_scopes, t.unended, t.serial_mismatch, t.holds_begun, t.rearms, t.frames_held,
-        holds_.stuck() ? ", stuck: " : "",
+        t.refused_scopes, t.f2, t.f3, holds_.faults_in_hold(), t.torn, t.query_span,
+        t.tile_order_reads, t.stock_in_scope, t.empty_scopes, t.unended, t.serial_mismatch,
+        t.holds_begun, t.rearms, t.frames_held, holds_.stuck() ? ", stuck: " : "",
         holds_.stuck() ? sp::ReasonName(holds_.stuck_reason()) : "",
         t.frees[size_t(FreeCause::kSamples)], feedback_written_);
     // The faults that began a hold or made the session stuck, by reason (Holds::faults).
     std::string by_reason;
     for (uint32_t r = 1; r < sp::kReasonCount; ++r) {
       if (const uint32_t n = holds_.faults(sp::Reason(r))) {
-        by_reason += fmt::format("{}{} {}", by_reason.empty() ? "" : ", ",
-                                 sp::ReasonName(sp::Reason(r)), n);
+        by_reason +=
+            fmt::format("{}{} {}", by_reason.empty() ? "" : ", ", sp::ReasonName(sp::Reason(r)), n);
       }
     }
     if (!by_reason.empty()) {

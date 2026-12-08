@@ -357,8 +357,8 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
     }
     // FH1 (0691): the scene marks move the scene surface's walked scope.
     End HostPacket(const uint32_t* words, uint32_t count) {
-      if (count >= 2 && (words[1] == fh1_host::kOpScenePassBegin ||
-                         words[1] == fh1_host::kOpScenePassEnd)) {
+      if (count >= 2 &&
+          (words[1] == fh1_host::kOpScenePassBegin || words[1] == fh1_host::kOpScenePassEnd)) {
         if (Fh1SceneSurface* scene = cp.render_target_cache_->fh1_scene_surface()) {
           scene->WalkMark(words, count);
           dirty = true;

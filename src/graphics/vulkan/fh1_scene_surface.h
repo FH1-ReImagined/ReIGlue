@@ -58,7 +58,7 @@ class Fh1SceneSurface {
   static std::unique_ptr<Fh1SceneSurface> CreateFromEnvironment(VulkanRenderTargetCache& cache);
   // 0691: for the game's marks; nullptr with the static cause when the cache cannot take it.
   static std::unique_ptr<Fh1SceneSurface> CreateForMarks(VulkanRenderTargetCache& cache,
-                                                        fh1_scene_pass::Reason& reason_out);
+                                                         fh1_scene_pass::Reason& reason_out);
   // `test_switch`: made by FORZA_TEST_SCENE_SURFACE (its samples win over the marks').
   Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t samples, bool test_switch);
   ~Fh1SceneSurface();
@@ -111,9 +111,9 @@ class Fh1SceneSurface {
   bool PredictRenderPassKey(RenderPassKey& key_out) const;
 
   // Frees the image and its framebuffer (the cache frees its render passes and framebuffers). The
-  // trim, the cache clear and the shutdown come with the queue idle: the image, and the images of an
-  // earlier sample count still waiting, are destroyed at once. kSamples (in the middle of a frame)
-  // only detaches the image: it waits in retired_ for the submissions that may use it.
+  // trim, the cache clear and the shutdown come with the queue idle: the image, and the images of
+  // an earlier sample count still waiting, are destroyed at once. kSamples (in the middle of a
+  // frame) only detaches the image: it waits in retired_ for the submissions that may use it.
   void Release(fh1_scene_pass::FreeCause cause);
 
   // The frame's end; `refuse_next` (the scene/HUD split, VR stereo) keeps the next frame stock
@@ -216,8 +216,8 @@ class Fh1SceneSurface {
   bool marks_ = false;
   fh1_scene_pass::MarkedScope mark_scope_;
   fh1_scene_pass::FaultSpec fault_spec_;
-  bool late_f3_ = false;          // a forced F3 owed at this scope's PASS_END or the swap
-  uint32_t flip_samples_ = 0;     // FORZA_TEST_SCENE_SURFACE_FLIP_SAMPLES
+  bool late_f3_ = false;       // a forced F3 owed at this scope's PASS_END or the swap
+  uint32_t flip_samples_ = 0;  // FORZA_TEST_SCENE_SURFACE_FLIP_SAMPLES
   uint32_t retired_logs_ = 0;
   fh1_scene_pass::Holds holds_;
   uint64_t granted_scopes_ = 0;

@@ -67,16 +67,16 @@ DrawFields NoTarget() {
 
 BeginMark Mark(uint32_t serial, bool surface, uint32_t drawn = 2, uint32_t samples = 4) {
   uint32_t w[h::kScenePassBeginWords] = {h::kMagic,
-                                          h::kOpScenePassBegin,
-                                          serial,
-                                          h::kScenePassKindScene,
-                                          surface ? h::kScenePassSurface : h::kScenePassProbe,
-                                          0,
-                                          drawn,
-                                          surface ? samples : 0,
-                                          1280,
-                                          720,
-                                          0x40001000u};
+                                         h::kOpScenePassBegin,
+                                         serial,
+                                         h::kScenePassKindScene,
+                                         surface ? h::kScenePassSurface : h::kScenePassProbe,
+                                         0,
+                                         drawn,
+                                         surface ? samples : 0,
+                                         1280,
+                                         720,
+                                         0x40001000u};
   BeginMark m;
   bool ok = ParseBegin(w, h::kScenePassBeginWords, m);
   assert(ok);
@@ -475,7 +475,8 @@ void TestHolds() {
   // A hold of one frame's length re-arms at its end.
   Holds one;
   one.Fault(Reason::kF3Overlap, 5);
-  for (uint64_t frame = 5; frame < 304; ++frame) assert(!one.OnFrameEnd(frame));
+  for (uint64_t frame = 5; frame < 304; ++frame)
+    assert(!one.OnFrameEnd(frame));
   assert(one.OnFrameEnd(304) && !one.held(305) && one.frames_held() == 300);
 }
 
@@ -489,7 +490,8 @@ void TestSession() {
   for (; frame < 1000; ++frame) {
     const BeginMark m = Mark(uint32_t(frame), true);
     const Grant g = DecideGrant(m, 4, Reason::kNone, holds.held(frame), told_capable);
-    if (g.fault != FaultKind::kNone) ++faults;
+    if (g.fault != FaultKind::kNone)
+      ++faults;
     s.Begin(m, g.granted);
     if (g.granted) {
       ++granted;
@@ -566,7 +568,8 @@ void TestReaders() {
 
 void TestRunAhead() {
   uint64_t history[kSwapHistory] = {};
-  for (uint64_t s = 1; s <= 10; ++s) history[s % kSwapHistory] = s * 1000;
+  for (uint64_t s = 1; s <= 10; ++s)
+    history[s % kSwapHistory] = s * 1000;
   uint32_t n = 0;
   assert(CountSwapsUpTo(history, 4, 10, 6500, n) && n == 3);  // 4000, 5000, 6000
   assert(CountSwapsUpTo(history, 4, 10, 6000, n) && n == 3);  // a swap ending at the position

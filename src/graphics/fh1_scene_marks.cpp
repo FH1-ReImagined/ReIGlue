@@ -51,7 +51,9 @@ void CommandProcessor::Fh1ScenePassMark(const uint32_t* words, uint32_t count) {
   (void)count;
 }
 
-void CommandProcessor::Fh1SceneLedgerSegment(uint32_t label) { (void)label; }
+void CommandProcessor::Fh1SceneLedgerSegment(uint32_t label) {
+  (void)label;
+}
 
 bool CommandProcessor::Fh1SceneCountSwapsAhead(uint32_t ring_dwords, uint32_t& swaps_out) {
   (void)ring_dwords;
@@ -136,9 +138,8 @@ void CommandProcessor::Fh1SceneDecoderSwap() {
   uint32_t decoded = 0, walked = 0;
   bool known = sp::CountSwapsUpTo(history, ra.req_dec + 1, swap, ra.req_write, decoded);
   if (known && position < ra.req_write) {
-    known = Fh1SceneCountSwapsAhead(uint32_t(std::min<uint64_t>(ra.req_write - position,
-                                                                ring_dwords)),
-                                    walked);
+    known = Fh1SceneCountSwapsAhead(
+        uint32_t(std::min<uint64_t>(ra.req_write - position, ring_dwords)), walked);
   }
   const uint64_t ahead_decoded = ra.req_dec - ra.req_rec;
   if (!known) {

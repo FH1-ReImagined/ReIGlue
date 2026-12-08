@@ -108,9 +108,9 @@ namespace pm4 {
 constexpr uint32_t kDrawIndx = 0x22, kDrawIndx2 = 0x36, kImLoad = 0x27, kImLoadImmediate = 0x2B,
                    kSetConstant = 0x2D, kSetConstant2 = 0x55, kSetShaderConstants = 0x56,
                    kLoadAluConstant = 0x2F, kIndirectBuffer = 0x3F, kIndirectBufferPfd = 0x37,
-                   kWaitRegMem = 0x3C, kXeSwap = 0x64, kSetBinMaskLo = 0x60,
-                   kSetBinMaskHi = 0x61, kSetBinSelectLo = 0x62, kSetBinSelectHi = 0x63,
-                   kSetBinMask = 0x50, kSetBinSelect = 0x51, kNop = 0x10;
+                   kWaitRegMem = 0x3C, kXeSwap = 0x64, kSetBinMaskLo = 0x60, kSetBinMaskHi = 0x61,
+                   kSetBinSelectLo = 0x62, kSetBinSelectHi = 0x63, kSetBinMask = 0x50,
+                   kSetBinSelect = 0x51, kNop = 0x10;
 }  // namespace pm4
 
 inline uint32_t Swap32(uint32_t v) {
@@ -327,12 +327,15 @@ class Walker {
         if (end != End::kQueueEnd) return end;
       } break;
       case pm4::kNop: {
-        if (n < 2 || arg(0) != kHostPacketMagic) break;
+        if (n < 2 || arg(0) != kHostPacketMagic)
+          break;
         uint32_t words[kHostPacketWords];
         const uint32_t count = n < kHostPacketWords ? n : kHostPacketWords;
-        for (uint32_t k = 0; k < count; ++k) words[k] = arg(k);
+        for (uint32_t k = 0; k < count; ++k)
+          words[k] = arg(k);
         End end = hooks_.HostPacket(words, count);
-        if (end != End::kQueueEnd) return end;
+        if (end != End::kQueueEnd)
+          return end;
       } break;
       case pm4::kSetBinMaskLo:
         if (n >= 1) bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | arg(0);

@@ -425,7 +425,8 @@ inline const char* FreeCauseColumn(FreeCause cause) {
   switch (cause) {
     case FreeCause::kTrim: return "ss_free_trim";
     case FreeCause::kClearCache: return "ss_free_clear_cache";
-    case FreeCause::kSamples: return "ss_free_samples";
+    case FreeCause::kSamples:
+      return "ss_free_samples";
     default: return "ss_free_shutdown";
   }
 }
@@ -497,18 +498,18 @@ struct Counters {
   uint64_t frees[size_t(FreeCause::kCount)] = {};
   uint64_t perturbed = 0;
   // 0691 (the marks, the forced faults and the re-arm).
-  uint64_t marks_begin = 0;     // PASS_BEGIN handled
-  uint64_t marks_end = 0;       // PASS_END handled
-  uint64_t probe_scopes = 0;    // scenes the game did not lower (kScenePassProbe)
-  uint64_t refused_scopes = 0;  // lowered scenes refused while the capability bit was clear
-  uint64_t f2 = 0, f3 = 0;      // faults (also counted by kind in `faults` where one fits)
-  uint64_t torn = 0;            // scopes whose first draw is the other stream's
-  uint64_t query_span = 0;      // an occlusion query open at a PASS_BEGIN or PASS_END
+  uint64_t marks_begin = 0;       // PASS_BEGIN handled
+  uint64_t marks_end = 0;         // PASS_END handled
+  uint64_t probe_scopes = 0;      // scenes the game did not lower (kScenePassProbe)
+  uint64_t refused_scopes = 0;    // lowered scenes refused while the capability bit was clear
+  uint64_t f2 = 0, f3 = 0;        // faults (also counted by kind in `faults` where one fits)
+  uint64_t torn = 0;              // scopes whose first draw is the other stream's
+  uint64_t query_span = 0;        // an occlusion query open at a PASS_BEGIN or PASS_END
   uint64_t tile_order_reads = 0;  // routed draws of a WorldRender/WorldDepth reader with b133 set
-  uint64_t stock_in_scope = 0;  // draws of another binding in an active scope, outside its EDRAM
-  uint64_t empty_scopes = 0;    // granted scopes ended without a draw
-  uint64_t unended = 0;         // probe or refused scopes still open at the swap or a new begin
-  uint64_t serial_mismatch = 0; // a PASS_END whose serial is not the open scope's, or none open
+  uint64_t stock_in_scope = 0;    // draws of another binding in an active scope, outside its EDRAM
+  uint64_t empty_scopes = 0;      // granted scopes ended without a draw
+  uint64_t unended = 0;           // probe or refused scopes still open at the swap or a new begin
+  uint64_t serial_mismatch = 0;   // a PASS_END whose serial is not the open scope's, or none open
   uint64_t holds_begun = 0, rearms = 0, frames_held = 0;
   uint64_t new_image_clears = 0;  // a new image cleared at its first routed draw
 
@@ -559,7 +560,6 @@ struct Counters {
   }
 };
 
-
 // ---------------------------------------------------------------------------------------------
 // 0691: the game's marks, the contract of a granted scope, its faults, the re-arm and the
 // feedback word (fh1_host_packet.h kOpScenePassBegin, kOpScenePassEnd, kFeedback*).
@@ -582,9 +582,9 @@ enum class Reason : uint8_t {
   kStaticMark = 6,     // the mark asks for another kind, scenario drawn or size
   kF2Image = 16,       // the image could not be made
   kF2FirstDraw = 17,   // the first draw is not the clear view
-  kF2Layout = 18,      // the first draw binds the scene's colour in another layout (2x, tiles, split)
-  kF2Forced = 19,      // FORZA_TEST_SCENE_SURFACE_FAULT=f2:<n>
-  kF3Overlap = 32,     // another binding inside the scene's EDRAM in an active scope
+  kF2Layout = 18,   // the first draw binds the scene's colour in another layout (2x, tiles, split)
+  kF2Forced = 19,   // FORZA_TEST_SCENE_SURFACE_FAULT=f2:<n>
+  kF3Overlap = 32,  // another binding inside the scene's EDRAM in an active scope
   kF3ExtraTargets = 33,       // a routed draw writes colour targets 1-3
   kF3NotAtOrigin = 34,        // a scene resolve not of the whole surface
   kF3ResolvedDraw = 35,       // a draw to the scene's surface after its clearing colour resolve
@@ -600,26 +600,46 @@ enum class FaultKind : uint8_t { kNone, kF2, kF3 };
 
 inline const char* ReasonName(Reason reason) {
   switch (reason) {
-    case Reason::kNone: return "none";
-    case Reason::kStaticPath: return "not the host render target path";
-    case Reason::kStaticScale: return "render scale not 1";
-    case Reason::kStaticSplit: return "the scene/HUD split";
-    case Reason::kStaticVr: return "VR stereo";
-    case Reason::kStaticSamples: return "samples not 2 or 4";
-    case Reason::kStaticMark: return "the mark asks for another scene";
-    case Reason::kF2Image: return "F2 image not made";
-    case Reason::kF2FirstDraw: return "F2 first draw not the clear view";
-    case Reason::kF2Layout: return "F2 first draw in another layout";
-    case Reason::kF2Forced: return "F2 forced";
-    case Reason::kF3Overlap: return "F3 other binding in the scene's EDRAM";
-    case Reason::kF3ExtraTargets: return "F3 colour targets 1-3 written";
-    case Reason::kF3NotAtOrigin: return "F3 resolve not at the origin";
-    case Reason::kF3ResolvedDraw: return "F3 signature draw in Resolved";
-    case Reason::kF3NoClearingResolve: return "F3 PASS_END before the clearing colour resolve";
-    case Reason::kF3NoPassEnd: return "F3 no PASS_END before the swap";
-    case Reason::kF3Ledger: return "F3 pass ledger disagrees";
-    case Reason::kF3HandOff: return "F3 hand-off target not made";
-    case Reason::kF3Forced: return "F3 forced";
+    case Reason::kNone:
+      return "none";
+    case Reason::kStaticPath:
+      return "not the host render target path";
+    case Reason::kStaticScale:
+      return "render scale not 1";
+    case Reason::kStaticSplit:
+      return "the scene/HUD split";
+    case Reason::kStaticVr:
+      return "VR stereo";
+    case Reason::kStaticSamples:
+      return "samples not 2 or 4";
+    case Reason::kStaticMark:
+      return "the mark asks for another scene";
+    case Reason::kF2Image:
+      return "F2 image not made";
+    case Reason::kF2FirstDraw:
+      return "F2 first draw not the clear view";
+    case Reason::kF2Layout:
+      return "F2 first draw in another layout";
+    case Reason::kF2Forced:
+      return "F2 forced";
+    case Reason::kF3Overlap:
+      return "F3 other binding in the scene's EDRAM";
+    case Reason::kF3ExtraTargets:
+      return "F3 colour targets 1-3 written";
+    case Reason::kF3NotAtOrigin:
+      return "F3 resolve not at the origin";
+    case Reason::kF3ResolvedDraw:
+      return "F3 signature draw in Resolved";
+    case Reason::kF3NoClearingResolve:
+      return "F3 PASS_END before the clearing colour resolve";
+    case Reason::kF3NoPassEnd:
+      return "F3 no PASS_END before the swap";
+    case Reason::kF3Ledger:
+      return "F3 pass ledger disagrees";
+    case Reason::kF3HandOff:
+      return "F3 hand-off target not made";
+    case Reason::kF3Forced:
+      return "F3 forced";
   }
   return "?";
 }
@@ -629,13 +649,20 @@ inline const char* ReasonName(Reason reason) {
 inline Fault FaultColumnOf(Reason reason) {
   switch (reason) {
     case Reason::kF2Image:
-    case Reason::kF3HandOff: return Fault::kImage;
-    case Reason::kF3Overlap: return Fault::kNotRouted;
-    case Reason::kF3ExtraTargets: return Fault::kExtraColorTargets;
-    case Reason::kF3NotAtOrigin: return Fault::kNotAtOrigin;
-    case Reason::kF3ResolvedDraw: return Fault::kResolvedSignatureDraw;
-    case Reason::kF3NoPassEnd: return Fault::kAtSwap;
-    default: return Fault::kNone;
+    case Reason::kF3HandOff:
+      return Fault::kImage;
+    case Reason::kF3Overlap:
+      return Fault::kNotRouted;
+    case Reason::kF3ExtraTargets:
+      return Fault::kExtraColorTargets;
+    case Reason::kF3NotAtOrigin:
+      return Fault::kNotAtOrigin;
+    case Reason::kF3ResolvedDraw:
+      return Fault::kResolvedSignatureDraw;
+    case Reason::kF3NoPassEnd:
+      return Fault::kAtSwap;
+    default:
+      return Fault::kNone;
   }
 }
 
@@ -712,9 +739,10 @@ inline Grant DecideGrant(const BeginMark& m, uint32_t samples, Reason static_rea
 // The re-arm: an F2 or F3 starts a hold of the capability bit, 300 frames for the first fault of
 // its reason in the session, doubled each time that reason repeats (300, 600, 1200); the 4th fault
 // of one reason keeps the bit clear for the rest of the session. Holds never overlap: a fault
-// while the bit is already clear (a hold active, or stuck) begins no hold and is no repeat: one bad scope can fault at many draws, and the frames the game latched before it
-// could read the bit are not new faults. `frame` counts the frames the backend has ended (the
-// swaps), so the frame being recorded is `frame`.
+// while the bit is already clear (a hold active, or stuck) begins no hold and is no repeat: one bad
+// scope can fault at many draws, and the frames the game latched before it could read the bit are
+// not new faults. `frame` counts the frames the backend has ended (the swaps), so the frame being
+// recorded is `frame`.
 class Holds {
  public:
   static constexpr uint32_t kFrames = 300;
@@ -799,8 +827,7 @@ inline bool IsTiledLayout(const DrawFields& f) {
 // A torn frame: the scope's first draw is the other stream's (the mark says one-pass but the
 // tiles draw, or tiled but the one-pass clear view opens it).
 inline bool IsTorn(uint32_t scenario_drawn, const DrawFields& f) {
-  return (scenario_drawn == 2 && IsTiledLayout(f)) ||
-         (scenario_drawn == 0 && IsClearViewDraw(f));
+  return (scenario_drawn == 2 && IsTiledLayout(f)) || (scenario_drawn == 0 && IsClearViewDraw(f));
 }
 
 // The scene's EDRAM: colour tiles [0, 720), depth [720, 1440) (1280x720 at 1x, 32 bpp). A binding

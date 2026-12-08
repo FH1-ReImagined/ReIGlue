@@ -1,8 +1,8 @@
-// FH1 host packets (patch 0610; ops 0x40-0x41: 0691): a type-3 NOP whose first payload word is kMagic ("FH1N"),
-// written into the guest's command buffer by a game hook. The command processor hands it to
-// CommandProcessor::Fh1HostPacket in stream order (on the recorder when the command processor is
-// split), so what it carries is seen with the register file exactly as the guest's packets
-// before it left it. Any other NOP is skipped as before.
+// FH1 host packets (patch 0610; ops 0x40-0x41: 0691): a type-3 NOP whose first payload word is
+// kMagic ("FH1N"), written into the guest's command buffer by a game hook. The command processor
+// hands it to CommandProcessor::Fh1HostPacket in stream order (on the recorder when the command
+// processor is split), so what it carries is seen with the register file exactly as the guest's
+// packets before it left it. Any other NOP is skipped as before.
 //
 // The FH1 native renderer's milestone M2 ("shadow mode", FH1 docs/native-renderer.md) uses them
 // to send the command processor the draw records its host device layer builds from the D3D
