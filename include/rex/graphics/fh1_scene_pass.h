@@ -710,15 +710,23 @@ inline Grant DecideGrant(const BeginMark& m, uint32_t samples, Reason static_rea
 // The re-arm: an F2 or F3 starts a hold of the capability bit, 300 frames for the first fault of
 // its reason in the session, doubled each time that reason repeats (300, 600, 1200); the 4th fault
 // of one reason keeps the bit clear for the rest of the session. Overlapping holds end at the
-// latest end. `frame` counts the frames the backend has ended (the swaps), so the frame being
-// recorded is `frame`.
+// latest end. A fault while the bit is already clear (a hold active, or stuck) begins no hold and
+// is no repeat: one bad scope can fault at many draws, and the frames the game latched before it
+// could read the bit are not new faults. `frame` counts the frames the backend has ended (the
+// swaps), so the frame being recorded is `frame`.
 class Holds {
  public:
   static constexpr uint32_t kFrames = 300;
   static constexpr uint32_t kStickAt = 4;
+  static constexpr uint32_t kInHold = UINT32_MAX;
 
-  // Returns the hold's length in frames, 0 when the reason is stuck from now on.
+  // Returns the hold's length in frames, 0 when the reason is stuck from now on, kInHold when the
+  // bit was already clear (counted in faults_in_hold only).
   uint32_t Fault(Reason reason, uint64_t frame) {
+    if (held(frame)) {
+      ++faults_in_hold_;
+      return kInHold;
+    }
     uint32_t& n = faults_[uint32_t(reason) % kReasonCount];
     if (n < 0xFFFFu) {
       ++n;
@@ -751,6 +759,7 @@ class Holds {
   }
   uint32_t faults(Reason reason) const { return faults_[uint32_t(reason) % kReasonCount]; }
   uint64_t holds_begun() const { return holds_begun_; }
+  uint64_t faults_in_hold() const { return faults_in_hold_; }
   uint64_t rearms() const { return rearms_; }
   uint64_t frames_held() const { return frames_held_; }
   // Frame `frame` ended: counted when it was held. Returns true when the hold ends with it (the
@@ -780,7 +789,7 @@ class Holds {
   Reason hold_reason_ = Reason::kNone;
   bool stuck_ = false, newly_stuck_ = false;
   Reason stuck_reason_ = Reason::kNone;
-  uint64_t holds_begun_ = 0, rearms_ = 0, frames_held_ = 0;
+  uint64_t holds_begun_ = 0, rearms_ = 0, frames_held_ = 0, faults_in_hold_ = 0;
 };
 
 // The other stream's first draw: the tiled scene's layout (pitch 1280 at 4x, depth at tile 1024).
@@ -945,11 +954,13 @@ class MarkedScope {
   // The frame's end.
   MarkClose OnSwap() { return Close(); }
 
-  // A pass ledger segment end (fh1_host_packet.h PassLabel), when the ledger is on: a segment of
-  // presentation pass 5 (the one-pass scene) outside every open scope, or of pass 3 or 4 (tiles)
-  // inside a granted one, is an F3.
+  // A pass ledger segment end (fh1_host_packet.h PassLabel), when the ledger is on: the named
+  // segment of presentation pass 5 (the one-pass scene's draws up to its first resolve) outside
+  // every open scope, or of pass 3 or 4 (tiles) inside a granted one, is an F3. The segments after
+  // a named one keep its pass in their label with a count (`+1`, `+2`: the scene's second resolve,
+  // the post chain, ...) and are not checked.
   Reason OnLedgerSegmentEnd(uint32_t label) const {
-    if ((label >> 24) != fh1_host::kPassKindPresentation) {
+    if ((label >> 24) != fh1_host::kPassKindPresentation || (label & 0xFF) != 0) {
       return Reason::kNone;
     }
     const uint32_t pass = (label >> 16) & 0xFF;

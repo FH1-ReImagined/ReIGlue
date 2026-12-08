@@ -148,7 +148,7 @@ Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t sample
                 fault);
   } else if (fault_spec_.every) {
     REXGPU_WARN(
-        "TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={}: every {}th granted scene gets "
+        "TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={}: one granted scene in {} gets "
         "an {} at its first draw (holds, re-arm and the run-ahead measure; never for play)",
         fault, fault_spec_.every, fault_spec_.kind == sp::FaultKind::kF2 ? "F2" : "F3");
   }
@@ -407,6 +407,11 @@ void Fh1SceneSurface::DestroyImage() {
 }
 
 void Fh1SceneSurface::Release(sp::FreeCause cause) {
+  if (cause == sp::FreeCause::kShutdown) {
+    total_.Add(frame_);  // 0691: the session's last line (the frame not ended is in it)
+    frame_ = sp::Counters();
+    LogWarning(frame_index_, true);
+  }
   if (!image_[0] && !image_[1] && framebuffer_.framebuffer == VK_NULL_HANDLE) {
     return;
   }
@@ -922,15 +927,15 @@ void Fh1SceneSurface::Swap(uint64_t frame, bool refuse_next) {
     if (reason_logs_ < 16) {
       ++reason_logs_;
       REXGPU_INFO("Scene surface: the hold ended with frame {}: capable again ({} re-arms)",
-                  frame_index_, holds_.rearms());
+                  frame_index_ + 1, holds_.rearms());
     }
   }
   frame_.frames_held += holds_.frames_held() - held_before;
   ++frame_index_;
   if (holds_.TakeNewlyStuck()) {
     REXGPU_WARN(
-        "Scene surface: the {}th fault of one reason ({}): the scene stays off the image for the "
-        "rest of the session (a bug to report)",
+        "Scene surface: fault {} of one reason ({}): the scene stays off the image for the rest "
+        "of the session (a bug to report)",
         sp::Holds::kStickAt, sp::ReasonName(holds_.stuck_reason()));
   }
   WriteFeedback(false);
@@ -1015,6 +1020,10 @@ void Fh1SceneSurface::Fault(sp::FaultKind kind, sp::Reason reason) {
   }
   last_reason_ = reason;
   const uint32_t hold = holds_.Fault(reason, frame_index_);
+  if (hold == sp::Holds::kInHold) {
+    // The bit was already clear: no new hold, no repeat, no run-ahead measure.
+    return;
+  }
   if (hold) {
     ++frame_.holds_begun;
   }
@@ -1022,7 +1031,7 @@ void Fh1SceneSurface::Fault(sp::FaultKind kind, sp::Reason reason) {
     ++reason_logs_;
     const RegisterFile& regs = cache_.register_file();
     REXGPU_WARN(
-        "Scene surface: {} in frame {} ({}; the {}th of this reason; RB_SURFACE_INFO {:08X}, "
+        "Scene surface: {} in frame {} ({}; fault {} of this reason; RB_SURFACE_INFO {:08X}, "
         "RB_COLOR_INFO {:08X}, RB_DEPTH_INFO {:08X}, RB_DEPTHCONTROL {:08X}, RB_COLOR_MASK {:08X})",
         sp::ReasonName(reason), frame_index_ + 1,
         hold ? "a hold of " + std::to_string(hold) + " frames" : std::string("off for the session"),
@@ -1219,12 +1228,13 @@ void Fh1SceneSurface::LogWarning(uint64_t frame, bool force) {
   std::string protocol;
   if (marks_ || fault_spec_.every) {
     protocol = fmt::format(
-        "; {}: begin {}, end {}, probe scopes {}, refused scopes {}, F2 {}, F3 {}, torn {}, query "
+        "; {}: begin {}, end {}, probe scopes {}, refused scopes {}, F2 {}, F3 {} ({} while held), "
+        "torn {}, query "
         "span {}, tile-order reads {}, stock in a scope {}, empty scopes {}, unended {}, serial "
         "mismatches {}, holds begun {}, re-arms {}, frames held {}{}{}, image frees for a new "
         "sample count {}, feedback {:08X}",
         marks_ ? "marks" : "no marks (the pattern)", t.marks_begin, t.marks_end, t.probe_scopes,
-        t.refused_scopes, t.f2, t.f3, t.torn, t.query_span, t.tile_order_reads, t.stock_in_scope,
+        t.refused_scopes, t.f2, t.f3, holds_.faults_in_hold(), t.torn, t.query_span, t.tile_order_reads, t.stock_in_scope,
         t.empty_scopes, t.unended, t.serial_mismatch, t.holds_begun, t.rearms, t.frames_held,
         holds_.stuck() ? ", stuck: " : "",
         holds_.stuck() ? sp::ReasonName(holds_.stuck_reason()) : "",

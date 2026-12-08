@@ -340,10 +340,12 @@ void TestLedger() {
   using h::PassLabel;
   const uint32_t p5 = PassLabel(h::kPassKindPresentation, 5, 0, 0);
   const uint32_t p4 = PassLabel(h::kPassKindPresentation, 4, 1, 0);
-  const uint32_t p3 = PassLabel(h::kPassKindPresentation, 3, 0, 2);
+  const uint32_t p3 = PassLabel(h::kPassKindPresentation, 3, 2, 0);
   const uint32_t cars5 = PassLabel(h::kPassKindCars, 5, 0, 0);
   MarkedScope s;
   assert(s.OnLedgerSegmentEnd(p5) == Reason::kF3Ledger);
+  // The segments after a named one (the post chain's after the scene) keep its pass: not checked.
+  assert(s.OnLedgerSegmentEnd(PassLabel(h::kPassKindPresentation, 5, 0, 7)) == Reason::kNone);
   assert(s.OnLedgerSegmentEnd(p4) == Reason::kNone);
   assert(s.OnLedgerSegmentEnd(cars5) == Reason::kNone);
   s.Begin(Mark(1, false, 0), false);  // a tiled probe: passes 3-5 fine
@@ -353,6 +355,7 @@ void TestLedger() {
   s.Begin(Mark(2, true), true);
   assert(s.OnLedgerSegmentEnd(p5) == Reason::kNone);
   assert(s.OnLedgerSegmentEnd(p4) == Reason::kF3Ledger);
+  assert(s.OnLedgerSegmentEnd(PassLabel(h::kPassKindPresentation, 4, 1, 3)) == Reason::kNone);
   assert(s.OnLedgerSegmentEnd(p3) == Reason::kF3Ledger);
   s.OnDraw(ClearView());
   s.OnClearingColorResolve();
@@ -377,18 +380,24 @@ void TestHolds() {
   // Doubled for the same reason, 600 then 1200.
   assert(holds.Fault(Reason::kF2Forced, 1000) == 600);
   assert(holds.held(1599) && !holds.held(1600));
+  // A fault while held (the same scope's later draws, the frames latched before the game could
+  // read the bit) is no repeat and begins no hold.
+  assert(holds.Fault(Reason::kF2Forced, 1599) == Holds::kInHold);
+  assert(holds.Fault(Reason::kF3Overlap, 1100) == Holds::kInHold);
+  assert(holds.faults(Reason::kF2Forced) == 2 && holds.faults(Reason::kF3Overlap) == 0);
+  assert(holds.faults_in_hold() == 2);
   assert(holds.Fault(Reason::kF2Forced, 1700) == 1200);
-  // Another reason starts at 300 and does not shorten the longer hold.
-  assert(holds.Fault(Reason::kF3Forced, 1701) == 300);
   assert(holds.held(2899) && !holds.held(2900) && holds.hold_reason() == Reason::kF2Forced);
+  // Another reason, once the bit is set again, starts at 300.
+  assert(holds.Fault(Reason::kF3Forced, 2900) == 300);
   assert(holds.faults(Reason::kF2Forced) == 3 && holds.faults(Reason::kF3Forced) == 1);
   assert(holds.holds_begun() == 4);
   // The 4th fault of one reason: stuck for the session, reported once.
   assert(!holds.stuck());
-  assert(holds.Fault(Reason::kF2Forced, 3000) == 0);
+  assert(holds.Fault(Reason::kF2Forced, 3200) == 0);
   assert(holds.stuck() && holds.held(1000000) && holds.stuck_reason() == Reason::kF2Forced);
   assert(holds.TakeNewlyStuck() && !holds.TakeNewlyStuck());
-  assert(holds.Fault(Reason::kF2Forced, 3001) == 0 && !holds.TakeNewlyStuck());
+  assert(holds.Fault(Reason::kF2Forced, 3201) == Holds::kInHold && !holds.TakeNewlyStuck());
   const uint64_t held_before = holds.frames_held();
   assert(!holds.OnFrameEnd(3001) && holds.frames_held() == held_before + 1);
   assert(holds.holds_begun() == 4);
@@ -476,6 +485,7 @@ void TestRunAhead() {
   for (uint64_t s = 1; s <= 10; ++s) history[s % kSwapHistory] = s * 1000;
   uint32_t n = 0;
   assert(CountSwapsUpTo(history, 4, 10, 6500, n) && n == 3);  // 4000, 5000, 6000
+  assert(CountSwapsUpTo(history, 4, 10, 6000, n) && n == 3);  // a swap ending at the position
   assert(CountSwapsUpTo(history, 4, 10, 100000, n) && n == 7);
   assert(CountSwapsUpTo(history, 4, 10, 3999, n) && n == 0);
   assert(CountSwapsUpTo(history, 5, 4, 100000, n) && n == 0);  // none decoded since
