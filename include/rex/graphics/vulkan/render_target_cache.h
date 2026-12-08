@@ -20,6 +20,8 @@
 
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/render_target/cache.h>
+#include <rex/graphics/vulkan/background_pipeline_builder.h>
+#include <rex/graphics/vulkan/resolve_specialization.h>
 #include <rex/graphics/vulkan/shared_memory.h>
 #include <rex/graphics/vulkan/texture_cache.h>
 #include <rex/graphics/xenos.h>
@@ -370,6 +372,34 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       kResolveCopyShaders[size_t(draw_util::ResolveCopyShaderIndex::kCount)];
   std::array<VkPipeline, size_t(draw_util::ResolveCopyShaderIndex::kCount)>
       resolve_copy_pipelines_{};
+
+  // ReIGlue 1280 (resolve_specialized_pipelines, off by default): resolve copy pipelines
+  // specialized for one kind of resolve, built in the background
+  // (rex/graphics/vulkan/resolve_specialization.h). Null when the switch is off.
+  using ResolveSpecializedPipelines =
+      BackgroundPipelineBuilder<resolve_specialization::Key, VkPipeline,
+                                resolve_specialization::Key::Hasher>;
+  std::unique_ptr<ResolveSpecializedPipelines> resolve_specialized_pipelines_;
+  // The rewritten shader modules, per copy shader (made and used on the builder's thread, null
+  // if the rewrite failed), and the counts of dispatches with a specialized pipeline, with a
+  // generic fast one (not built yet) and with a full one (never specialized).
+  std::array<VkShaderModule, size_t(draw_util::ResolveCopyShaderIndex::kCount)>
+      resolve_specialized_modules_{};
+  std::array<bool, size_t(draw_util::ResolveCopyShaderIndex::kCount)>
+      resolve_specialized_rewritten_{};
+  uint64_t resolve_specialized_dispatches_ = 0;
+  uint64_t resolve_generic_dispatches_ = 0;
+  uint64_t resolve_full_dispatches_ = 0;
+  uint64_t resolve_specialized_logged_built_ = 0;
+  // The pipeline for a resolve copy dispatch: the specialized one if built, else the generic.
+  VkPipeline GetResolveCopyPipeline(draw_util::ResolveCopyShaderIndex copy_shader,
+                                    const draw_util::ResolveCopyShaderConstants& constants);
+  // On the builder's thread.
+  VkPipeline BuildResolveSpecializedPipeline(const resolve_specialization::Key& key);
+  void ShutdownResolveSpecializedPipelines();
+  // ReIGlue 1280 (resolve_into_current_textures, resolve_partial_into_outdated_textures).
+  void BeginResolveIntoTextures(const draw_util::ResolveInfo& copy_info,
+                                VulkanTextureCache& texture_cache);
 
   // On the fragment shader interlock path, the render pass key is used purely
   // for passing parameters to pipeline setup - there's always only one render

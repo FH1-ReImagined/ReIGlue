@@ -38,6 +38,7 @@
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/thread.h>
 #include <rex/ui/vulkan/util.h>
 
 #include "fh1_device_memory.h"
@@ -74,6 +75,13 @@ REXCVAR_DEFINE_BOOL(vulkan_transfer_stencil_bit_per_pixel, true, "GPU/Vulkan",
 REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ReIGlue 1280 (FH1 #1032).
+REXCVAR_DEFINE_BOOL(resolve_specialized_pipelines, false, "GPU/Vulkan",
+                    "For weak GPUs, off by default: resolves use copy pipelines specialized for "
+                    "their format, MSAA, endianness, pitch and sample selection, built in the "
+                    "background (until one is ready the usual pipeline is used). Should not "
+                    "change the picture")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 // DEFINE_string(
 //     render_target_path_vulkan, "",
@@ -682,6 +690,23 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
                                  resolve_copy_shader_info.debug_name);
     resolve_copy_pipelines_[i] = resolve_copy_pipeline;
   }
+  // ReIGlue 1280: specialized resolve copy pipelines, built on a thread of their own. Every
+  // resolve kind the title uses takes a few dozen; past 256, the generic pipelines.
+  if (REXCVAR_GET(resolve_specialized_pipelines)) {
+    resolve_specialized_pipelines_ = std::make_unique<ResolveSpecializedPipelines>(
+        256,
+        [this](const resolve_specialization::Key& key) {
+          return BuildResolveSpecializedPipeline(key);
+        },
+        [this](VkPipeline pipeline) {
+          const ui::vulkan::VulkanDevice* const device = command_processor_.GetVulkanDevice();
+          device->functions().vkDestroyPipeline(device->device(), pipeline, nullptr);
+        },
+        []() { rex::thread::set_current_thread_name("Vulkan Resolve Specialize"); });
+    REXGPU_INFO(
+        "Resolve copy pipelines: specialized per kind of resolve, built in the "
+        "background (resolve_specialized_pipelines)");
+  }
 
   if (path_ == Path::kHostRenderTargets) {
     // Host render targets.
@@ -1146,6 +1171,8 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   if (fh1_scene_surface_) {
     fh1_scene_surface_->Release(fh1_scene_pass::FreeCause::kShutdown);
   }
+  // ReIGlue 1280: the builder's thread before any pipeline or module it uses.
+  ShutdownResolveSpecializedPipelines();
 
   // Destroy all render targets before the descriptor set pool is destroyed -
   // may happen if shutting down the VulkanRenderTargetCache by destroying it,
@@ -1541,7 +1568,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           }
           UseEdramBuffer(EdramBufferUsage::kComputeRead);
           command_processor_.BindExternalComputePipeline(
-              resolve_copy_pipelines_[size_t(copy_shader)]);
+              GetResolveCopyPipeline(copy_shader, copy_shader_constants));
           VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
           descriptor_sets[kResolveCopyDescriptorSetEdram] = edram_storage_buffer_descriptor_set_;
           descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
@@ -1562,6 +1589,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                 resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                 sizeof(copy_shader_constants), &copy_shader_constants);
           }
+          // ReIGlue 1280: resolves into textures (off by default), noted around the
+          // invalidation of the textures below.
+          const bool into_textures = texture_cache.resolves_into_textures();
+          if (into_textures) {
+            BeginResolveIntoTextures(copy_info, texture_cache);
+          }
           command_processor_.SubmitBarriers(true);
           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
 
@@ -1571,6 +1604,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           written_address_out = copy_info.copy_dest_extent_start;
           written_length_out = copy_info.copy_dest_extent_length;
           copied = true;
+          if (into_textures) {
+            texture_cache.EndResolveIntoTextures();
+          }
         }
       }
     }
@@ -6792,6 +6828,126 @@ VkPipeline VulkanRenderTargetCache::GetDirectResolvePipeline(DirectResolvePipeli
   }
   direct_resolve_pipelines_.emplace(key, pipeline);
   return pipeline;
+}
+
+// ReIGlue 1280: resolves into textures (TextureCache::BeginResolveIntoTextures).
+void VulkanRenderTargetCache::BeginResolveIntoTextures(const draw_util::ResolveInfo& copy_info,
+                                                       VulkanTextureCache& texture_cache) {
+  texture_cache.BeginResolveIntoTextures(TextureCache::GetResolveIntoTextures(copy_info));
+}
+
+// ReIGlue 1280: resolve copy pipelines specialized for one kind of resolve.
+VkPipeline VulkanRenderTargetCache::GetResolveCopyPipeline(
+    draw_util::ResolveCopyShaderIndex copy_shader,
+    const draw_util::ResolveCopyShaderConstants& constants) {
+  static_assert(size_t(draw_util::ResolveCopyShaderIndex::kFast64bpp4xMSAA) + 1 ==
+                    resolve_specialization::kShaderCount &&
+                size_t(draw_util::ResolveCopyShaderIndex::kFull8bpp) ==
+                    resolve_specialization::kShaderCount);
+  const VkPipeline generic = resolve_copy_pipelines_[size_t(copy_shader)];
+  if (!resolve_specialized_pipelines_) {
+    return generic;
+  }
+  VkPipeline pipeline = generic;
+  if (size_t(copy_shader) >= resolve_specialization::kShaderCount) {
+    // The full copy shaders (format conversions through float math) are never specialized.
+    ++resolve_full_dispatches_;
+  } else {
+    const uint32_t words[resolve_specialization::kWordCount] = {
+        constants.dest_relative.edram_info.packed, constants.dest_relative.coordinate_info.packed,
+        constants.dest_relative.dest_info.value,
+        constants.dest_relative.dest_coordinate_info.packed};
+    const VkPipeline specialized = resolve_specialized_pipelines_->Get(
+        resolve_specialization::MakeKey(uint32_t(copy_shader), words));
+    if (specialized) {
+      ++resolve_specialized_dispatches_;
+      pipeline = specialized;
+    } else {
+      ++resolve_generic_dispatches_;
+    }
+  }
+  // At 1, 2, 4, 8... pipelines built (or failed), and at 1024, 2048, 4096... resolve copies.
+  const auto& counts = resolve_specialized_pipelines_->counts();
+  const uint64_t finished = counts.built + counts.failed;
+  const uint64_t dispatches =
+      resolve_specialized_dispatches_ + resolve_generic_dispatches_ + resolve_full_dispatches_;
+  if ((finished > resolve_specialized_logged_built_ && !(finished & (finished - 1))) ||
+      (dispatches >= 1024 && !(dispatches & (dispatches - 1)))) {
+    resolve_specialized_logged_built_ = finished;
+    REXGPU_INFO(
+        "Resolve copy pipelines: {} specialized built, {} failed, {} queued; {} resolves used one, "
+        "{} a generic fast one, {} a full one",
+        counts.built, counts.failed, counts.requested - finished, resolve_specialized_dispatches_,
+        resolve_generic_dispatches_, resolve_full_dispatches_);
+  }
+  return pipeline;
+}
+
+VkPipeline VulkanRenderTargetCache::BuildResolveSpecializedPipeline(
+    const resolve_specialization::Key& key) {
+  if (key.shader >= size_t(draw_util::ResolveCopyShaderIndex::kCount)) {
+    return VK_NULL_HANDLE;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  VkShaderModule& module = resolve_specialized_modules_[key.shader];
+  if (!resolve_specialized_rewritten_[key.shader]) {
+    resolve_specialized_rewritten_[key.shader] = true;
+    const ResolveCopyShaderCode& code = kResolveCopyShaders[key.shader];
+    const bool scaled = IsDrawResolutionScaled();
+    resolve_specialization::Rewrite rewrite;
+    if (resolve_specialization::RewriteResolveShader(
+            scaled ? code.scaled : code.unscaled,
+            (scaled ? code.scaled_size_bytes : code.unscaled_size_bytes) / sizeof(uint32_t),
+            rewrite)) {
+      module = ui::vulkan::util::CreateShaderModule(vulkan_device, rewrite.code.data(),
+                                                    rewrite.code.size() * sizeof(uint32_t));
+    }
+    REXGPU_DEBUG("Resolve copy pipelines: {} {}: {}",
+                 draw_util::resolve_copy_shader_info[key.shader].debug_name,
+                 module ? "specialized reads" : "not specialized",
+                 module ? fmt::format("{}/{} {}/{} {}/{} {}/{}", rewrite.specialized_uses[0],
+                                      rewrite.uses[0], rewrite.specialized_uses[1], rewrite.uses[1],
+                                      rewrite.specialized_uses[2], rewrite.uses[2],
+                                      rewrite.specialized_uses[3], rewrite.uses[3])
+                        : rewrite.error);
+  }
+  if (!module) {
+    return VK_NULL_HANDLE;
+  }
+  const std::array<uint32_t, resolve_specialization::kSpecConstantCount> data =
+      resolve_specialization::SpecializationData(key);
+  VkSpecializationMapEntry entries[resolve_specialization::kSpecConstantCount];
+  for (uint32_t i = 0; i < resolve_specialization::kSpecConstantCount; ++i) {
+    entries[i].constantID = i;
+    entries[i].offset = uint32_t(sizeof(uint32_t) * i);
+    entries[i].size = sizeof(uint32_t);
+  }
+  VkSpecializationInfo specialization_info;
+  specialization_info.mapEntryCount = resolve_specialization::kSpecConstantCount;
+  specialization_info.pMapEntries = entries;
+  specialization_info.dataSize = sizeof(data);
+  specialization_info.pData = data.data();
+  return ui::vulkan::util::CreateComputePipeline(vulkan_device, resolve_copy_pipeline_layout_,
+                                                 module, &specialization_info);
+}
+
+void VulkanRenderTargetCache::ShutdownResolveSpecializedPipelines() {
+  if (resolve_specialized_pipelines_) {
+    resolve_specialized_pipelines_->Shutdown();
+    const auto& counts = resolve_specialized_pipelines_->counts();
+    REXGPU_INFO(
+        "Resolve copy pipelines: {} specialized built, {} failed; {} resolves used one, {} a "
+        "generic fast one, {} a full one",
+        counts.built, counts.failed, resolve_specialized_dispatches_, resolve_generic_dispatches_,
+        resolve_full_dispatches_);
+    resolve_specialized_pipelines_.reset();
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  for (VkShaderModule& module : resolve_specialized_modules_) {
+    ui::vulkan::util::DestroyAndNullHandle(vulkan_device->functions().vkDestroyShaderModule,
+                                           vulkan_device->device(), module);
+  }
+  resolve_specialized_rewritten_ = {};
 }
 
 bool VulkanRenderTargetCache::TryResolveCopyDirectly(const draw_util::ResolveInfo& resolve_info,

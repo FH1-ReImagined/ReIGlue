@@ -88,6 +88,66 @@ target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)
 add_test(NAME vulkan.pipeline_retirement COMMAND pipeline_retirement_test)
 
+# ReIGlue 1280: specialized resolve copy pipelines. The SPIR-V rewrite of every resolve shader,
+# its demanded-bits analysis and the background builder, no GPU; with spirv-val and spirv-opt
+# (if found) the rewritten modules are validated and folded with a key's constants.
+find_program(REXGLUE_TEST_SPIRV_VAL spirv-val)
+find_program(REXGLUE_TEST_SPIRV_OPT spirv-opt)
+add_executable(resolve_specialization_test resolve_specialization_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/vulkan/resolve_specialization.cpp)
+target_include_directories(resolve_specialization_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(resolve_specialization_test PRIVATE Threads::Threads)
+set(RESOLVE_SPECIALIZATION_TEST_TOOLS)
+if(REXGLUE_TEST_SPIRV_VAL)
+    list(APPEND RESOLVE_SPECIALIZATION_TEST_TOOLS ${REXGLUE_TEST_SPIRV_VAL})
+    if(REXGLUE_TEST_SPIRV_OPT)
+        list(APPEND RESOLVE_SPECIALIZATION_TEST_TOOLS ${REXGLUE_TEST_SPIRV_OPT})
+    endif()
+endif()
+add_test(NAME vulkan.resolve_specialization
+    COMMAND resolve_specialization_test ${RESOLVE_SPECIALIZATION_TEST_TOOLS})
+# The same shaders run generic and specialized on every Vulkan device found (lavapipe is
+# enough), destination bytes compared; skipped without a Vulkan loader or device.
+if(REXGLUE_USE_VULKAN)
+    add_executable(resolve_specialization_gpu_test resolve_specialization_gpu_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/vulkan/resolve_specialization.cpp)
+    target_include_directories(resolve_specialization_gpu_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(resolve_specialization_gpu_test PRIVATE Vulkan::Headers
+        ${CMAKE_DL_LIBS})
+    add_test(NAME vulkan.resolve_specialization_gpu COMMAND resolve_specialization_gpu_test)
+    set_tests_properties(vulkan.resolve_specialization_gpu PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# ReIGlue 1280: resolves into textures, on the real TextureCache and SharedMemory with a backend
+# that records its loads (no GPU). Its own process: Memory maps 4.5GB.
+if(MSVC)
+    set(RESOLVE_INTO_TEXTURES_MATH ${PROJECT_SOURCE_DIR}/src/core/math_msvc.cpp)
+else()
+    set(RESOLVE_INTO_TEXTURES_MATH ${PROJECT_SOURCE_DIR}/src/core/math_gcc.cpp)
+endif()
+add_executable(resolve_into_textures_test resolve_into_textures_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack_format.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/util.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/info_formats.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/shared_memory.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp)
+target_include_directories(resolve_into_textures_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+target_compile_definitions(resolve_into_textures_test PRIVATE
+    $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS>)
+target_link_libraries(resolve_into_textures_test PRIVATE rexruntime xxHash::xxhash)
+target_compile_options(resolve_into_textures_test PRIVATE
+    -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+    -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS)
+set_target_properties(resolve_into_textures_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME gpu.resolve_into_textures COMMAND resolve_into_textures_test)
+
 # PPC instruction tests (requires PPC toolchain)
 add_subdirectory(ppc)
 
