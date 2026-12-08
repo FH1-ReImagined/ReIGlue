@@ -49,7 +49,7 @@ Pinyon Shift
   check of each section is written for ReIGlue's code generator.
   mfmsr reading this thread's count of locked sections instead of taking the
   lock (0471) follows its thread-local interrupt depth (ShiftGlue b13a1b5).
-  The resolve cuts for weak GPUs (1260) follow ShiftGlue's specialized resolve
+  The resolve cuts for weak GPUs (1280) follow ShiftGlue's specialized resolve
   pipelines built on a worker (38d55bc, 5c819d0), its resolves into the
   current texture (79090f0) and into outdated textures from the corner
   (200c4c0, f30fea7), and the conditions it puts on a texture a resolve may

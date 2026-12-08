@@ -1,4 +1,4 @@
-// Resolves into textures (ReIGlue 1260: resolve_into_current_textures,
+// Resolves into textures (ReIGlue 1280: resolve_into_current_textures,
 // resolve_partial_into_outdated_textures), on the real TextureCache and SharedMemory with a
 // backend that records its loads (no GPU):
 //  - the tile rows of a tiled texture: rows 32 * k further are row pitch * 32 * k bytes further

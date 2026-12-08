@@ -37,6 +37,12 @@ add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
 target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.scene_pass COMMAND fh1_scene_pass_test)
 
+# FH1 (0691): the game's scene marks, the contract of a granted scope, F2/F3, the re-arm and the
+# feedback word, header only.
+add_executable(fh1_scene_protocol_test fh1_scene_protocol_test.cpp)
+target_include_directories(fh1_scene_protocol_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.scene_protocol COMMAND fh1_scene_protocol_test)
+
 # FH1 (0690): the scene surface's band resolves against the game's recorded tile resolves, with
 # the SDK's tiled address math (texture util and the format table it reads; lzcnt from math).
 if(MSVC)
@@ -82,7 +88,7 @@ target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)
 add_test(NAME vulkan.pipeline_retirement COMMAND pipeline_retirement_test)
 
-# ReIGlue 1260: specialized resolve copy pipelines. The SPIR-V rewrite of every resolve shader,
+# ReIGlue 1280: specialized resolve copy pipelines. The SPIR-V rewrite of every resolve shader,
 # its demanded-bits analysis and the background builder, no GPU; with spirv-val and spirv-opt
 # (if found) the rewritten modules are validated and folded with a key's constants.
 find_program(REXGLUE_TEST_SPIRV_VAL spirv-val)
@@ -113,7 +119,7 @@ if(REXGLUE_USE_VULKAN)
     set_tests_properties(vulkan.resolve_specialization_gpu PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-# ReIGlue 1260: resolves into textures, on the real TextureCache and SharedMemory with a backend
+# ReIGlue 1280: resolves into textures, on the real TextureCache and SharedMemory with a backend
 # that records its loads (no GPU). Its own process: Memory maps 4.5GB.
 if(MSVC)
     set(RESOLVE_INTO_TEXTURES_MATH ${PROJECT_SOURCE_DIR}/src/core/math_msvc.cpp)

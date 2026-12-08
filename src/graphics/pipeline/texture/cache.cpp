@@ -311,7 +311,7 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       ++cost.textures_evicted;
       cost.texture_evicted_bytes += texture->GetHostMemoryUsage();
     }
-    // ReIGlue 1260: the index of partial resolves into outdated textures.
+    // ReIGlue 1280: the index of partial resolves into outdated textures.
     if (resolve_partial_into_outdated_) {
       for (auto [it, end] = textures_by_base_.equal_range(texture->key().base_page << 12);
            it != end; ++it) {
@@ -917,7 +917,7 @@ bool TextureCache::Texture::MakeUpToDateAndWatch(
         key().mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback, this, nullptr, 1);
     outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
   }
-  loaded_once_ = true;  // ReIGlue 1260.
+  loaded_once_ = true;  // ReIGlue 1280.
   return true;
 }
 
@@ -970,7 +970,7 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
   texture.WatchCallback(global_lock, argument != 0);
   TextureCache& texture_cache = texture.texture_cache();
   texture_cache.texture_became_outdated_.store(true, std::memory_order_release);
-  // ReIGlue 1260: a texture that was up to date, whose base level the resolve being made writes.
+  // ReIGlue 1280: a texture that was up to date, whose base level the resolve being made writes.
   // Relaxed: only the resolve's own thread finds its id there.
   if (invalidated_by_gpu && !argument &&
       texture_cache.resolve_capture_thread_.load(std::memory_order_relaxed) ==
@@ -981,7 +981,7 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
-  textures_by_base_.clear();  // ReIGlue 1260.
+  textures_by_base_.clear();  // ReIGlue 1280.
   textures_.clear();
   COUNT_profile_set("gpu/texture_cache/textures", 0);
 }
@@ -1110,7 +1110,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     assert_true(new_texture->key() == key);
     texture = textures_.emplace(key, std::move(new_texture)).first->second.get();
     if (resolve_partial_into_outdated_) {
-      textures_by_base_.emplace(key.base_page << 12, texture);  // ReIGlue 1260.
+      textures_by_base_.emplace(key.base_page << 12, texture);  // ReIGlue 1280.
     }
   }
   COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
@@ -1365,7 +1365,7 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
   }
 }
 
-// ReIGlue 1260 (FH1 #1032): resolves into textures. The idea and the conditions of a texture a
+// ReIGlue 1280 (FH1 #1032): resolves into textures. The idea and the conditions of a texture a
 // resolve may write follow Pinyon Shift's ShiftGlue (79090f0, 200c4c0, f30fea7, Brandon G. Neri;
 // see NOTICE); there the resolve's own dispatch also stores into the texture, here the
 // texture's own load shader loads the rows the resolve wrote, right after it.

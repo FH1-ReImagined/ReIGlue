@@ -75,7 +75,7 @@ REXCVAR_DEFINE_BOOL(vulkan_transfer_stencil_bit_per_pixel, true, "GPU/Vulkan",
 REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// ReIGlue 1260 (FH1 #1032).
+// ReIGlue 1280 (FH1 #1032).
 REXCVAR_DEFINE_BOOL(resolve_specialized_pipelines, false, "GPU/Vulkan",
                     "For weak GPUs, off by default: resolves use copy pipelines specialized for "
                     "their format, MSAA, endianness, pitch and sample selection, built in the "
@@ -690,7 +690,7 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
                                  resolve_copy_shader_info.debug_name);
     resolve_copy_pipelines_[i] = resolve_copy_pipeline;
   }
-  // ReIGlue 1260: specialized resolve copy pipelines, built on a thread of their own. Every
+  // ReIGlue 1280: specialized resolve copy pipelines, built on a thread of their own. Every
   // resolve kind the title uses takes a few dozen; past 256, the generic pipelines.
   if (REXCVAR_GET(resolve_specialized_pipelines)) {
     resolve_specialized_pipelines_ = std::make_unique<ResolveSpecializedPipelines>(
@@ -1042,6 +1042,9 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   InitializeCommon();
   // FH1 (0690, test only): FORZA_TEST_SCENE_SURFACE.
   fh1_scene_surface_ = Fh1SceneSurface::CreateFromEnvironment(*this);
+  if (fh1_scene_surface_) {
+    command_processor_.Fh1SceneRunAheadEnable();  // FH1 (0691): its forced faults' run-ahead
+  }
   return true;
 }
 
@@ -1168,7 +1171,7 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   if (fh1_scene_surface_) {
     fh1_scene_surface_->Release(fh1_scene_pass::FreeCause::kShutdown);
   }
-  // ReIGlue 1260: the builder's thread before any pipeline or module it uses.
+  // ReIGlue 1280: the builder's thread before any pipeline or module it uses.
   ShutdownResolveSpecializedPipelines();
 
   // Destroy all render targets before the descriptor set pool is destroyed -
@@ -1370,7 +1373,10 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     return true;
   }
 
-  // FH1 (0690, test only): the scene's resolves are made from the scene image.
+  // FH1 (0690, test only): the scene's resolves are made from the scene image. (0691: Update,
+  // UpdateFull and PredictRenderPassKey read the surface through fh1_scene_surface(); this test
+  // keeps the member, through the accessor the compiler allocates this function's registers
+  // differently. A build that makes the accessor a compile-time nullptr changes this line too.)
   if (fh1_scene_surface_) {
     fh1_scene_surface_->NoteResolve();
     if (fh1_scene_surface_->TakesResolve(resolve_info)) {
@@ -1583,7 +1589,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                 resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                 sizeof(copy_shader_constants), &copy_shader_constants);
           }
-          // ReIGlue 1260: resolves into textures (off by default), noted around the
+          // ReIGlue 1280: resolves into textures (off by default), noted around the
           // invalidation of the textures below.
           const bool into_textures = texture_cache.resolves_into_textures();
           if (into_textures) {
@@ -1694,6 +1700,16 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   return copied && cleared;
 }
 
+// FH1 (0691): the scene surface for the game's marks.
+Fh1SceneSurface* VulkanRenderTargetCache::Fh1SceneSurfaceForMarks(uint32_t& reason_out) {
+  if (!fh1_scene_surface_) {
+    fh1_scene_pass::Reason reason = fh1_scene_pass::Reason::kNone;
+    fh1_scene_surface_ = Fh1SceneSurface::CreateForMarks(*this, reason);
+    reason_out = uint32_t(reason);
+  }
+  return fh1_scene_surface_.get();
+}
+
 // FH1 (0690, test only): the scene surface's sample count for the draw being recorded.
 xenos::MsaaSamples VulkanRenderTargetCache::Fh1SceneSamplesRouted(xenos::MsaaSamples guest) const {
   return fh1_scene_surface_->HostSamples(guest);
@@ -1728,12 +1744,12 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
                                      uint32_t normalized_color_mask, const Shader& vertex_shader) {
   // FH1 (0690, test only): the routing is an input the registers do not show; leaving it, the
   // accumulated bindings still point at the scene image.
-  if (fh1_scene_surface_ && fh1_scene_surface_->RoutingChanges()) {
+  if (Fh1SceneSurface* const scene = fh1_scene_surface(); scene && scene->RoutingChanges()) {
     update_reuse_valid_ = false;
-    if (!fh1_scene_surface_->routed()) {
+    if (!scene->routed()) {
       ResetAccumulatedRenderTargets();
     }
-    fh1_scene_surface_->NoteRoutingUpdated();
+    scene->NoteRoutingUpdated();
   }
   if (GetPath() != Path::kHostRenderTargets || !REXCVAR_GET(vulkan_render_target_update_reuse)) {
     update_reuse_valid_ = false;
@@ -1804,9 +1820,9 @@ bool VulkanRenderTargetCache::UpdateFull(bool is_rasterization_done,
                                          uint32_t normalized_color_mask,
                                          const Shader& vertex_shader) {
   // FH1 (0690, test only): a routed draw binds the scene image (no keys, ownership or transfers).
-  if (fh1_scene_surface_ && fh1_scene_surface_->routed()) {
-    return fh1_scene_surface_->UpdateRouted(is_rasterization_done, normalized_depth_control,
-                                            normalized_color_mask);
+  if (Fh1SceneSurface* const scene = fh1_scene_surface(); scene && scene->routed()) {
+    return scene->UpdateRouted(is_rasterization_done, normalized_depth_control,
+                               normalized_color_mask);
   }
   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
                                  normalized_color_mask, vertex_shader)) {
@@ -1948,7 +1964,8 @@ bool VulkanRenderTargetCache::PredictRenderPassKey(BindingPrediction& prediction
   // FH1 (0690, test only): a walked draw the scene image would take. It binds the image, which is
   // in no key; Update resets the accumulated bindings when the routing stops, so the stock draw
   // after the scope accumulates from none.
-  if (fh1_scene_surface_ && fh1_scene_surface_->PredictRenderPassKey(key_out)) {
+  if (const Fh1SceneSurface* const scene = fh1_scene_surface();
+      scene && scene->PredictRenderPassKey(key_out)) {
     prediction = BindingPrediction();
     return true;
   }
@@ -6813,13 +6830,13 @@ VkPipeline VulkanRenderTargetCache::GetDirectResolvePipeline(DirectResolvePipeli
   return pipeline;
 }
 
-// ReIGlue 1260: resolves into textures (TextureCache::BeginResolveIntoTextures).
+// ReIGlue 1280: resolves into textures (TextureCache::BeginResolveIntoTextures).
 void VulkanRenderTargetCache::BeginResolveIntoTextures(const draw_util::ResolveInfo& copy_info,
                                                        VulkanTextureCache& texture_cache) {
   texture_cache.BeginResolveIntoTextures(TextureCache::GetResolveIntoTextures(copy_info));
 }
 
-// ReIGlue 1260: resolve copy pipelines specialized for one kind of resolve.
+// ReIGlue 1280: resolve copy pipelines specialized for one kind of resolve.
 VkPipeline VulkanRenderTargetCache::GetResolveCopyPipeline(
     draw_util::ResolveCopyShaderIndex copy_shader,
     const draw_util::ResolveCopyShaderConstants& constants) {

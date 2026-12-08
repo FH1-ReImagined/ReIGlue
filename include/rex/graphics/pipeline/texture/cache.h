@@ -93,7 +93,7 @@ class TextureCache {
 
   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
 
-  // ReIGlue 1260 (FH1 #1032): resolves into textures, both off by default.
+  // ReIGlue 1280 (FH1 #1032): resolves into textures, both off by default.
   //  - into_current (resolve_into_current_textures): a texture that was up to date and whose
   //    memory the resolve wrote in part loads only the rows of 32-row tile rows the resolve wrote,
   //    right after the resolve, and is up to date again; the same as loading it whole, because
@@ -380,14 +380,14 @@ class TextureCache {
 
     PackState pack_state_;
 
-    // ReIGlue 1260: whether the texture has been loaded at least once.
+    // ReIGlue 1280: whether the texture has been loaded at least once.
     bool loaded_once_ = false;
 
     friend class TextureCache;
   };
 
  public:
-  // ReIGlue 1260: the rows of a texture of this key and layout that bytes [first, end) of its
+  // ReIGlue 1280: the rows of a texture of this key and layout that bytes [first, end) of its
   // base level are in, rounded out to tile rows of 32 (row_first, row_count; row_count 0 for
   // none). False if the texture is not one resolves into textures load in part.
   static bool GetResolveRowBand(const TextureKey& key,
@@ -647,7 +647,7 @@ class TextureCache {
   // into the texture object.
   virtual bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                                      bool load_mips) = 0;
-  // ReIGlue 1260: loads rows [row_first, row_first + row_count) of the base level only (a texture
+  // ReIGlue 1280: loads rows [row_first, row_first + row_count) of the base level only (a texture
   // GetResolveRowBand accepts; row_first a multiple of 32), exactly as the whole load would load
   // them, the other rows left as they are. False if the implementation cannot (the texture is
   // then loaded whole when used).
@@ -655,7 +655,7 @@ class TextureCache {
                                        uint32_t /* row_count */) {
     return false;
   }
-  // ReIGlue 1260, for tests: texture packs on or off without looking them up (no texture is
+  // ReIGlue 1280, for tests: texture packs on or off without looking them up (no texture is
   // replaced; only what depends on whether packs are on).
   void SetTexturePacksOnForTesting(bool on) { packs_state_ = on ? 1 : 0; }
 
@@ -767,7 +767,7 @@ class TextureCache {
   // constants have been changed.
   std::atomic<bool> texture_became_outdated_{false};
 
-  // ReIGlue 1260: resolves into textures.
+  // ReIGlue 1280: resolves into textures.
   bool resolve_into_current_ = false;
   bool resolve_partial_into_outdated_ = false;
   // Between BeginResolveIntoTextures and EndResolveIntoTextures: the thread making the resolve,

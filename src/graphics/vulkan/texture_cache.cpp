@@ -55,7 +55,7 @@ REXCVAR_DEFINE_BOOL(
 REXCVAR_DEFINE_BOOL(vulkan_force_base_mip, false, "GPU/Vulkan",
     "Work around texture filtering artifacts by sampling 2D textures at their base mip");
 
-// ReIGlue 1260 (FH1 #1032).
+// ReIGlue 1280 (FH1 #1032).
 REXCVAR_DEFINE_BOOL(resolve_into_current_textures, false, "GPU/Vulkan",
                     "For weak GPUs, off by default: a resolve that writes part of a texture "
                     "that was up to date loads only the rows it wrote into that texture right "
@@ -1497,7 +1497,7 @@ bool VulkanTextureCache::LoadScaledTextureDirect(VulkanTexture& texture) {
   }
   constants.guest_pitch_aligned = texture.guest_layout().base.row_pitch_bytes / 4;
   constants.size_blocks[0] = key.GetWidth() * sx;
-  // ReIGlue 1260: the first rows only (from row 0).
+  // ReIGlue 1280: the first rows only (from row 0).
   constants.size_blocks[1] = (load_rows_.active ? load_rows_.count : key.GetHeight()) * sy;
   constants.size_blocks[2] = 1;
   auto& commands = command_processor_.deferred_command_buffer();
@@ -1550,13 +1550,13 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
 
   if (load_base && !texture_key.mip_max_level && !vulkan_texture.force_load_3d_tiling() &&
       vulkan_texture.storage_view()) {
-    // ReIGlue 1260: the direct load writes the image from its top row: rows from 0 only.
+    // ReIGlue 1280: the direct load writes the image from its top row: rows from 0 only.
     if (load_rows_.active && load_rows_.first) {
       return false;
     }
     return LoadScaledTextureDirect(vulkan_texture);
   }
-  // ReIGlue 1260: rows of one level, written to the image itself.
+  // ReIGlue 1280: rows of one level, written to the image itself.
   if (load_rows_.active && (!load_base || load_mips || texture_key.mip_max_level ||
                             vulkan_texture.upload_texture() != &vulkan_texture)) {
     return false;
@@ -1608,7 +1608,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     }
     load_shader_info_float_convert = &GetLoadShaderInfo(load_shader_float_convert);
     if (load_rows_.active) {
-      return false;  // ReIGlue 1260: not the two-pass float conversion.
+      return false;  // ReIGlue 1280: not the two-pass float conversion.
     }
   }
 
@@ -1619,7 +1619,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   bool is_3d_tiling = is_3d || vulkan_texture.force_load_3d_tiling();
   uint32_t width = texture_key.GetWidth();
   uint32_t height = texture_key.GetHeight();
-  // ReIGlue 1260: rows of the base level are loaded as a texture of those rows whose memory
+  // ReIGlue 1280: rows of the base level are loaded as a texture of those rows whose memory
   // starts at their first tile row (TextureCache::GetResolveRowBand).
   uint32_t rows_offset_bytes = 0;
   if (load_rows_.active) {
@@ -1776,7 +1776,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       return false;
     }
     uint32_t source_base_start_unscaled = (texture_key.base_page << 12) + rows_offset_bytes;
-    // ReIGlue 1260: with rows, from their first tile row to the end of the last.
+    // ReIGlue 1280: with rows, from their first tile row to the end of the last.
     const uint32_t source_base_size =
         load_rows_.active ? std::min(vulkan_texture.GetGuestBaseSize() - rows_offset_bytes,
                                      (load_rows_.count + 31) / 32 *
@@ -2148,7 +2148,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     copy_region.imageSubresource.baseArrayLayer = 0;
     copy_region.imageSubresource.layerCount = array_size;
     copy_region.imageOffset.x = 0;
-    // ReIGlue 1260: rows of the base level go to their place.
+    // ReIGlue 1280: rows of the base level go to their place.
     copy_region.imageOffset.y =
         load_rows_.active ? int32_t(load_rows_.first * texture_resolution_scale_y) : 0;
     copy_region.imageOffset.z = 0;
@@ -2748,7 +2748,7 @@ void VulkanTextureCache::UseScaledResolveBufferForWrite(uint64_t written_start_s
 }
 
 bool VulkanTextureCache::Initialize() {
-  // ReIGlue 1260.
+  // ReIGlue 1280.
   SetResolveIntoTextures(REXCVAR_GET(resolve_into_current_textures),
                          REXCVAR_GET(resolve_partial_into_outdated_textures));
   if (resolves_into_textures()) {

@@ -1,4 +1,4 @@
-// ReIGlue 1260 (FH1 #1032): pipelines built on a thread of their own, never waited for.
+// ReIGlue 1280 (FH1 #1032): pipelines built on a thread of their own, never waited for.
 //
 // Get(key) is called by one thread (the GPU command processor's) for each use. It returns the
 // pipeline once the worker has built it, and null until then (the caller uses its generic

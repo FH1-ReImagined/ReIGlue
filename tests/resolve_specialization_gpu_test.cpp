@@ -1,4 +1,4 @@
-// Specialized resolve copy pipelines (ReIGlue 1260) against the generic ones, bit for bit, on
+// Specialized resolve copy pipelines (ReIGlue 1280) against the generic ones, bit for bit, on
 // every Vulkan device found (lavapipe is enough; set RESOLVE_TEST_DEVICE to a part of a device
 // name to pick one). Without a Vulkan loader or device the test is skipped (exit code 77).
 //

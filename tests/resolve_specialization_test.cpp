@@ -1,4 +1,4 @@
-// Specialized resolve copy pipelines (ReIGlue 1260, resolve_specialized_pipelines), no GPU:
+// Specialized resolve copy pipelines (ReIGlue 1280, resolve_specialized_pipelines), no GPU:
 //  - the demanded-bits analysis on small hand-written modules: fields read through masks,
 //    shifts, a signed field through a bitcast, a vector of the same word, adds, and the
 //    conservative cases (a phi, an unknown instruction, a field across specialized and dynamic

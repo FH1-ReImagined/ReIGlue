@@ -1,4 +1,4 @@
-// ReIGlue 1260 (FH1 #1032): resolve copy pipelines specialized for one kind of resolve.
+// ReIGlue 1280 (FH1 #1032): resolve copy pipelines specialized for one kind of resolve.
 //
 // The resolve copy shaders (src/graphics/shaders/vulkan_spirv/resolve_*_cs.h, built from Xenia's
 // resolve shaders) read the resolve's format, MSAA, endianness, pitch and sample selection from

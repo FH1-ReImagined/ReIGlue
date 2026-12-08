@@ -1,4 +1,4 @@
-// ReIGlue 1260 (FH1 #1032): resolve copy pipelines specialized for one kind of resolve. See
+// ReIGlue 1280 (FH1 #1032): resolve copy pipelines specialized for one kind of resolve. See
 // rex/graphics/vulkan/resolve_specialization.h.
 #include <rex/graphics/vulkan/resolve_specialization.h>
 

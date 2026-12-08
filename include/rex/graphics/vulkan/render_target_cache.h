@@ -145,9 +145,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // FH1 (0690, test only): the scene surface (vulkan/fh1_scene_surface.h), made only when
   // FORZA_TEST_SCENE_SURFACE is set; nullptr otherwise.
   Fh1SceneSurface* fh1_scene_surface() const { return fh1_scene_surface_.get(); }
+  // FH1 (0691): the scene surface for the game's marks, made at the first one when this cache can
+  // take it; nullptr with the static cause (fh1_scene_pass::Reason) otherwise.
+  Fh1SceneSurface* Fh1SceneSurfaceForMarks(uint32_t& reason_out);
   // The host's sample count for the draw being recorded: the guest's, or the scene image's.
   xenos::MsaaSamples Fh1SceneSamples(xenos::MsaaSamples guest) const {
-    return fh1_scene_surface_ ? Fh1SceneSamplesRouted(guest) : guest;
+    return fh1_scene_surface() ? Fh1SceneSamplesRouted(guest) : guest;
   }
   bool SeedNativeHud(VulkanRenderTargetCache& scene, uint32_t width, uint32_t height);
   bool CopyHdrScene(VkImage destination, uint32_t width, uint32_t height);
@@ -370,7 +373,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::array<VkPipeline, size_t(draw_util::ResolveCopyShaderIndex::kCount)>
       resolve_copy_pipelines_{};
 
-  // ReIGlue 1260 (resolve_specialized_pipelines, off by default): resolve copy pipelines
+  // ReIGlue 1280 (resolve_specialized_pipelines, off by default): resolve copy pipelines
   // specialized for one kind of resolve, built in the background
   // (rex/graphics/vulkan/resolve_specialization.h). Null when the switch is off.
   using ResolveSpecializedPipelines =
@@ -394,7 +397,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // On the builder's thread.
   VkPipeline BuildResolveSpecializedPipeline(const resolve_specialization::Key& key);
   void ShutdownResolveSpecializedPipelines();
-  // ReIGlue 1260 (resolve_into_current_textures, resolve_partial_into_outdated_textures).
+  // ReIGlue 1280 (resolve_into_current_textures, resolve_partial_into_outdated_textures).
   void BeginResolveIntoTextures(const draw_util::ResolveInfo& copy_info,
                                 VulkanTextureCache& texture_cache);
 
