@@ -371,6 +371,7 @@ bool Fh1SceneSurface::EnsureImage() {
     return false;
   }
   framebuffer_ = Framebuffer(framebuffer, VkExtent2D{sp::kWidth, sp::kHeight});
+  new_image_ = true;  // 0691: cleared once at its first routed draw
   const uint64_t bytes = static_cast<VulkanRenderTarget*>(image_[0])->memory_size_ +
                          static_cast<VulkanRenderTarget*>(image_[1])->memory_size_;
   REXGPU_INFO("TEST ONLY scene surface: 1280x720 {}x colour + depth image made ({:.1f} MB)",
@@ -475,9 +476,35 @@ bool Fh1SceneSurface::UpdateRouted(bool is_rasterization_done,
   // draw's binding (the used bits) must be the last.
   if (fill_pending_) {
     DebugFill();
+  } else if (new_image_) {
+    ClearNewImage();
   }
   Bind(used);
   return true;
+}
+
+// 0691: a new image is cleared once, at its scope's first routed draw: when that draw (the clear
+// view) is skipped while its pipeline is built, the scope would run on an image nobody wrote (seen
+// in the first scoped frame of a 2x run). The render pass this begins is the scope's first.
+void Fh1SceneSurface::ClearNewImage() {
+  new_image_ = false;
+  if (!EnterImageRenderPass()) {
+    return;
+  }
+  VkClearAttachment attachments[2] = {};
+  attachments[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  attachments[0].colorAttachment = 0;
+  attachments[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+  VkClearRect rect{};
+  rect.rect.extent = framebuffer_.host_extent;
+  rect.layerCount = 1;
+  cache_.command_processor_.deferred_command_buffer().CmdVkClearAttachments(2, attachments, 1,
+                                                                            &rect);
+  ++frame_.new_image_clears;
+  if (scope_first_pass_) {
+    ++frame_.render_passes[size_t(sp::PassCause::kFirst)];
+    scope_first_pass_ = false;
+  }
 }
 
 bool Fh1SceneSurface::EnterImageRenderPass() {
@@ -499,6 +526,7 @@ bool Fh1SceneSurface::EnterImageRenderPass() {
 
 void Fh1SceneSurface::DebugFill() {
   fill_pending_ = false;
+  new_image_ = false;  // the fill writes it
   if (!EnterImageRenderPass()) {
     return;
   }
@@ -1276,7 +1304,8 @@ const char* Fh1SceneSurface::CsvHeader() {
          // 0691
          "ss_marks_begin,ss_marks_end,ss_probe_scopes,ss_refused_scopes,ss_f2,ss_f3,ss_torn,"
          "ss_query_span,ss_tile_order_reads,ss_stock_in_scope,ss_empty_scopes,ss_unended,"
-         "ss_serial_mismatch,ss_holds_begun,ss_rearms,ss_frames_held,ss_free_samples,ss_feedback";
+         "ss_serial_mismatch,ss_holds_begun,ss_rearms,ss_frames_held,ss_free_samples,ss_feedback,"
+         "ss_new_image_clears";
 }
 
 void Fh1SceneSurface::AppendCsvRow(std::string& row) const {
@@ -1309,11 +1338,11 @@ void Fh1SceneSurface::AppendCsvRow(std::string& row) const {
   std::snprintf(text, sizeof(text),
                 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
                 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
-                ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu32,
+                ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu32 ",%" PRIu64,
                 c.marks_begin, c.marks_end, c.probe_scopes, c.refused_scopes, c.f2, c.f3, c.torn,
                 c.query_span, c.tile_order_reads, c.stock_in_scope, c.empty_scopes, c.unended,
                 c.serial_mismatch, c.holds_begun, c.rearms, c.frames_held,
-                c.frees[size_t(sp::FreeCause::kSamples)], feedback_written_);
+                c.frees[size_t(sp::FreeCause::kSamples)], feedback_written_, c.new_image_clears);
   row += text;
 }
 

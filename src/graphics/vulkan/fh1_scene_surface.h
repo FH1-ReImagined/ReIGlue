@@ -136,6 +136,7 @@ class Fh1SceneSurface {
   void Bind(uint32_t used_bits);
   bool EnterImageRenderPass();
   void DebugFill();
+  void ClearNewImage();
   bool DumpBand(VulkanRenderTargetCache::RenderTarget* rt, uint32_t first_tile,
                 uint32_t rows_tiles);
   bool CopyBand(const draw_util::ResolveInfo& band, VulkanSharedMemory& shared_memory);
@@ -178,6 +179,7 @@ class Fh1SceneSurface {
   uint32_t scope_routed_draws_ = 0;
   bool scope_first_pass_ = true;
   bool fill_pending_ = false;
+  bool new_image_ = false;  // 0691: made and not written yet
   bool resolved_since_draw_ = false;
   bool query_was_open_ = false;
   uint32_t query_was_ = 0;

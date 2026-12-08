@@ -510,6 +510,7 @@ struct Counters {
   uint64_t unended = 0;         // probe or refused scopes still open at the swap or a new begin
   uint64_t serial_mismatch = 0; // a PASS_END whose serial is not the open scope's, or none open
   uint64_t holds_begun = 0, rearms = 0, frames_held = 0;
+  uint64_t new_image_clears = 0;  // a new image cleared at its first routed draw
 
   uint64_t render_passes_total() const {
     uint64_t total = 0;
@@ -554,6 +555,7 @@ struct Counters {
     holds_begun += o.holds_begun;
     rearms += o.rearms;
     frames_held += o.frames_held;
+    new_image_clears += o.new_image_clears;
   }
 };
 
