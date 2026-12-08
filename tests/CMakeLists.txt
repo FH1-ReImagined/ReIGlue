@@ -37,6 +37,12 @@ add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
 target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.scene_pass COMMAND fh1_scene_pass_test)
 
+# FH1 (0691): the game's scene marks, the contract of a granted scope, F2/F3, the re-arm and the
+# feedback word, header only.
+add_executable(fh1_scene_protocol_test fh1_scene_protocol_test.cpp)
+target_include_directories(fh1_scene_protocol_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.scene_protocol COMMAND fh1_scene_protocol_test)
+
 # FH1 (0690): the scene surface's band resolves against the game's recorded tile resolves, with
 # the SDK's tiled address math (texture util and the format table it reads; lzcnt from math).
 if(MSVC)

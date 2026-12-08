@@ -657,6 +657,35 @@ class CommandProcessor {
   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
   reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
   uint32_t gamma_ramp_rw_component_ = 0;
+
+  // FH1 (0691): the R1 scene marks (fh1_host_packet.h kOpScenePassBegin, kOpScenePassEnd) and the
+  // scene surface's run-ahead measure (src/graphics/fh1_scene_marks.{h,cpp}). Declared last and
+  // with no data member (the state is in fh1_scene_marks.h), so that nothing above moves.
+ public:
+  // The recorder handles an F2 or F3 of the scene surface (`fault_kind`, `reason`: rex/graphics/
+  // fh1_scene_pass.h) in the frame after the `frame` it has ended: the run-ahead is measured from
+  // here and logged by the decoder at its next swap.
+  void Fh1SceneRunAheadRequest(uint32_t fault_kind, uint32_t reason, uint64_t frame);
+  // The recorder ended a frame while the scene surface exists (the backend's swap).
+  void Fh1SceneRecorderSwap();
+  // Decoder: start the run-ahead measure (the scene surface's test switch; the first mark does it
+  // by itself).
+  void Fh1SceneRunAheadEnable();
+
+ protected:
+  // A scene mark on the recorder, in stream order. The base ignores it: a backend without the
+  // scene surface (D3D12) never writes the game's feedback word, so the game never lowers.
+  virtual void Fh1ScenePassMark(const uint32_t* words, uint32_t count);
+  // A pass ledger segment end on the recorder (the ledger's cross-check), once a mark was handled.
+  virtual void Fh1SceneLedgerSegment(uint32_t label);
+  // Decoder, at a swap: the swaps in the next `ring_dwords` of the ring after the decoder (the rest
+  // of the indirect buffers it is in first). False when the backend cannot walk the ring.
+  virtual bool Fh1SceneCountSwapsAhead(uint32_t ring_dwords, uint32_t& swaps_out);
+
+ private:
+  // Decoder: a mark read from the ring; a swap read from it.
+  void Fh1ScenePacket(const uint32_t* words, uint32_t count);
+  void Fh1SceneDecoderSwap();
 };
 
 }  // namespace rex::graphics

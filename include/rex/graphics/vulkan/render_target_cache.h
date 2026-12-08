@@ -143,9 +143,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // FH1 (0690, test only): the scene surface (vulkan/fh1_scene_surface.h), made only when
   // FORZA_TEST_SCENE_SURFACE is set; nullptr otherwise.
   Fh1SceneSurface* fh1_scene_surface() const { return fh1_scene_surface_.get(); }
+  // FH1 (0691): the scene surface for the game's marks, made at the first one when this cache can
+  // take it; nullptr with the static cause (fh1_scene_pass::Reason) otherwise.
+  Fh1SceneSurface* Fh1SceneSurfaceForMarks(uint32_t& reason_out);
   // The host's sample count for the draw being recorded: the guest's, or the scene image's.
   xenos::MsaaSamples Fh1SceneSamples(xenos::MsaaSamples guest) const {
-    return fh1_scene_surface_ ? Fh1SceneSamplesRouted(guest) : guest;
+    return fh1_scene_surface() ? Fh1SceneSamplesRouted(guest) : guest;
   }
   bool SeedNativeHud(VulkanRenderTargetCache& scene, uint32_t width, uint32_t height);
   bool CopyHdrScene(VkImage destination, uint32_t width, uint32_t height);

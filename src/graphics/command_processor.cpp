@@ -10,6 +10,7 @@
  */
 
 #include "fh1_command_cursor.h"
+#include "fh1_scene_marks.h"
 #include "fh1_frame_cost.h"
 #include "fh1_list_trace.h"
 #include "fh1_pm4_trace.h"
@@ -2177,6 +2178,16 @@ bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader, uint32
           Fh1PassPacket(mark, count);
           return true;
         }
+        // FH1 (0691): the R1 scene marks, on the decoder (and from there on the recorder).
+        if (op == fh1_host::kOpScenePassBegin || op == fh1_host::kOpScenePassEnd) {
+          uint32_t mark[16];
+          mark[0] = fh1_host::kMagic;
+          for (uint32_t i = 1; i < count; ++i)
+            mark[i] = peek.ReadAndSwap<uint32_t>();
+          reader->AdvanceRead(count * sizeof(uint32_t));
+          Fh1ScenePacket(mark, count);
+          return true;
+        }
       }
       std::vector<uint32_t> words(count);
       words[0] = fh1_host::kMagic;
@@ -2266,6 +2277,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     Fh1ListsSwap();  // FH1 (0650): the model lists' summary every 600 frames
   if (fh1_ledger_dec_) [[unlikely]]
     Fh1LedgerDecoderSwap();  // FH1 (0670): the frame's pass ledger, before the swap
+  // FH1 (0691): the scene surface's run-ahead measure (fh1_scene_marks.h), before the swap.
+  if (fh1_scene_marks::run_ahead.load(std::memory_order_relaxed)) [[unlikely]]
+    Fh1SceneDecoderSwap();
 
   if (record_split_) {
     // #474: the swap on the recorder, after the frame's draws, with its tag; the time the
