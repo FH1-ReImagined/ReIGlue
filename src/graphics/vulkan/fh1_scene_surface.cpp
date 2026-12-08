@@ -126,7 +126,8 @@ Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t sample
     : cache_(cache),
       samples_(samples),
       msaa_(xenos::MsaaSamples(sp::GuestMsaa(samples))),
-      test_switch_(test_switch) {
+      test_switch_(test_switch),
+      switch_samples_(test_switch ? samples : 0) {
   debug_fill_ = EnvironmentFlag("FORZA_TEST_SCENE_SURFACE_DEBUG");
   poison_ = EnvironmentFlag("FORZA_TEST_SCENE_EDRAM_POISON");
   fail_hand_off_every_ = sp::ParseFailEvery(std::getenv("FORZA_TEST_SCENE_SURFACE_FAIL_HAND_OFF"));
@@ -143,14 +144,24 @@ Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t sample
   render_pass_key_.color_0_view_format = xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
   const char* fault = std::getenv("FORZA_TEST_SCENE_SURFACE_FAULT");
   if (!sp::ParseFaultSpec(fault, fault_spec_)) {
-    REXGPU_WARN("TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={} is not f2:<n> or "
-                "f3:<n>: no forced fault",
+    REXGPU_WARN("TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={} is not f2:<n>, "
+                "f3:<n>, f3end:<n> or f3swap:<n>: no forced fault",
                 fault);
   } else if (fault_spec_.every) {
+    static const char* const kAt[] = {"its first draw", "its PASS_END", "the swap"};
     REXGPU_WARN(
         "TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FAULT={}: one granted scene in {} gets "
-        "an {} at its first draw (holds, re-arm and the run-ahead measure; never for play)",
-        fault, fault_spec_.every, fault_spec_.kind == sp::FaultKind::kF2 ? "F2" : "F3");
+        "an {} at {} (holds, re-arm and the run-ahead measure; never for play)",
+        fault, fault_spec_.every, fault_spec_.kind == sp::FaultKind::kF2 ? "F2" : "F3",
+        kAt[size_t(fault_spec_.at)]);
+  }
+  flip_samples_ = sp::ParseFailEvery(std::getenv("FORZA_TEST_SCENE_SURFACE_FLIP_SAMPLES"));
+  if (flip_samples_) {
+    REXGPU_WARN(
+        "TEST ONLY scene surface: FORZA_TEST_SCENE_SURFACE_FLIP_SAMPLES={}: the samples a granted "
+        "scene asks for swap between 2 and 4 every {} granted scenes (a new image each time; never "
+        "for play)",
+        flip_samples_, flip_samples_);
   }
   if (!test_switch_) {
     REXGPU_INFO(
@@ -175,7 +186,8 @@ Fh1SceneSurface::Fh1SceneSurface(VulkanRenderTargetCache& cache, uint32_t sample
 
 Fh1SceneSurface::~Fh1SceneSurface() {
   // The cache's Shutdown released the image (Release(kShutdown)) before its own resources.
-  assert_true(!image_[0] && !image_[1] && framebuffer_.framebuffer == VK_NULL_HANDLE);
+  assert_true(!image_[0] && !image_[1] && framebuffer_.framebuffer == VK_NULL_HANDLE &&
+              retired_.empty());
 }
 
 void Fh1SceneSurface::FieldsFromRegisters(const RegisterFile& regs, sp::DrawFields& f) const {
@@ -219,8 +231,9 @@ bool Fh1SceneSurface::BeginDraw() {
   perturb_now_ = sp::Perturb::kNone;
   sp::Route route;
   if (marks_) {
-    // 0691: the marks' scope; outside one every draw is stock without a look at its registers.
-    if (!mark_scope_.open()) {
+    // 0691: the marks' scope; outside one, and after the first draw of a probe or refused scope
+    // (the tiled scene), every draw is stock without a look at its registers.
+    if (!mark_scope_.watches_draws()) {
       return true;
     }
     sp::DrawFields f;
@@ -243,10 +256,13 @@ bool Fh1SceneSurface::BeginDraw() {
       }
       return true;
     }
-    if (r.opened && !EnsureImage()) {
-      mark_scope_.Refuse();
-      Fault(sp::FaultKind::kF2, sp::Reason::kF2Image);
-      return true;
+    if (r.opened) {
+      if (!EnsureImage()) {
+        mark_scope_.Refuse();
+        Fault(sp::FaultKind::kF2, sp::Reason::kF2Image);
+        return true;
+      }
+      late_f3_ = sp::ForcedLateF3(fault_spec_, granted_scopes_);
     }
     route.routed = r.routed;
     route.clear_view = r.clear_view;
@@ -283,6 +299,8 @@ bool Fh1SceneSurface::BeginDraw() {
       if (forced == sp::FaultKind::kF3) {
         Fault(sp::FaultKind::kF3, sp::Reason::kF3Forced);
       }
+      // No PASS_END in the pattern: f3end falls at the swap too.
+      late_f3_ = sp::ForcedLateF3(fault_spec_, granted_scopes_);
     }
   }
   if (route.opened) {
@@ -379,13 +397,21 @@ bool Fh1SceneSurface::EnsureImage() {
   return true;
 }
 
-void Fh1SceneSurface::DestroyImage() {
+void Fh1SceneSurface::DestroyImage(bool retire) {
   if (!image_[0] && !image_[1] && framebuffer_.framebuffer == VK_NULL_HANDLE) {
     return;
   }
-  const ui::vulkan::VulkanDevice* const vulkan_device =
-      cache_.command_processor_.GetVulkanDevice();
-  if (framebuffer_.framebuffer != VK_NULL_HANDLE) {
+  if (retire) {
+    // 0691: frames in flight (and this frame's commands, not submitted yet) may still use the
+    // image and its framebuffer: they are destroyed once this submission is done (FreeRetired).
+    retired_.push_back({{image_[0], image_[1]},
+                        framebuffer_.framebuffer,
+                        cache_.command_processor_.GetCurrentSubmission()});
+    image_[0] = nullptr;
+    image_[1] = nullptr;
+  } else if (framebuffer_.framebuffer != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* const vulkan_device =
+        cache_.command_processor_.GetVulkanDevice();
     vulkan_device->functions().vkDestroyFramebuffer(vulkan_device->device(),
                                                     framebuffer_.framebuffer, nullptr);
   }
@@ -413,11 +439,48 @@ void Fh1SceneSurface::Release(sp::FreeCause cause) {
     frame_ = sp::Counters();
     LogWarning(frame_index_, true);
   }
+  const bool mid_frame = cause == sp::FreeCause::kSamples;
+  if (!mid_frame) {
+    // The trim and the cache clear run after AwaitAllQueueOperationsCompletion, the shutdown after
+    // the context's: nothing in flight uses an image any more.
+    FreeRetired(true);
+  }
   if (!image_[0] && !image_[1] && framebuffer_.framebuffer == VK_NULL_HANDLE) {
     return;
   }
   ++frame_.frees[size_t(cause)];
-  DestroyImage();
+  DestroyImage(mid_frame);
+}
+
+void Fh1SceneSurface::FreeRetired(bool all) {
+  if (retired_.empty()) {
+    return;
+  }
+  const uint64_t completed = cache_.command_processor_.GetCompletedSubmission();
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      cache_.command_processor_.GetVulkanDevice();
+  size_t kept = 0;
+  for (Retired& retired : retired_) {
+    if (!all && retired.submission > completed) {
+      retired_[kept++] = retired;
+      continue;
+    }
+    if (retired.framebuffer != VK_NULL_HANDLE) {
+      vulkan_device->functions().vkDestroyFramebuffer(vulkan_device->device(),
+                                                      retired.framebuffer, nullptr);
+    }
+    for (VulkanRenderTargetCache::RenderTarget* rt : retired.image) {
+      delete static_cast<VulkanRenderTargetCache::VulkanRenderTarget*>(rt);
+    }
+    if (retired_logs_ < 16) {
+      ++retired_logs_;
+      REXGPU_INFO(
+          "Scene surface: the image of the earlier sample count freed (submission {} done; frame "
+          "{})",
+          retired.submission, frame_index_ + 1);
+    }
+  }
+  retired_.resize(kept);
 }
 
 void Fh1SceneSurface::Bind(uint32_t used_bits) {
@@ -920,7 +983,8 @@ void Fh1SceneSurface::WalkMark(const uint32_t* words, uint32_t count) {
     if (!sp::ParseBegin(words, count, mark)) {
       return;
     }
-    const uint32_t samples = test_switch_ ? samples_ : mark.samples;
+    const uint32_t samples = sp::FlippedSamples(flip_samples_, granted_scopes_,
+                                                test_switch_ ? switch_samples_ : mark.samples);
     const bool granted = sp::DecideGrant(mark, samples, StaticReason(), holds_.held(frame_index_),
                                          told_capable_)
                              .granted;
@@ -948,6 +1012,13 @@ void Fh1SceneSurface::Swap(uint64_t frame, bool refuse_next) {
     CountFault(sp::Fault::kAtSwap);
     HandOff(nullptr, false);
   }
+  if (late_f3_) [[unlikely]] {
+    // FORZA_TEST_SCENE_SURFACE_FAULT=f3swap (or f3end without a PASS_END): the latest point.
+    late_f3_ = false;
+    Fault(sp::FaultKind::kF3, sp::Reason::kF3Forced);
+  }
+  // 0691: the images of an earlier sample count, once their submissions are done.
+  FreeRetired(false);
   // 0691: the re-arm, and a static cause that changed: the feedback word at once.
   const uint64_t held_before = holds_.frames_held();
   if (holds_.OnFrameEnd(frame_index_)) {
@@ -1147,10 +1218,13 @@ void Fh1SceneSurface::OnPassBegin(const sp::BeginMark& mark, bool query_open) {
   if (mark.feedback && !(mark.feedback & 3)) {
     feedback_address_ = mark.feedback;
   }
-  const uint32_t samples = test_switch_ ? samples_ : mark.samples;
+  // The scope still open first: its F3 (no PASS_END) starts a hold the grant must see.
+  HandleClose(mark_scope_.Close());
+  const uint32_t samples = sp::FlippedSamples(flip_samples_, granted_scopes_,
+                                              test_switch_ ? switch_samples_ : mark.samples);
   const sp::Grant grant = sp::DecideGrant(mark, samples, StaticReason(),
                                           holds_.held(frame_index_), told_capable_);
-  HandleClose(mark_scope_.Begin(mark, grant.granted));
+  mark_scope_.Open(mark, grant.granted);
   if (grant.granted) {
     if (samples != samples_) {
       SetSamples(samples);
@@ -1179,6 +1253,11 @@ void Fh1SceneSurface::OnPassEnd(uint32_t serial, bool query_open) {
     ++frame_.query_span;
   }
   HandleClose(mark_scope_.End(serial));
+  if (late_f3_ && fault_spec_.at == sp::FaultAt::kPassEnd) [[unlikely]] {
+    // FORZA_TEST_SCENE_SURFACE_FAULT=f3end: after the scope, before the post chain.
+    late_f3_ = false;
+    Fault(sp::FaultKind::kF3, sp::Reason::kF3Forced);
+  }
 }
 
 void Fh1SceneSurface::OnLedgerSegmentEnd(uint32_t label) {
@@ -1193,16 +1272,17 @@ void Fh1SceneSurface::OnLedgerSegmentEnd(uint32_t label) {
 
 // 0691: the marks on the recorder (CommandProcessor::Fh1ScenePacket records them).
 void VulkanCommandProcessor::Fh1ScenePassMark(const uint32_t* words, uint32_t count) {
-  if (!render_target_cache_ || count < 3) {
+  if (!render_target_cache_ || count < fh1_host::kScenePassEndWords) {
     return;
   }
-  uint32_t reason = 0;
-  Fh1SceneSurface* surface = render_target_cache_->Fh1SceneSurfaceForMarks(reason);
   if (words[1] == fh1_host::kOpScenePassBegin) {
+    // Parsed first: a short or malformed PASS_BEGIN makes no surface.
     sp::BeginMark mark;
     if (!sp::ParseBegin(words, count, mark)) {
       return;
     }
+    uint32_t reason = 0;
+    Fh1SceneSurface* surface = render_target_cache_->Fh1SceneSurfaceForMarks(reason);
     if (!surface) {
       // This cache cannot take the scene (the path, the render scale, the split): the game is
       // told at each scene, and the next mark asks again.
@@ -1219,8 +1299,11 @@ void VulkanCommandProcessor::Fh1ScenePassMark(const uint32_t* words, uint32_t co
       return;
     }
     surface->OnPassBegin(mark, active_occlusion_query_.valid);
-  } else if (surface && words[1] == fh1_host::kOpScenePassEnd) {
-    surface->OnPassEnd(words[2], active_occlusion_query_.valid);
+  } else if (words[1] == fh1_host::kOpScenePassEnd) {
+    // A PASS_END only ends a scope of a surface a PASS_BEGIN made.
+    if (Fh1SceneSurface* surface = render_target_cache_->fh1_scene_surface()) {
+      surface->OnPassEnd(words[2], active_occlusion_query_.valid);
+    }
   }
 }
 
@@ -1267,6 +1350,17 @@ void Fh1SceneSurface::LogWarning(uint64_t frame, bool force) {
         holds_.stuck() ? ", stuck: " : "",
         holds_.stuck() ? sp::ReasonName(holds_.stuck_reason()) : "",
         t.frees[size_t(FreeCause::kSamples)], feedback_written_);
+    // The faults that began a hold or made the session stuck, by reason (Holds::faults).
+    std::string by_reason;
+    for (uint32_t r = 1; r < sp::kReasonCount; ++r) {
+      if (const uint32_t n = holds_.faults(sp::Reason(r))) {
+        by_reason += fmt::format("{}{} {}", by_reason.empty() ? "" : ", ",
+                                 sp::ReasonName(sp::Reason(r)), n);
+      }
+    }
+    if (!by_reason.empty()) {
+      protocol += "; holds by reason: " + by_reason;
+    }
   }
   if (!test) {
     REXGPU_INFO(

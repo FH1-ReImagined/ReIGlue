@@ -264,6 +264,77 @@ void TestForced() {
   ParseFaultSpec("f2:3", spec);
   assert(ForcedFault(spec, 1) == FaultKind::kNone && ForcedFault(spec, 3) == FaultKind::kF2 &&
          ForcedFault(spec, 6) == FaultKind::kF2 && ForcedFault(spec, 7) == FaultKind::kNone);
+  assert(spec.at == FaultAt::kFirstDraw && !ForcedLateF3(spec, 3));
+  // The late positions: an F3 at PASS_END or at the swap, never at the first draw.
+  assert(ParseFaultSpec("f3end:4", spec) && spec.kind == FaultKind::kF3 && spec.every == 4 &&
+         spec.at == FaultAt::kPassEnd);
+  assert(ForcedFault(spec, 4) == FaultKind::kNone);
+  assert(ForcedLateF3(spec, 4) && ForcedLateF3(spec, 8) && !ForcedLateF3(spec, 5));
+  assert(ParseFaultSpec("f3swap:2", spec) && spec.at == FaultAt::kSwap && spec.every == 2);
+  assert(ForcedFault(spec, 2) == FaultKind::kNone && ForcedLateF3(spec, 2));
+  assert(!ParseFaultSpec("f2end:2", spec) && spec.every == 0 && !ForcedLateF3(spec, 2));
+  assert(!ParseFaultSpec("f3swap:0", spec) && !ParseFaultSpec("f3end", spec));
+  assert(ParseFaultSpec("f3:2", spec) && spec.at == FaultAt::kFirstDraw);
+}
+
+void TestFlipSamples() {
+  // Off, or a count the flip does not know: as asked.
+  assert(FlippedSamples(0, 5, 4) == 4 && FlippedSamples(3, 5, 8) == 8 &&
+         FlippedSamples(3, 5, 0) == 0);
+  // Every 3 granted scopes: 0-2 as asked, 3-5 the other, 6-8 as asked.
+  for (uint64_t g = 0; g < 9; ++g) {
+    const bool flipped = g >= 3 && g < 6;
+    assert(FlippedSamples(3, g, 4) == (flipped ? 2u : 4u));
+    assert(FlippedSamples(3, g, 2) == (flipped ? 4u : 2u));
+  }
+  assert(FlippedSamples(1, 0, 4) == 4 && FlippedSamples(1, 1, 4) == 2 &&
+         FlippedSamples(1, 2, 4) == 4);
+}
+
+// The recorder's order at a PASS_BEGIN (Fh1SceneSurface::OnPassBegin): the scope still open is
+// closed first, its F3 starts a hold, and only then the new scope's grant is decided.
+void TestBeginOrder() {
+  MarkedScope s;
+  Holds holds;
+  const uint64_t frame = 10;
+  s.Begin(Mark(1, true), true);
+  s.OnDraw(ClearView());
+  const MarkClose closed = s.Close();
+  assert(!s.open() && closed.fault == FaultKind::kF3 && closed.reason == Reason::kF3NoPassEnd &&
+         closed.hand_off);
+  assert(holds.Fault(closed.reason, frame) == Holds::kFrames);
+  const Grant g = DecideGrant(Mark(2, true), 4, Reason::kNone, holds.held(frame), true);
+  assert(!g.granted && g.fault == FaultKind::kNone);
+  s.Open(Mark(2, true), g.granted);
+  assert(s.state() == MarkState::kRefused && s.serial() == 2);
+  // Deciding before the close (the old order) would have granted it.
+  assert(DecideGrant(Mark(2, true), 4, Reason::kNone, false, true).granted);
+}
+
+// Which draws the recorder looks at: a granted scope's, and the first draw of any scope.
+void TestWatchesDraws() {
+  MarkedScope s;
+  assert(!s.watches_draws());
+  s.Begin(Mark(1, false), false);  // probe
+  assert(s.watches_draws());
+  s.OnDraw(TiledDraw());
+  assert(!s.watches_draws());
+  s.Begin(Mark(2, true), false);  // refused
+  assert(s.watches_draws());
+  s.OnDraw(ClearView());
+  assert(!s.watches_draws());
+  s.Begin(Mark(3, true), true);  // granted: every draw until PASS_END
+  assert(s.watches_draws());
+  s.OnDraw(ClearView());
+  assert(s.watches_draws());
+  s.OnClearingColorResolve();
+  assert(s.watches_draws());
+  s.End(3);
+  assert(!s.watches_draws());
+  // F2 at the first draw: Refused, nothing more to look at.
+  s.Begin(Mark(4, true), true);
+  s.OnDraw(SceneDraw());
+  assert(s.state() == MarkState::kRefused && !s.watches_draws());
 }
 
 void TestEnds() {
@@ -457,6 +528,19 @@ void TestEdram() {
   assert(kSceneTiles == 720);
   assert(InSceneEdram(0) && InSceneEdram(719) && InSceneEdram(720) && InSceneEdram(1439));
   assert(!InSceneEdram(1440) && !InSceneEdram(2047));
+  // The 12-bit base fields wrap as EDRAM does (2048 tiles).
+  assert(InSceneEdram(2048) && InSceneEdram(2048 + 1439) && !InSceneEdram(2048 + 1440) &&
+         !InSceneEdram(4095));
+  // The tiled layout needs 4x: the same pitch and depth base at 2x or 1x is not the tiles'.
+  DrawFields tiled = TiledDraw();
+  assert(IsTiledLayout(tiled));
+  tiled.msaa = kMsaa2X;
+  assert(!IsTiledLayout(tiled) && !IsTorn(2, tiled));
+  tiled.msaa = kMsaa1X;
+  assert(!IsTiledLayout(tiled));
+  tiled = TiledDraw();
+  tiled.depth_base = 720;
+  assert(!IsTiledLayout(tiled));
   assert(FaultColumnOf(Reason::kF3Overlap) == Fault::kNotRouted);
   assert(FaultColumnOf(Reason::kF3ResolvedDraw) == Fault::kResolvedSignatureDraw);
   assert(FaultColumnOf(Reason::kF3NoPassEnd) == Fault::kAtSwap);
@@ -501,6 +585,9 @@ int main() {
   TestResolvedDraw();
   TestFirstDraw();
   TestForced();
+  TestFlipSamples();
+  TestBeginOrder();
+  TestWatchesDraws();
   TestEnds();
   TestTorn();
   TestLedger();

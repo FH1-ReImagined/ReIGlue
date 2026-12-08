@@ -1346,7 +1346,10 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     return true;
   }
 
-  // FH1 (0690, test only): the scene's resolves are made from the scene image.
+  // FH1 (0690, test only): the scene's resolves are made from the scene image. (0691: Update,
+  // UpdateFull and PredictRenderPassKey read the surface through fh1_scene_surface(); this test
+  // keeps the member, through the accessor the compiler allocates this function's registers
+  // differently. A build that makes the accessor a compile-time nullptr changes this line too.)
   if (fh1_scene_surface_) {
     fh1_scene_surface_->NoteResolve();
     if (fh1_scene_surface_->TakesResolve(resolve_info)) {
@@ -1705,12 +1708,12 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
                                      uint32_t normalized_color_mask, const Shader& vertex_shader) {
   // FH1 (0690, test only): the routing is an input the registers do not show; leaving it, the
   // accumulated bindings still point at the scene image.
-  if (fh1_scene_surface_ && fh1_scene_surface_->RoutingChanges()) {
+  if (Fh1SceneSurface* const scene = fh1_scene_surface(); scene && scene->RoutingChanges()) {
     update_reuse_valid_ = false;
-    if (!fh1_scene_surface_->routed()) {
+    if (!scene->routed()) {
       ResetAccumulatedRenderTargets();
     }
-    fh1_scene_surface_->NoteRoutingUpdated();
+    scene->NoteRoutingUpdated();
   }
   if (GetPath() != Path::kHostRenderTargets || !REXCVAR_GET(vulkan_render_target_update_reuse)) {
     update_reuse_valid_ = false;
@@ -1781,9 +1784,9 @@ bool VulkanRenderTargetCache::UpdateFull(bool is_rasterization_done,
                                          uint32_t normalized_color_mask,
                                          const Shader& vertex_shader) {
   // FH1 (0690, test only): a routed draw binds the scene image (no keys, ownership or transfers).
-  if (fh1_scene_surface_ && fh1_scene_surface_->routed()) {
-    return fh1_scene_surface_->UpdateRouted(is_rasterization_done, normalized_depth_control,
-                                            normalized_color_mask);
+  if (Fh1SceneSurface* const scene = fh1_scene_surface(); scene && scene->routed()) {
+    return scene->UpdateRouted(is_rasterization_done, normalized_depth_control,
+                               normalized_color_mask);
   }
   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
                                  normalized_color_mask, vertex_shader)) {
@@ -1925,7 +1928,8 @@ bool VulkanRenderTargetCache::PredictRenderPassKey(BindingPrediction& prediction
   // FH1 (0690, test only): a walked draw the scene image would take. It binds the image, which is
   // in no key; Update resets the accumulated bindings when the routing stops, so the stock draw
   // after the scope accumulates from none.
-  if (fh1_scene_surface_ && fh1_scene_surface_->PredictRenderPassKey(key_out)) {
+  if (const Fh1SceneSurface* const scene = fh1_scene_surface();
+      scene && scene->PredictRenderPassKey(key_out)) {
     prediction = BindingPrediction();
     return true;
   }

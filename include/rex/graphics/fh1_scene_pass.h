@@ -711,9 +711,8 @@ inline Grant DecideGrant(const BeginMark& m, uint32_t samples, Reason static_rea
 
 // The re-arm: an F2 or F3 starts a hold of the capability bit, 300 frames for the first fault of
 // its reason in the session, doubled each time that reason repeats (300, 600, 1200); the 4th fault
-// of one reason keeps the bit clear for the rest of the session. Overlapping holds end at the
-// latest end. A fault while the bit is already clear (a hold active, or stuck) begins no hold and
-// is no repeat: one bad scope can fault at many draws, and the frames the game latched before it
+// of one reason keeps the bit clear for the rest of the session. Holds never overlap: a fault
+// while the bit is already clear (a hold active, or stuck) begins no hold and is no repeat: one bad scope can fault at many draws, and the frames the game latched before it
 // could read the bit are not new faults. `frame` counts the frames the backend has ended (the
 // swaps), so the frame being recorded is `frame`.
 class Holds {
@@ -743,10 +742,9 @@ class Holds {
     }
     const uint32_t frames = kFrames << (n - 1);
     ++holds_begun_;
-    if (frame + frames > hold_end_) {
-      hold_end_ = frame + frames;
-      hold_reason_ = reason;
-    }
+    // Not held, so hold_end_ <= frame: the new hold always ends later.
+    hold_end_ = frame + frames;
+    hold_reason_ = reason;
     return frames;
   }
   bool held(uint64_t frame) const { return stuck_ || frame < hold_end_; }
@@ -806,11 +804,14 @@ inline bool IsTorn(uint32_t scenario_drawn, const DrawFields& f) {
 }
 
 // The scene's EDRAM: colour tiles [0, 720), depth [720, 1440) (1280x720 at 1x, 32 bpp). A binding
-// overlaps when one of its written bases is inside (the base, not its extent: a target that
-// starts below 1440 overlaps, one that starts above and wraps around EDRAM is not seen; the
-// game's bindings in the scene never wrap, measured: no other binding in any scope).
+// overlaps when one of its written bases is inside, the base taken modulo EDRAM's 2048 tiles (the
+// 12-bit base fields wrap as the EDRAM does). The base, not its extent: a target that starts above
+// 1440 and wraps around the end of EDRAM into the scene is not seen; the game's bindings in the
+// scene never wrap, measured: no other binding in any scope.
 constexpr uint32_t kSceneTiles = (kWidth / kTileWidthSamples) * (kHeight / kTileHeightSamples);
-inline bool InSceneEdram(uint32_t base_tiles) { return base_tiles < kDepthBase + kSceneTiles; }
+inline bool InSceneEdram(uint32_t base_tiles) {
+  return (base_tiles % kEdramTiles) < kDepthBase + kSceneTiles;
+}
 
 // The scope of the marks (the contract of R1-DESIGN 1.3): Idle -> Armed at a granted PASS_BEGIN
 // -> Active at the first draw (the clear view; anything else is F2: Refused, the frame stock) ->
@@ -848,14 +849,51 @@ class MarkedScope {
   bool active() const { return state_ == MarkState::kActive; }
   uint32_t serial() const { return serial_; }
 
-  // PASS_BEGIN, after DecideGrant. A scope still open is closed first (what that found).
-  MarkClose Begin(const BeginMark& m, bool granted) {
-    const MarkClose closed = Close();
+  // PASS_BEGIN: Close the scope still open first (an F3 found there starts a hold, which the grant
+  // of the new scope must see), then DecideGrant, then Open. Begin does both for the lookahead's
+  // guess and the tests.
+  MarkClose Close() {
+    MarkClose c;
+    switch (state_) {
+      case MarkState::kIdle:
+        break;
+      case MarkState::kProbe:
+      case MarkState::kRefused:
+        c.unended = true;
+        break;
+      case MarkState::kArmed:
+        c.empty = true;
+        c.fault = FaultKind::kF3;
+        c.reason = Reason::kF3NoPassEnd;
+        break;
+      case MarkState::kActive:
+        c.hand_off = true;
+        [[fallthrough]];
+      case MarkState::kResolved:
+        c.fault = FaultKind::kF3;
+        c.reason = Reason::kF3NoPassEnd;
+        break;
+    }
+    state_ = MarkState::kIdle;
+    return c;
+  }
+  void Open(const BeginMark& m, bool granted) {
     state_ = granted ? MarkState::kArmed : m.surface() ? MarkState::kRefused : MarkState::kProbe;
     scenario_drawn_ = m.scenario_drawn;
     serial_ = m.serial;
     first_draw_ = true;
+  }
+  MarkClose Begin(const BeginMark& m, bool granted) {
+    const MarkClose closed = Close();
+    Open(m, granted);
     return closed;
+  }
+
+  // Whether a draw can change anything: a granted scope, or the first draw of any scope (the torn
+  // check). The other draws of a probe or refused scope (the whole tiled scene) are stock without
+  // a look at their registers.
+  bool watches_draws() const {
+    return state_ >= MarkState::kArmed || (state_ != MarkState::kIdle && first_draw_);
   }
 
   // A draw. `forced`: a forced fault for this scope (FORZA_TEST_SCENE_SURFACE_FAULT), taken at its
@@ -973,67 +1011,72 @@ class MarkedScope {
   }
 
  private:
-  MarkClose Close() {
-    MarkClose c;
-    switch (state_) {
-      case MarkState::kIdle:
-        break;
-      case MarkState::kProbe:
-      case MarkState::kRefused:
-        c.unended = true;
-        break;
-      case MarkState::kArmed:
-        c.empty = true;
-        c.fault = FaultKind::kF3;
-        c.reason = Reason::kF3NoPassEnd;
-        break;
-      case MarkState::kActive:
-        c.hand_off = true;
-        [[fallthrough]];
-      case MarkState::kResolved:
-        c.fault = FaultKind::kF3;
-        c.reason = Reason::kF3NoPassEnd;
-        break;
-    }
-    state_ = MarkState::kIdle;
-    return c;
-  }
-
   MarkState state_ = MarkState::kIdle;
   uint32_t scenario_drawn_ = 0;
   uint32_t serial_ = 0;
   bool first_draw_ = false;
 };
 
-// FORZA_TEST_SCENE_SURFACE_FAULT=f2:<n>|f3:<n>: every n-th granted scope (from 1) gets that fault
-// at its first draw (with the marks or the test switch's pattern). Anything else: off.
+// FORZA_TEST_SCENE_SURFACE_FAULT=f2:<n>|f3:<n>|f3end:<n>|f3swap:<n>: every n-th granted scope
+// (from 1) gets that fault: f2 and f3 at its first draw (the earliest point of the frame), f3end at
+// its PASS_END (the post chain still to come), f3swap at the frame's swap (the latest point), so
+// that the run-ahead is measured where a late F3 falls (with the marks or the test switch's
+// pattern; the pattern has no PASS_END: f3end there falls at the swap). Anything else: off.
+enum class FaultAt : uint8_t { kFirstDraw, kPassEnd, kSwap };
 struct FaultSpec {
   FaultKind kind = FaultKind::kNone;
   uint32_t every = 0;
+  FaultAt at = FaultAt::kFirstDraw;
 };
 inline bool ParseFaultSpec(const char* text, FaultSpec& out) {
   out = FaultSpec();
   if (!text || !*text) {
     return true;
   }
-  FaultKind kind;
-  if (!std::strncmp(text, "f2:", 3)) {
-    kind = FaultKind::kF2;
-  } else if (!std::strncmp(text, "f3:", 3)) {
-    kind = FaultKind::kF3;
-  } else {
-    return false;
+  static constexpr struct {
+    const char* prefix;
+    FaultKind kind;
+    FaultAt at;
+  } kForms[] = {{"f2:", FaultKind::kF2, FaultAt::kFirstDraw},
+                {"f3:", FaultKind::kF3, FaultAt::kFirstDraw},
+                {"f3end:", FaultKind::kF3, FaultAt::kPassEnd},
+                {"f3swap:", FaultKind::kF3, FaultAt::kSwap}};
+  for (const auto& form : kForms) {
+    const size_t length = std::strlen(form.prefix);
+    if (std::strncmp(text, form.prefix, length)) {
+      continue;
+    }
+    const uint32_t every = ParseFailEvery(text + length);
+    if (!every) {
+      return false;
+    }
+    out.kind = form.kind;
+    out.every = every;
+    out.at = form.at;
+    return true;
   }
-  const uint32_t every = ParseFailEvery(text + 3);
-  if (!every) {
-    return false;
-  }
-  out.kind = kind;
-  out.every = every;
-  return true;
+  return false;
 }
+// The forced fault of a granted scope at its first draw.
 inline FaultKind ForcedFault(const FaultSpec& spec, uint64_t granted_scope) {
-  return spec.every && granted_scope % spec.every == 0 ? spec.kind : FaultKind::kNone;
+  return spec.every && spec.at == FaultAt::kFirstDraw && granted_scope % spec.every == 0
+             ? spec.kind
+             : FaultKind::kNone;
+}
+// Whether a granted scope gets a forced F3 later (at its PASS_END or the swap).
+inline bool ForcedLateF3(const FaultSpec& spec, uint64_t granted_scope) {
+  return spec.every && spec.at != FaultAt::kFirstDraw && granted_scope % spec.every == 0;
+}
+
+// FORZA_TEST_SCENE_SURFACE_FLIP_SAMPLES=<n> (test only): the sample count a granted scope asks for
+// (the mark's, or the test switch's) is swapped between 2 and 4 for scopes n .. 2n-1, 3n .. 4n-1,
+// ... (counted from 0 over the granted scopes), so a session changes the image's sample count
+// every n granted scenes (the image of the old count is freed once the GPU is done with it).
+inline uint32_t FlippedSamples(uint32_t every, uint64_t granted_before, uint32_t asked) {
+  if (!every || (asked != 2 && asked != 4) || !((granted_before / every) & 1)) {
+    return asked;
+  }
+  return asked == 4 ? 2 : 4;
 }
 
 // The draws that read this frame's WorldRender (9 pixel shaders) or WorldDepth (2) as a

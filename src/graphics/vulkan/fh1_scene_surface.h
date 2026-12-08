@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <rex/graphics/fh1_scene_pass.h>
 #include <rex/graphics/registers.h>
@@ -109,7 +110,10 @@ class Fh1SceneSurface {
   void WalkSwap();
   bool PredictRenderPassKey(RenderPassKey& key_out) const;
 
-  // Frees the image and its framebuffer (the cache frees its render passes and framebuffers).
+  // Frees the image and its framebuffer (the cache frees its render passes and framebuffers). The
+  // trim, the cache clear and the shutdown come with the queue idle: the image, and the images of an
+  // earlier sample count still waiting, are destroyed at once. kSamples (in the middle of a frame)
+  // only detaches the image: it waits in retired_ for the submissions that may use it.
   void Release(fh1_scene_pass::FreeCause cause);
 
   // The frame's end; `refuse_next` (the scene/HUD split, VR stereo) keeps the next frame stock
@@ -132,7 +136,11 @@ class Fh1SceneSurface {
  private:
   void FieldsFromRegisters(const RegisterFile& regs, fh1_scene_pass::DrawFields& f) const;
   bool EnsureImage();
-  void DestroyImage();
+  // Detaches the image from the cache's bindings and destroys it, or (`retire`) queues it with the
+  // current submission in retired_.
+  void DestroyImage(bool retire = false);
+  // Destroys the retired images whose submissions are done (`all`: the queue is idle).
+  void FreeRetired(bool all);
   void Bind(uint32_t used_bits);
   bool EnterImageRenderPass();
   void DebugFill();
@@ -208,6 +216,9 @@ class Fh1SceneSurface {
   bool marks_ = false;
   fh1_scene_pass::MarkedScope mark_scope_;
   fh1_scene_pass::FaultSpec fault_spec_;
+  bool late_f3_ = false;          // a forced F3 owed at this scope's PASS_END or the swap
+  uint32_t flip_samples_ = 0;     // FORZA_TEST_SCENE_SURFACE_FLIP_SAMPLES
+  uint32_t retired_logs_ = 0;
   fh1_scene_pass::Holds holds_;
   uint64_t granted_scopes_ = 0;
   uint64_t frame_index_ = 0;  // frames ended (the swaps)
@@ -225,6 +236,16 @@ class Fh1SceneSurface {
   bool walk_marks_ = false, walk_resume_marks_ = false;
   fh1_scene_pass::MarkedScope walk_mark_scope_;
   fh1_scene_pass::MarkedScope walk_resume_mark_scope_;
+  // Last, so that the members the per-draw code reads keep their offsets.
+  const uint32_t switch_samples_;  // the test switch's (0: made for the marks)
+  // 0691: images of an earlier sample count (SetSamples in the middle of a frame) and the last
+  // submission that may use them (frames in flight still draw to or resolve from them).
+  struct Retired {
+    VulkanRenderTargetCache::RenderTarget* image[2];
+    VkFramebuffer framebuffer;
+    uint64_t submission;
+  };
+  std::vector<Retired> retired_;
 };
 
 }  // namespace rex::graphics::vulkan

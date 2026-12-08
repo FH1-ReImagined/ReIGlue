@@ -84,7 +84,11 @@ void CommandProcessor::Fh1SceneRunAheadRequest(uint32_t fault_kind, uint32_t rea
     return;
   }
   // The write pointer as a ring position, from the last swap the decoder read (the guest never
-  // writes a ring's length past the decoder).
+  // writes a ring's length past the decoder). A diagnostic, with two known limits: the distance
+  // is taken modulo the ring's size from that swap's index, so it would undercount if the guest
+  // were a whole ring ahead of that swap; and rec_swaps counts only while a surface exists (from
+  // the first mark), so a surface made late (a static cause that clears, a live render-scale
+  // change) would skew the measures after it.
   const uint64_t last_position =
       ra->positions[dec % RunAhead::kHistory].load(std::memory_order_relaxed);
   const uint32_t last_index = ra->indices[dec % RunAhead::kHistory].load(std::memory_order_relaxed);

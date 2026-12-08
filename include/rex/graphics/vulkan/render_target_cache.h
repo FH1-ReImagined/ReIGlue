@@ -148,7 +148,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   Fh1SceneSurface* Fh1SceneSurfaceForMarks(uint32_t& reason_out);
   // The host's sample count for the draw being recorded: the guest's, or the scene image's.
   xenos::MsaaSamples Fh1SceneSamples(xenos::MsaaSamples guest) const {
-    return fh1_scene_surface_ ? Fh1SceneSamplesRouted(guest) : guest;
+    return fh1_scene_surface() ? Fh1SceneSamplesRouted(guest) : guest;
   }
   bool SeedNativeHud(VulkanRenderTargetCache& scene, uint32_t width, uint32_t height);
   bool CopyHdrScene(VkImage destination, uint32_t width, uint32_t height);

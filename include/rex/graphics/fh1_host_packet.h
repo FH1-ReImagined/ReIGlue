@@ -86,7 +86,9 @@ enum Op : uint32_t {
   // 0691: the scene marks of the FH1 native renderer's R1 (the world scene on one host image with
   // N samples; rex/graphics/fh1_scene_pass.h has the contract). Handled on the decoder when it
   // reads them (the pipeline lookahead walks them too) and on the recorder in stream order. The
-  // game sends one pair for every world scene, whether or not it lowered the scene for R1.
+  // game sends one pair for every world scene, whether or not it lowered the scene for R1. Sent
+  // as their own NOP packets only: inside a kOpRef message they are not routed (they would be
+  // logged as an unknown op).
   // The scene begins (before D3D's surface set and its clear): [2] serial, [3] kind
   // (kScenePassKindScene), [4] flags (kScenePassSurface: the game drew this scene one-pass for the
   // image; kScenePassProbe otherwise), [5] the scenario the settings layer asked for, [6] the
