@@ -101,10 +101,6 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/ui/vulkan/util.h>
 
 // Legacy backend compatibility aliases for shared readback controls.
-REXCVAR_DEFINE_BOOL(shader_prebuild_only, false, "GPU/Vulkan",
-                    "Create the stored and prebuild-listed pipelines, save the driver's cache "
-                    "and exit before the game starts (the launcher's Prebuild shaders step)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // FH1 (#913): with the breadcrumbs, the work recorded before each draw counted and kept in the
 // trail, and on VK_AMD_buffer_marker a second marker before a draw that had such work, once that
 // work has finished (fh1_device_lost_trail.h). Off: none of it is recorded, so the command

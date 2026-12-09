@@ -12,6 +12,7 @@
 #include "../vulkan/fh1_submission_watch.h"
 #include <algorithm>
 #include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -34,6 +35,7 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/shader_prebuild.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
 #include <rex/kernel/xboxkrnl/video.h>
@@ -173,6 +175,18 @@ void D3D12CommandProcessor::InitializeShaderStorage(const std::filesystem::path&
                                                     uint32_t title_id, bool blocking) {
   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
+  if (REXCVAR_GET(shader_prebuild_only)) {
+    // FH1 (#1074, patch 1300): the launcher's "Prebuild shaders", as on Vulkan. Every stored
+    // pipeline has been queued or created by InitializeShaderStorage; EndSubmission creates
+    // what is still queued on this thread and waits for the creation threads' pipelines in
+    // flight, so the driver has seen all of them. The guest has not started; nothing else is
+    // needed from this run.
+    pipeline_cache_->EndSubmission();
+    REXGPU_INFO("{}", kShaderPrebuildCompleteLine);
+    rex::FlushLogging();
+    std::fflush(nullptr);
+    std::_Exit(0);
+  }
 }
 
 bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
@@ -880,6 +894,16 @@ std::string D3D12CommandProcessor::GetWindowTitleText() const {
 }
 
 bool D3D12CommandProcessor::SetupContext() {
+  // FH1 (#1074, patch 1300): a prebuild run needs the shader storage, which store_shaders off
+  // skips (InitializeShaderStorage would never run, and the game would start instead of the run
+  // ending); refused before anything is created.
+  if (DecideShaderPrebuildStart(REXCVAR_GET(shader_prebuild_only), REXCVAR_GET(store_shaders)) ==
+      ShaderPrebuildStart::kRefuseNoStorage) {
+    REXGPU_ERROR("{}", kShaderPrebuildNoStorageLine);
+    rex::FlushLogging();
+    std::fflush(nullptr);
+    std::_Exit(kShaderPrebuildRefusedExitCode);
+  }
   if (!CommandProcessor::SetupContext()) {
     REXGPU_ERROR("Failed to initialize base command processor context");
     return false;
