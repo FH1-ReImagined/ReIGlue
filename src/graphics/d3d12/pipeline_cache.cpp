@@ -528,13 +528,23 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
   if (!pipeline_stored_descriptions.empty()) {
     uint64_t pipeline_creation_start_ = rex::chrono::Clock::QueryHostTickCount();
 
+    // 1290: progress lines from 0 to the number of stored descriptions.
+    {
+      std::lock_guard<std::mutex> lock(replay_progress_lock_);
+      replay_progress_log_ = &warmup;
+      replay_progress_.Reset(pipeline_stored_descriptions.size());
+      warmup.Progress(0, pipeline_stored_descriptions.size());
+    }
+
     // Launch additional creation threads to use all cores to create
     // pipelines faster. Will also be using the main thread, so minus 1.
+    // 1290 (as xenia-canary 64e51c544e): up to the needed count; the loop
+    // compared with the original count, so no thread was ever added.
     size_t creation_thread_original_count = creation_threads_.size();
     size_t creation_thread_needed_count =
         std::max(std::min(pipeline_stored_descriptions.size(), logical_processor_count) - size_t(1),
                  creation_thread_original_count);
-    while (creation_threads_.size() < creation_thread_original_count) {
+    while (creation_threads_.size() < creation_thread_needed_count) {
       size_t creation_thread_index = creation_threads_.size();
       std::unique_ptr<rex::thread::Thread> creation_thread = rex::thread::Thread::Create(
           {}, [this, creation_thread_index]() { CreationThread(creation_thread_index); });
@@ -640,17 +650,24 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
       COUNT_profile_set("gpu/pipeline_cache/pipelines", pipelines_.size());
       if (!creation_threads_.empty()) {
         // Submit the pipeline for creation to any available thread.
+        new_pipeline->counts_replay_progress = true;
         {
           std::lock_guard<std::mutex> lock(creation_request_lock_);
           creation_queue_.push(new_pipeline);
         }
         creation_request_cond_.notify_one();
       } else {
+        // Serial: no creation thread (one description, or one logical
+        // processor, with d3d12_pipeline_creation_threads=0).
         new_pipeline->state.store(CreateD3D12Pipeline(pipeline_runtime_description),
                                   std::memory_order_release);
+        CountReplayProgress(1);
       }
       ++pipelines_created;
     }
+    // The skipped descriptions (already known, a shader missing or not
+    // translated, no root signature) are done too.
+    CountReplayProgress(pipeline_stored_descriptions.size() - pipelines_created);
 
     if (!creation_threads_.empty()) {
       CreateQueuedPipelinesOnProcessorThread();
@@ -662,29 +679,40 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
           // CreateQueuedPipelinesOnProcessorThread.
         }
         creation_request_cond_.notify_all();
+        // Each added thread ends its current pipeline, then exits.
         while (creation_threads_.size() > creation_thread_original_count) {
           rex::thread::Wait(creation_threads_.back().get(), false);
           creation_threads_.pop_back();
         }
-        bool await_creation_completion_event;
         {
           // Cleanup so additional threads can be created later again.
           std::lock_guard<std::mutex> lock(creation_request_lock_);
           creation_threads_shutdown_from_ = SIZE_MAX;
-          // If the invocation is blocking, all the shader storage
-          // initialization is expected to be done before proceeding, to avoid
-          // latency in the command processor after the invocation.
-          await_creation_completion_event = blocking && creation_threads_busy_ != 0;
-          if (await_creation_completion_event) {
-            creation_completion_event_->Reset();
-            creation_completion_set_event_ = true;
-          }
-        }
-        if (await_creation_completion_event) {
-          creation_request_cond_.notify_one();
-          rex::thread::Wait(creation_completion_event_.get(), false);
         }
       }
+      // If the invocation is blocking, all the shader storage initialization
+      // is expected to be done before proceeding, to avoid latency in the
+      // command processor after the invocation. 1290 (as xenia-canary
+      // 64e51c544e): also when no thread was added, since the threads kept for
+      // play may each still be creating a pipeline taken from the queue.
+      bool await_creation_completion_event;
+      {
+        std::lock_guard<std::mutex> lock(creation_request_lock_);
+        await_creation_completion_event = blocking && creation_threads_busy_ != 0;
+        if (await_creation_completion_event) {
+          creation_completion_event_->Reset();
+          creation_completion_set_event_ = true;
+        }
+      }
+      if (await_creation_completion_event) {
+        creation_request_cond_.notify_one();
+        rex::thread::Wait(creation_completion_event_.get(), false);
+      }
+    }
+    {
+      // When not blocking, creations still running now are not counted.
+      std::lock_guard<std::mutex> lock(replay_progress_lock_);
+      replay_progress_log_ = nullptr;
     }
 
     REXGPU_INFO(
@@ -3234,6 +3262,10 @@ void PipelineCache::CreationThread(size_t thread_index) {
       pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
                                       std::memory_order_release);
     }
+    // While still busy, so a blocking replay's wait returns after the count.
+    if (pipeline_to_create->counts_replay_progress) {
+      CountReplayProgress(1);
+    }
 
     // Pipeline created - the thread is not busy anymore, safe to set the
     // completion event if needed (at the next iteration, or in some other
@@ -3260,10 +3292,27 @@ void PipelineCache::CreateQueuedPipelinesOnProcessorThread() {
     PipelineRuntimeDescription runtime_description;
     if (!PrepareRuntimeDescriptionForQueuedCreation(pipeline_to_create, runtime_description)) {
       pipeline_to_create->state.store(nullptr, std::memory_order_release);
+      if (pipeline_to_create->counts_replay_progress) {
+        CountReplayProgress(1);
+      }
       continue;
     }
     pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
                                     std::memory_order_release);
+    if (pipeline_to_create->counts_replay_progress) {
+      CountReplayProgress(1);
+    }
+  }
+}
+
+void PipelineCache::CountReplayProgress(size_t count) {
+  std::lock_guard<std::mutex> lock(replay_progress_lock_);
+  if (!replay_progress_log_) {
+    return;
+  }
+  size_t done = replay_progress_.Add(count);
+  if (done) {
+    replay_progress_log_->Progress(done, replay_progress_.total());
   }
 }
 
