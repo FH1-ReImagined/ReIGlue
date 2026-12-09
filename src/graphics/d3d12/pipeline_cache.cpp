@@ -548,7 +548,11 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
       size_t creation_thread_index = creation_threads_.size();
       std::unique_ptr<rex::thread::Thread> creation_thread = rex::thread::Thread::Create(
           {}, [this, creation_thread_index]() { CreationThread(creation_thread_index); });
-      assert_not_null(creation_thread);
+      if (!creation_thread) {
+        // Replay with the threads there are; a null one must not reach the
+        // joins below.
+        break;
+      }
       creation_thread->set_name("D3D12 Pipelines");
       creation_threads_.push_back(std::move(creation_thread));
     }
