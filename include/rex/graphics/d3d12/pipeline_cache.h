@@ -33,12 +33,17 @@
 #include <rex/graphics/primitive_processor.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/shader_warmup_progress.h>
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
 #include <rex/platform.h>
 #include <rex/string/buffer.h>
 #include <rex/thread.h>
 #include <rex/ui/d3d12/d3d12_api.h>
+
+namespace rex::graphics {
+class ShaderWarmupLog;
+}  // namespace rex::graphics
 
 namespace rex::graphics::d3d12 {
 
@@ -350,6 +355,9 @@ class PipelineCache {
     D3D12Shader::D3D12Translation* pending_vertex_shader = nullptr;
     D3D12Shader::D3D12Translation* pending_pixel_shader = nullptr;
     uint8_t priority = 0;
+    // 1290: queued by the storage replay, its creation counts in the replay's
+    // progress. Set before it is queued, not changed after.
+    bool counts_replay_progress = false;
   };
   struct PipelineCreationPriorityComparator {
     bool operator()(const Pipeline* a, const Pipeline* b) const {
@@ -419,6 +427,16 @@ class PipelineCache {
   // creation_request_cond_ when set.
   size_t creation_threads_shutdown_from_ = SIZE_MAX;
   std::vector<std::unique_ptr<rex::thread::Thread>> creation_threads_;
+
+  // 1290: the storage replay's SHADER_WARMUP progress. Each stored description counts once: when
+  // its pipeline creation ends (on a creation thread, in CreateQueuedPipelinesOnProcessorThread or
+  // on the serial path; created or failed), or at once when the replay skips it. Only pipelines
+  // marked counts_replay_progress count, and only while replay_progress_log_ is set.
+  void CountReplayProgress(size_t count);
+  std::mutex replay_progress_lock_;
+  // Protected with replay_progress_lock_, as is the log line.
+  const ShaderWarmupLog* replay_progress_log_ = nullptr;
+  ShaderWarmupProgressCounter replay_progress_;
 };
 
 }  // namespace rex::graphics::d3d12
