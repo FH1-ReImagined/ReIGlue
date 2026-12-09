@@ -88,6 +88,13 @@ target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)
 add_test(NAME vulkan.pipeline_retirement COMMAND pipeline_retirement_test)
 
+# 1290: the startup warm-up's progress lines (Direct3D 12's storage replay), header only, with
+# threads.
+add_executable(shader_warmup_progress_test shader_warmup_progress_test.cpp)
+target_include_directories(shader_warmup_progress_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(shader_warmup_progress_test PRIVATE Threads::Threads)
+add_test(NAME gpu.shader_warmup_progress COMMAND shader_warmup_progress_test)
+
 # PPC instruction tests (requires PPC toolchain)
 add_subdirectory(ppc)
 
