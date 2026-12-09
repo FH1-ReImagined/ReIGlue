@@ -180,3 +180,8 @@ add_test(NAME vulkan.driver_cache_file COMMAND driver_cache_file_test)
 add_executable(shader_pack_file_test shader_pack_file_test.cpp)
 target_include_directories(shader_pack_file_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME vulkan.shader_pack_file COMMAND shader_pack_file_test)
+
+# FH1 (1300, #1074): the shader prebuild run's start decision and log lines, header only.
+add_executable(shader_prebuild_test shader_prebuild_test.cpp)
+target_include_directories(shader_prebuild_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME graphics.shader_prebuild COMMAND shader_prebuild_test)

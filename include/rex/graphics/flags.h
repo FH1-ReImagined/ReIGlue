@@ -20,6 +20,10 @@ REXCVAR_DECLARE(bool, half_pixel_offset);
 REXCVAR_DECLARE(bool, async_shader_compilation);
 REXCVAR_DECLARE(bool, sync_pipeline_creation);
 
+// GPU Shader Storage
+REXCVAR_DECLARE(bool, store_shaders);
+REXCVAR_DECLARE(bool, shader_prebuild_only);
+
 // GPU Resolution / Readback / Queries
 REXCVAR_DECLARE(int32_t, resolution_scale);
 REXCVAR_DECLARE(int32_t, draw_resolution_scale_x);

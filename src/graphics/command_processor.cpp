@@ -147,6 +147,13 @@ REXCVAR_DEFINE_BOOL(sync_pipeline_creation, false, "GPU",
                     "the skipped draws for good.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// FH1 (#1074, patch 1300): every backend's (it was the Vulkan command processor's); see
+// rex/graphics/shader_prebuild.h.
+REXCVAR_DEFINE_BOOL(shader_prebuild_only, false, "GPU",
+                    "Create the stored and prebuild-listed pipelines, save the driver's cache "
+                    "and exit before the game starts (the launcher's Prebuild shaders step)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 // FH1 (#474), after Pinyon Shift's gpu_record_thread (ShiftGlue 9362a07, BSD-3).
 REXCVAR_DEFINE_BOOL(gpu_split_command_processor, false, "GPU",
                     "Decode the game's GPU commands on one thread and apply them (register "
