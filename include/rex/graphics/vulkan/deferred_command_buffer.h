@@ -51,6 +51,12 @@ class DeferredCommandBuffer {
         WriteCommand(Command::kVkBlitImage, sizeof(ArgsVkBlitImage)));
     args.src = src; args.dst = dst; args.region = region;
   }
+  void CmdVkCopyImage(PFN_vkCmdCopyImage copy, VkImage src, VkImage dst,
+                      const VkImageCopy& region) {
+    auto& args = *reinterpret_cast<ArgsVkCopyImage*>(
+        WriteCommand(Command::kVkCopyImage, sizeof(ArgsVkCopyImage)));
+    args = {copy, src, dst, region};
+  }
   // A square cube view is populated from an integer-stride 2D-array resolve.
   void CmdFh1NativeCubeBlit(VkImage src, VkImage dst, const VkImageBlit& region) {
     auto& args = *reinterpret_cast<ArgsFh1NativeCubeBlit*>(
@@ -542,6 +548,7 @@ class DeferredCommandBuffer {
   enum class Command {
     kFh1Dlss,
     kVkBlitImage,
+    kVkCopyImage,
     kFh1NativeCubeBlit,
     kVkBeginRenderPass,
     kVkBeginQuery,
@@ -589,6 +596,11 @@ class DeferredCommandBuffer {
     Fh1Dlss* effect;
     VkImage src, dst;
     Fh1Dlss::FrameInput input;
+  };
+  struct ArgsVkCopyImage {
+    PFN_vkCmdCopyImage copy;
+    VkImage src, dst;
+    VkImageCopy region;
   };
   struct ArgsVkBlitImage {
     VkImage src, dst;
