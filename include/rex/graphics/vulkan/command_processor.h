@@ -145,6 +145,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
 
+#if REX_PLATFORM_MAC
+  const PrimitiveProcessor& GetPrimitiveProcessor() const { return *primitive_processor_; }
+#endif
+
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
     // FH1 (#45, patch 0361): the provider made the device before this processor and keeps it
     // until after it; the constructor keeps the pointer (the virtual provider() call, several
@@ -174,6 +178,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool submission_open() const { return submission_open_; }
   Fh1Dlss* fh1_dlss() const { return fh1_dlss_.get(); }
   bool fh1_split_enabled() const { return fh1_split_enabled_; }
+  // FH1 (0691): the scene surface's feedback word (fh1_host_packet.h kFeedback*), release-stored
+  // big endian at the guest (virtual) address the game's PASS_BEGIN gave.
+  void Fh1SceneWriteFeedback(uint32_t address, uint32_t word);
+  // FH1 (0691): VR stereo wanted (a static cause of the scene surface's capability bit).
+  bool Fh1SceneStereoWanted() { return Fh1StereoWanted(); }
   void Fh1InvalidateBindings() {
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
@@ -824,6 +833,15 @@ class VulkanCommandProcessor : public CommandProcessor {
   // FH1 (#380): ambient occlusion in the world's sun shadow mask (fh1_world_ao.cpp).
   struct Fh1WorldAo;
   Fh1WorldAo* fh1_world_ao_ = nullptr;
+  // 0681 (test only): the picture-test aids FORZA_TEST_PHOTO_LIVE and FORZA_TEST_DUMP_RESOLVE
+  // (src/graphics/fh1_test_aids.h); their state is fh1_test_aids_, the class's last member.
+  struct Fh1TestAids;
+  void Fh1TestAidsSetup();
+  void Fh1TestAidsShutdown();
+  bool Fh1TestAidsDropDraw(const Shader* pixel_shader);
+  bool Fh1TestAidsDropResolve();
+  void Fh1TestAidsResolved(uint32_t written_address, uint32_t written_length);
+  void Fh1TestAidsSwap();
   // FH1 (#551): breadcrumbs per draw, and the report of the draw the GPU was on when the device
   // was lost (fh1_device_lost_trail.h).
   void Fh1BreadcrumbsInitialize();
@@ -937,6 +955,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   // before the right eye's pass) and both eyes, side by side, for the VR client.
   bool Fh1StereoWanted() override;
   void Fh1HostPacket(const uint32_t* words, uint32_t count) override;
+  // FH1 (0691): the R1 scene marks on the recorder (fh1_scene_surface.h), the ledger's
+  // cross-check, and the ring walk of the run-ahead measure (fh1_pipeline_lookahead.cpp).
+  void Fh1ScenePassMark(const uint32_t* words, uint32_t count) override;
+  void Fh1SceneLedgerSegment(uint32_t label) override;
+  bool Fh1SceneCountSwapsAhead(uint32_t ring_dwords, uint32_t& swaps_out) override;
   // FH1 (0670): the pass ledger's backend part (fh1_pass_ledger.cpp): the recorder stages'
   // choices after a draw, the deferred command buffer's size, the GPU profile's tags.
   bool Fh1PassLedgerStages(uint64_t* stages) override;
@@ -1248,6 +1271,10 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   // Temporary storage for memexport stream constants used in the draw.
   std::vector<draw_util::MemExportRange> memexport_ranges_;
+
+  // 0681 (test only): null unless FORZA_TEST_PHOTO_LIVE or FORZA_TEST_DUMP_RESOLVE is set. Last,
+  // so that no other member's offset moves.
+  Fh1TestAids* fh1_test_aids_ = nullptr;
 };
 
 }  // namespace rex::graphics::vulkan

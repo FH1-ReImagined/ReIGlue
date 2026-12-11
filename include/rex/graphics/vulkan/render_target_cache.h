@@ -32,6 +32,7 @@
 namespace rex::graphics::vulkan {
 
 class VulkanCommandProcessor;
+class Fh1SceneSurface;
 
 class VulkanRenderTargetCache final : public RenderTargetCache {
  public:
@@ -141,6 +142,16 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   bool fh1_last_draw_fractional_ = false;
   int fh1_last_draw_window_x_ = 0, fh1_last_draw_window_y_ = 0;
   uint64_t fh1_fractional_tile_resolves_ = 0;
+  // FH1 (0690, test only): the scene surface (vulkan/fh1_scene_surface.h), made only when
+  // FORZA_TEST_SCENE_SURFACE is set; nullptr otherwise.
+  Fh1SceneSurface* fh1_scene_surface() const { return fh1_scene_surface_.get(); }
+  // FH1 (0691): the scene surface for the game's marks, made at the first one when this cache can
+  // take it; nullptr with the static cause (fh1_scene_pass::Reason) otherwise.
+  Fh1SceneSurface* Fh1SceneSurfaceForMarks(uint32_t& reason_out);
+  // The host's sample count for the draw being recorded: the guest's, or the scene image's.
+  xenos::MsaaSamples Fh1SceneSamples(xenos::MsaaSamples guest) const {
+    return fh1_scene_surface() ? Fh1SceneSamplesRouted(guest) : guest;
+  }
   bool SeedNativeHud(VulkanRenderTargetCache& scene, uint32_t width, uint32_t height);
   bool CopyHdrScene(VkImage destination, uint32_t width, uint32_t height);
   bool HasNativeHudColorTarget() const {
@@ -384,6 +395,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint64_t update_reuse_updates_ = 0;
   uint64_t update_reuse_hits_ = 0;
   uint64_t update_reuse_mismatches_ = 0;
+
+  // FH1 (0690): see fh1_scene_surface().
+  friend class Fh1SceneSurface;
+  std::unique_ptr<Fh1SceneSurface> fh1_scene_surface_;
+  xenos::MsaaSamples Fh1SceneSamplesRouted(xenos::MsaaSamples guest) const;
+  // CreateRenderTarget's image height when not 0 (the scene image is taller than an EDRAM RT).
+  uint32_t fh1_create_height_ = 0;
 
   // For host render targets.
 
@@ -974,6 +992,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   PFN_vkCmdFillBuffer fh1_fill_buffer_ = nullptr;
   PFN_vkCmdCopyImage fh1_seed_copy_ = nullptr;
   bool hud_seed_copy_used_ = false;
+  bool hud_seed_blit_reported_ = false;
   uint64_t hud_seed_copy_submission_ = 0;
   uint64_t fh1_stencil_mask_region_submission_[kFh1StencilMaskRegions] = {};
   uint64_t fh1_stencil_mask_submission_ = UINT64_MAX;

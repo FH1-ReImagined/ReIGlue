@@ -42,6 +42,7 @@
 #include "fh1_upload_stats.h"
 #include "fh1_render_target_trim.h"
 #include "fh1_pipeline_lookahead.h"
+#include "fh1_scene_surface.h"
 #include "fh1_submission_watch.h"
 #include "fh1_device_lost_trail.h"
 #include "../fh1_device_lost_report.h"
@@ -49,6 +50,7 @@
 #include <rex/platform.h>
 #include "../fh1_frame_cost.h"
 #include "../fh1_pass_ledger.h"
+#include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
 #if REX_PLATFORM_MAC
 #include <mach/mach.h>
@@ -99,10 +101,6 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/ui/vulkan/util.h>
 
 // Legacy backend compatibility aliases for shared readback controls.
-REXCVAR_DEFINE_BOOL(shader_prebuild_only, false, "GPU/Vulkan",
-                    "Create the stored and prebuild-listed pipelines, save the driver's cache "
-                    "and exit before the game starts (the launcher's Prebuild shaders step)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // FH1 (#913): with the breadcrumbs, the work recorded before each draw counted and kept in the
 // trail, and on VK_AMD_buffer_marker a second marker before a draw that had such work, once that
 // work has finished (fh1_device_lost_trail.h). Off: none of it is recorded, so the command
@@ -117,6 +115,12 @@ REXCVAR_DEFINE_BOOL(gpu_device_lost_setup_breadcrumbs, false, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(fh1_fast_resolve_copy, true, "GPU/Vulkan",
     "Use bit-exact whole-word FH1 cross-scale resolve copies")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+#if REX_PLATFORM_MAC
+REXCVAR_DEFINE_BOOL(fh1_macos_2x_resolve_copy, true, "GPU/Vulkan",
+    "Use direct word addressing for aligned 32-bpp 1x to 2x scene/HUD copies")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload)
+    .debug_only();
+#endif
 REXCVAR_DEFINE_BOOL(fh1_scene_720p_native_hud, false, "GPU/Vulkan",
                     "Experimental FH1: 720p world with a separate native 1440p HUD")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -1199,6 +1203,9 @@ struct FrameCostState {
   bool csv_tried = false;
   // FH1 (#614): the lookahead's totals at the previous frame end (per-frame deltas for the CSV).
   uint64_t skipped_frames = 0, skipped_draws = 0, queued_ahead = 0;
+  // FH1 (0691): the header has the scene surface's columns (a surface made later for the game's
+  // marks has none in this file).
+  bool scene_columns = false;
 };
 
 FrameCostState& GetFrameCostState() {
@@ -1236,7 +1243,8 @@ Fh1ReadbackMissLog& GetReadbackMissLog() {
 // summary of the minute's frames and what the caches hold (fill_snapshot completes it).
 template <typename FillSnapshot>
 void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
-                     uint32_t render_target_count, FillSnapshot&& fill_snapshot) {
+                     uint32_t render_target_count, FillSnapshot&& fill_snapshot,
+                     const Fh1SceneSurface* scene_surface = nullptr) {
   FrameCostState& state = GetFrameCostState();
   fh1_frame_cost::Frame& frame = fh1_frame_cost::Current();
   const auto now = std::chrono::steady_clock::now();
@@ -1253,6 +1261,9 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
     return;
   }
   frame.ms = std::chrono::duration<double, std::milli>(now - state.last).count();
+#if REX_PLATFORM_MAC
+  frame.gpu_wait_ms = frame.submission_thread_wait_ms + frame.device_fence_wait_ms;
+#endif
   const fh1_frame_cost::CpuTimeCheck::State check = state.cpu.check().state();
   state.cpu.EndFrame(precise_cpu_ms, coarse_cpu_ms, frame);
   if (state.cpu.check().state() != check) {
@@ -1285,8 +1296,14 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
             "readback_ms,readback_wait_ms,readbacks_skipped,cpu_per_frame,readbacks_deferred,"
             "bg_pipelines,bg_pipeline_ms,bg_pipeline_max_ms,cpu_write_faults,cpu_write_fault_ms,"
             "held,skipped_draws,queued_ahead,readback_buffers_created,readback_buffers_freed,"
-            "readback_free_ms,cpu_invalidations,cpu_invalidation_ms\n",
+            "readback_free_ms,cpu_invalidations,cpu_invalidation_ms",
             state.csv);
+        // FH1 (0690, test only): the scene surface's columns.
+        if (scene_surface) {
+          std::fputs(Fh1SceneSurface::CsvHeader(), state.csv);
+          state.scene_columns = true;
+        }
+        std::fputc('\n', state.csv);
       }
     }
   }
@@ -1305,7 +1322,7 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
     std::fprintf(state.csv,
                  "%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%u,%u,%llu,%.3f,%u,%llu,%.3f,%u,%llu,%llu,%.3f,%u,"
                  "%.3f,%u,%.3f,%u,%llu,%.3f,%u,%.1f,%.1f,%u,%u,%llu,%.3f,%.3f,%u,%d,%u,"
-                 "%u,%.3f,%.3f,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%u,%.3f\n",
+                 "%u,%.3f,%.3f,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%u,%.3f",
                  std::chrono::duration<double>(
                      std::chrono::system_clock::now().time_since_epoch())
                      .count(),
@@ -1326,10 +1343,24 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
                  frame.held, frame.skipped_draws, frame.queued_ahead,
                  frame.readback_buffers_created, frame.readback_buffers_freed,
                  frame.readback_free_ms, frame.cpu_invalidations, frame.cpu_invalidation_ms);
+    if (scene_surface && state.scene_columns) {
+      std::string scene_row;
+      scene_surface->AppendCsvRow(scene_row);
+      std::fputs(scene_row.c_str(), state.csv);
+    }
+    std::fputc('\n', state.csv);
     if (frame_index % 300 == 0) std::fflush(state.csv);
   }
   if (state.report.OnFrame(frame, t)) {
     REXGPU_WARN("{}", state.report.Line(t));
+#if REX_PLATFORM_MAC
+    if (const auto count = state.report.slow_count()) {
+      const auto& slow = state.report.slow();
+      REXGPU_WARN("Vulkan slow-frame waits: {:.1f} ms for the submission thread, {:.1f} ms for "
+                  "device fences per slow frame ({} frames)",
+                  slow.submission_thread_wait_ms / count, slow.device_fence_wait_ms / count, count);
+    }
+#endif
     state.report.Taken();
   }
   if (state.summary.OnFrame(frame, t)) {
@@ -1751,6 +1782,8 @@ bool VulkanCommandProcessor::SetupContext() {
   // FH1 (#268): the memory layout, before the first allocation it places (and, #858, before
   // the upload rings, which may go to host-visible device-local memory).
   fh1_device_memory::Get().Initialize(vulkan_device);
+  // 0681 (test only): the picture-test aids, when their environment variables are set.
+  Fh1TestAidsSetup();
 
   // 16384 is bigger than any single uniform buffer that Xenia needs, but is the
   // minimum maxUniformBufferRange, thus the safe minimum amount.
@@ -3182,6 +3215,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
   fh1_device_lost_report::Set({});
   fh1_pending_readbacks_.clear();
+  Fh1TestAidsShutdown();
   Fh1WorldAoShutdown();
   Fh1ShadowCompareShutdown();
   ShutdownSubmissionThread();
@@ -5278,6 +5312,16 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   SCOPE_profile_cpu_f("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
+  // 0681 (test only) first: the frame's resolve dump is published before 0690's frame end.
+  if (fh1_test_aids_) [[unlikely]] {
+    Fh1TestAidsSwap();
+  }
+  // FH1 (0690, 0691): the scene surface's frame end; the split and VR stereo refuse it.
+  if (render_target_cache_ && render_target_cache_->fh1_scene_surface()) {
+    render_target_cache_->fh1_scene_surface()->Swap(frame_current_,
+                                                    fh1_split_enabled_ || Fh1StereoWanted());
+    Fh1SceneRecorderSwap();
+  }
 
   if (!graphics_system_)
     return;
@@ -7113,6 +7157,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
   if (edram_mode == xenos::EdramMode::kCopy) {
     // Special copy handling.
+    if (fh1_test_aids_ && Fh1TestAidsDropResolve()) [[unlikely]] {
+      return true;
+    }
     const bool copied = IssueCopy();
     if (fh1_breadcrumbs_on && copied && submission_open_) {
       const uint32_t seq = fh1_trail.Record(fh1_device_lost_trail::Kind::kResolve,
@@ -7137,6 +7184,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     deferred_command_buffer_.CmdFh1TestHang();
     REXGPU_WARN("Test hook: the GPU waits forever after draw #{} (submission {}, frame {})",
                 fh1_trail.last_recorded(), GetCurrentSubmission(), frame_current_);
+  }
+
+  // FH1 (0690, test only): whether this draw goes to the scene image.
+  Fh1SceneSurface* const fh1_scene = render_target_cache_->fh1_scene_surface();
+  if (fh1_scene && !fh1_scene->BeginDraw()) {
+    return true;  // FH1_NATIVE_PASS_PERTURB=drop
   }
 
   bool surface_pitch_is_zero = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch == 0;
@@ -7201,6 +7254,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       return false;
     }
     draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+  }
+  if (fh1_test_aids_ && Fh1TestAidsDropDraw(pixel_shader)) [[unlikely]] {
+    return true;
   }
   reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
 
@@ -7630,12 +7686,30 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // life. Or even disregard the viewport bounds range in the fragment shader
   // interlocks case completely - apply the viewport and the scissor offset
   // directly to pixel address and to things like ps_param_gen.
+  // FH1 (0690, test only): the clear view (half pitch, 4x) is drawn on the 1x scene image at twice
+  // its coordinates, as at render scale 2 (with half the bounds, so the host viewport stays legal).
+  const uint32_t fh1_scene_double = fh1_scene && fh1_scene->clear_view() ? 1 : 0;
   draw_util::GetHostViewportInfo(
-      regs, draw_resolution_scale_x, draw_resolution_scale_y, false,
-      device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1], true,
+      regs, draw_resolution_scale_x << fh1_scene_double,
+      draw_resolution_scale_y << fh1_scene_double, false,
+      device_properties.maxViewportDimensions[0] >> fh1_scene_double,
+      device_properties.maxViewportDimensions[1] >> fh1_scene_double, true,
       normalized_depth_control,
       host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader(),
       host_render_targets_used, pixel_shader && pixel_shader->writes_depth(), viewport_info);
+  if (fh1_scene && fh1_scene->perturbation() != fh1_scene_pass::Perturb::kNone) {
+    // FH1_NATIVE_PASS_PERTURB=shift|zbias: this routed draw one pixel right, or its depth moved
+    // by two units of 24 bits.
+    if (fh1_scene->perturbation() == fh1_scene_pass::Perturb::kShift) {
+      ++viewport_info.xy_offset[0];
+    } else if (fh1_scene->perturbation() == fh1_scene_pass::Perturb::kZBias) {
+      const float bias = viewport_info.z_max + fh1_scene_pass::kZBiasPerturbation <= 1.0f
+                             ? fh1_scene_pass::kZBiasPerturbation
+                             : -fh1_scene_pass::kZBiasPerturbation;
+      viewport_info.z_min += bias;
+      viewport_info.z_max += bias;
+    }
+  }
 
   // Keep window-space clears fixed so jitter cannot leave stale edge texels
   // for bloom. Projected backgrounds still need the same jitter as geometry:
@@ -7861,6 +7935,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // FH1 (#640): the draw's render pass (and pixel shader) as its zone.
   if (deferred_command_buffer_.fh1_gpu_profiling()) {
     Fh1SetDrawGpuZone(pixel_shader ? pixel_shader->ucode_data_hash() : 0);
+  }
+  // FH1 (0690, test only): render passes begun on the scene image, by cause.
+  if (fh1_scene && fh1_scene->routed()) {
+    fh1_scene->NoteRoutedDrawPass(
+        !in_render_pass_ || current_framebuffer_ != render_target_cache_->last_update_framebuffer(),
+        active_occlusion_query_.valid, active_occlusion_query_.host_index);
   }
   // After all commands that may dispatch, copy or insert barriers, submit
   // the barriers (may end the render pass), and (re)enter the render pass
@@ -8380,12 +8460,286 @@ bool VulkanCommandProcessor::IssueCopy() {
     const bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
                                          written_address, written_length);
     if (resolved) Fh1NoteResolve(written_address, written_length);
+    if (resolved && fh1_test_aids_) [[unlikely]] {
+      Fh1TestAidsResolved(written_address, written_length);
+    }
     if (resolved && written_length && !Fh1SynchronizeResolve(written_address, written_length))
       REXGPU_ERROR("FH1 cross-scale resolve synchronization failed");
     return resolved;
   }
 
   return IssueCopy_ReadbackResolvePath();
+}
+
+// 0681 (test only): the picture-test aids (fh1_test_aids.h says what they do).
+struct VulkanCommandProcessor::Fh1TestAids {
+  bool photo_live = false;
+  fh1_test_aids::PhotoLive live;
+  std::unique_ptr<fh1_test_aids::ResolveDump> dump;
+  std::string dir;
+  std::string trigger;
+  // The armed frame's resolves to the address, in order: what each wrote, placed from the address.
+  std::vector<std::pair<fh1_test_aids::DumpInfo, std::vector<uint8_t>>> copies;
+  uint32_t resolves = 0;
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  void* mapping = nullptr;
+  uint32_t size = 0;
+  bool scaled_logged = false;
+  // The GPU did not finish a dump's copy: its submission is still open with the copy into
+  // `buffer` pending, so the buffer must not be replaced; no more dumps this session.
+  bool copy_unfinished = false;
+  uint64_t dumps = 0;
+  int64_t warned_ms = 0;
+  uint64_t warned_draws = 0;
+  uint64_t warned_resolves = 0;
+};
+
+void VulkanCommandProcessor::Fh1TestAidsSetup() {
+  namespace ta = fh1_test_aids;
+  const char* live_value = std::getenv("FORZA_TEST_PHOTO_LIVE");
+  const bool live = ta::ParseOn(live_value);
+  if (live_value && *live_value && !live && std::strcmp(live_value, "0") != 0) {
+    REXGPU_WARN("FORZA_TEST_PHOTO_LIVE={}: only 1 turns it on; it stays off", live_value);
+  }
+  const char* dump_value = std::getenv("FORZA_TEST_DUMP_RESOLVE");
+  uint32_t address = 0;
+  const bool dump = dump_value && *dump_value && ta::ParseGuestAddress(dump_value, &address);
+  if (dump_value && *dump_value && !dump) {
+    REXGPU_ERROR(
+        "FORZA_TEST_DUMP_RESOLVE={}: not a guest address (hex, e.g. 1DAC5000); it stays off",
+        dump_value);
+  }
+  if (!live && !dump) return;
+  auto* aids = new Fh1TestAids;
+  aids->photo_live = live;
+  aids->warned_ms = Fh1NowMs();
+  if (dump) {
+    aids->dump = std::make_unique<ta::ResolveDump>(address);
+    const char* dir = std::getenv("FORZA_FRAMEDUMP_DIR");
+    aids->dir = dir && *dir ? dir : "/tmp";
+    aids->trigger = aids->dir + "/resolve.trigger";
+  }
+  fh1_test_aids_ = aids;
+  if (live) {
+    REXGPU_WARN(
+        "FORZA_TEST_PHOTO_LIVE=1: TEST SWITCH ON, never for play: photo mode's held copy (pixel "
+        "shader {:016X}) and the resolve after it are dropped, so paused photo mode shows the "
+        "live scene",
+        ta::kHeldPhotoCopyPixelShader);
+  }
+  if (dump) {
+    REXGPU_WARN(
+        "FORZA_TEST_DUMP_RESOLVE={:08X}: TEST SWITCH ON, never for play: when {} appears, each "
+        "resolve to {:08X} of the next frame is written to the folder "
+        "{}/forza_resolve_{:08X}_f<frame>_0_capture_<k>/ as "
+        "forza_resolve_<address>_f<frame>_<n>.bin (+ .json; k the first free number from 0; the "
+        "folder is staged as .partial and renamed when complete)",
+        address, aids->trigger, address, aids->dir, address);
+  }
+}
+
+void VulkanCommandProcessor::Fh1TestAidsShutdown() {
+  if (!fh1_test_aids_) return;
+  Fh1TestAids& a = *fh1_test_aids_;
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (a.mapping) dfn.vkUnmapMemory(device, a.memory);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, a.buffer);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, a.memory);
+  delete fh1_test_aids_;
+  fh1_test_aids_ = nullptr;
+}
+
+bool VulkanCommandProcessor::Fh1TestAidsDropDraw(const Shader* pixel_shader) {
+  Fh1TestAids& a = *fh1_test_aids_;
+  return a.photo_live && pixel_shader && a.live.Draw(pixel_shader->ucode_data_hash());
+}
+
+// FORZA_TEST_PHOTO_LIVE: the next resolve after a held-copy draw is dropped, with its clear. The
+// first one is logged in full; one whose destination is not the scene's is counted (the 10 s
+// line) and the first such one warned about.
+bool VulkanCommandProcessor::Fh1TestAidsDropResolve() {
+  Fh1TestAids& a = *fh1_test_aids_;
+  if (!a.photo_live) return false;
+  const RegisterFile& regs = *register_file_;
+  const uint32_t dest_base = regs.values[XE_GPU_REG_RB_COPY_DEST_BASE];
+  const fh1_test_aids::PhotoLive::ResolveVerdict verdict = a.live.Resolve(dest_base);
+  if (!verdict.drop) return false;
+  if (verdict.first || verdict.first_elsewhere) [[unlikely]] {
+    const uint32_t control = regs.values[XE_GPU_REG_RB_COPY_CONTROL];
+    const uint32_t dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
+    const uint32_t dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
+    const uint32_t window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+    if (verdict.first) {
+      REXGPU_INFO(
+          "FORZA_TEST_PHOTO_LIVE=1: first resolve dropped (frame {}): dest base {:08X}, control "
+          "{:08X}, dest info {:08X}, dest pitch {:08X}, window offset {:08X}",
+          frame_current_, dest_base, control, dest_info, dest_pitch, window_offset);
+    }
+    if (verdict.first_elsewhere) {
+      REXGPU_WARN(
+          "FORZA_TEST_PHOTO_LIVE=1: a dropped resolve went to {:08X}, not the scene's {:08X} "
+          "(frame {}, control {:08X}, dest info {:08X}, dest pitch {:08X}): the held copy may "
+          "have stayed",
+          dest_base, fh1_test_aids::kSceneResolveBase, frame_current_, control, dest_info,
+          dest_pitch);
+    }
+  }
+  return true;
+}
+
+// FORZA_TEST_DUMP_RESOLVE: what a resolve to the address in an armed frame wrote is copied back
+// now (the recorder waits for the GPU; test only), placed from the address, for its own file. The
+// submission is left open, as the resolve found it.
+void VulkanCommandProcessor::Fh1TestAidsResolved(uint32_t written_address,
+                                                 uint32_t written_length) {
+  Fh1TestAids& a = *fh1_test_aids_;
+  if (!a.dump || !written_length) return;
+  const RegisterFile& regs = *register_file_;
+  if (!a.dump->Wants(regs.values[XE_GPU_REG_RB_COPY_DEST_BASE])) return;
+  ++a.resolves;
+  a.dump->Matched();
+  if (a.copy_unfinished) return;  // matched, not copied (the frame's swap says so)
+  uint32_t source_skip, offset, length;
+  if (!fh1_test_aids::DumpPlace(a.dump->address(), written_address, written_length, &source_skip,
+                                &offset, &length)) {
+    return;
+  }
+  if (texture_cache_->IsDrawResolutionScaled()) {
+    if (!a.scaled_logged) {
+      REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE: not at render scale 1; nothing is dumped");
+      a.scaled_logged = true;
+    }
+    return;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (length > a.size) {
+    // The old buffer's copy was waited for when it was made.
+    if (a.mapping) dfn.vkUnmapMemory(device, a.memory);
+    a.mapping = nullptr;
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, a.buffer);
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, a.memory);
+    a.size = 0;
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device, length, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, a.buffer, a.memory) ||
+        dfn.vkMapMemory(device, a.memory, 0, VK_WHOLE_SIZE, 0, &a.mapping) != VK_SUCCESS) {
+      REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: no {} byte readback buffer", length);
+      a.mapping = nullptr;
+      return;
+    }
+    a.size = length;
+  }
+  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+  SubmitBarriers(true);
+  VkBufferCopy region = {};
+  region.srcOffset = uint64_t(written_address) + source_skip;
+  region.size = length;
+  deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->buffer(), a.buffer, 1, &region);
+  PushBufferMemoryBarrier(a.buffer, 0, length, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_HOST_READ_BIT);
+  const bool done = AwaitAllQueueOperationsCompletion();
+  if (done) {
+    VkMappedMemoryRange range = {};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = a.memory;
+    range.size = VK_WHOLE_SIZE;
+    const VkResult result = dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
+    if (result != VK_SUCCESS) {
+      REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: mapped memory invalidation failed ({})", int(result));
+    }
+    a.dump->CopyIfHostVisible(result == VK_SUCCESS, [&] {
+      auto& [info, data] = a.copies.emplace_back();
+      data.assign(size_t(offset) + length, 0);
+      std::memcpy(data.data() + offset, a.mapping, length);
+      info.frame = frame_current_;
+      info.index = a.resolves - 1;
+      info.address = a.dump->address();
+      info.written_address = a.dump->address() + offset;
+      info.written_length = length;
+      info.copy_control = regs.values[XE_GPU_REG_RB_COPY_CONTROL];
+      info.dest_info = regs.values[XE_GPU_REG_RB_COPY_DEST_INFO];
+      info.dest_pitch = regs.values[XE_GPU_REG_RB_COPY_DEST_PITCH];
+      info.window_offset = regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+      info.source_info =
+          fh1_test_aids::SourceIsDepth(info.copy_control)
+              ? regs.values[XE_GPU_REG_RB_DEPTH_INFO]
+              : regs.values[reg::RB_COLOR_INFO::rt_register_indices[info.copy_control & 3u]];
+    });
+  } else {
+    REXGPU_ERROR(
+        "FORZA_TEST_DUMP_RESOLVE: the GPU did not finish the copy; no more resolves are dumped "
+        "this session");
+    a.copy_unfinished = true;
+  }
+  BeginSubmission(true);
+}
+
+void VulkanCommandProcessor::Fh1TestAidsSwap() {
+  namespace ta = fh1_test_aids;
+  Fh1TestAids& a = *fh1_test_aids_;
+  if (a.photo_live) a.live.Swap();
+  if (a.dump) {
+    const bool trigger = std::remove(a.trigger.c_str()) == 0;
+    const ta::ResolveDump::SwapAction action = a.dump->Swap(trigger);
+    if (action == ta::ResolveDump::SwapAction::kWrite) {
+      const auto& first = a.copies.front().first;
+      const auto dir = ta::PublishFrame(a.dir, ta::DumpStem(first.address, first.frame, 0),
+                                        [&](const std::filesystem::path& stage) {
+        for (auto& [info, data] : a.copies) {
+          info.resolves = a.resolves;
+          const auto stem = ta::DumpStem(info.address, info.frame, info.index);
+          const auto json = ta::DumpJson(info);
+          if (!ta::WriteDumpFile(stage / (stem + ".bin"), data.data(), data.size()) ||
+              !ta::WriteDumpFile(stage / (stem + ".json"), json.data(), json.size())) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (dir.empty()) {
+        REXGPU_ERROR("FORZA_TEST_DUMP_RESOLVE: could not publish frame {}", first.frame);
+      } else {
+        a.dumps += a.copies.size();
+        REXGPU_INFO("FORZA_TEST_DUMP_RESOLVE: wrote {} of {} resolves to {}",
+                    a.copies.size(), a.resolves, dir.string());
+      }
+    } else if (action == ta::ResolveDump::SwapAction::kWriteNothingResolved) {
+      REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE: no resolve to {:08X} in the frame after the trigger",
+                  a.dump->address());
+    } else if (action == ta::ResolveDump::SwapAction::kWriteNothingCopied) {
+      REXGPU_WARN(
+          "FORZA_TEST_DUMP_RESOLVE: {} resolves to {:08X} in the frame after the trigger, none "
+          "of them copied (render scale above 1, or the copy failed); nothing written",
+          a.resolves, a.dump->address());
+    }
+    a.copies.clear();
+    a.resolves = 0;
+  }
+  // A warning every 10 s while a switch is set.
+  const int64_t now = Fh1NowMs();
+  if (now - a.warned_ms < 10000) return;
+  if (a.photo_live) {
+    REXGPU_WARN(
+        "FORZA_TEST_PHOTO_LIVE=1: TEST SWITCH ON, {} held-copy draws and {} resolves dropped in "
+        "the last {:.1f} s; {} draws without a resolve and {} dropped resolves not to {:08X} in "
+        "all",
+        a.live.draws_dropped() - a.warned_draws, a.live.resolves_dropped() - a.warned_resolves,
+        double(now - a.warned_ms) * 1e-3, a.live.unpaired(), a.live.dropped_elsewhere(),
+        fh1_test_aids::kSceneResolveBase);
+    a.warned_draws = a.live.draws_dropped();
+    a.warned_resolves = a.live.resolves_dropped();
+  }
+  if (a.dump) {
+    REXGPU_WARN("FORZA_TEST_DUMP_RESOLVE={:08X}: TEST SWITCH ON, {} dumps written", a.dump->address(),
+                a.dumps);
+  }
+  a.warned_ms = now;
 }
 
 // 0409 (#539): a screen resolve from the scene's raster fills the scaled surface; one from the
@@ -8473,7 +8827,19 @@ void main() {
   uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*65535u*256u;
   uint offset=i*4u;
   if(offset>=byteCount) return;
-  // Preserve the packed-word optimization only where the quad mapping keeps
+)glsl"
+#if REX_PLATFORM_MAC
+R"glsl(  if (fastCopy == 2u) {
+    // A source quad of four 32-bit pixels expands into four destination quads.
+    // Of the 16 output word indices, bit 3 selects the source pixel pair and
+    // bit 1 selects the pixel within the pair. Bits 4+ select the source quad.
+    uint sourceWord = ((i >> 2u) & ~1u) | ((i >> 1u) & 1u);
+    dst[(destOffset >> 2u) + i] = src[(sourceOffset >> 2u) + sourceWord];
+    return;
+  }
+)glsl"
+#endif
+R"glsl(  // Preserve the packed-word optimization only where the quad mapping keeps
   // all four bytes together. Sub-word pixels and wide endian modes use bytes.
   if (fastCopy != 0u && pixelBytes >= 4u && endianMask < 4u &&
       (sourceOffset & 3u) == 0u) {
@@ -8512,9 +8878,20 @@ void main() {
   static constexpr uint32_t endian_masks[] = {0, 1, 3, 2, 7, 15};
   const uint32_t endian = uint32_t(dest_info.copy_dest_endian);
   if (endian >= std::size(endian_masks)) return false;
+  uint32_t copy_mode = uint32_t(REXCVAR_GET(fh1_fast_resolve_copy));
+#if REX_PLATFORM_MAC
+  const bool rgba32_2x = source_scale == 1 && destination_scale == 2 && pixel_bytes == 4 &&
+                         endian_masks[endian] < 4 && ((source_start | dest_start | dest_length) & 3) == 0;
+  // Label the dispatch identically when comparing generic and specialized copies.
+  Fh1GpuZoneScope mirror_zone(deferred_command_buffer_, rgba32_2x
+      ? Fh1GpuProfile::kResolveMirror2x : Fh1GpuProfile::kResolveMirrorOther);
+  if (copy_mode && rgba32_2x && REXCVAR_GET(fh1_macos_2x_resolve_copy)) {
+    copy_mode = 2;
+  }
+#endif
   const uint32_t constants[] = {source_scale,destination_scale,pixel_bytes,uint32_t(dest_length),
       uint32_t(source_start-source_base),uint32_t(dest_start-dest_base),
-      uint32_t(REXCVAR_GET(fh1_fast_resolve_copy)),endian_masks[endian]};
+      copy_mode,endian_masks[endian]};
   deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fh1_resolve_layout_,0,1,&set,0,nullptr);
   deferred_command_buffer_.CmdVkPushConstants(fh1_resolve_layout_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(constants),constants);
   const uint32_t groups = uint32_t((dest_length+1023)/1024);
@@ -8872,6 +9249,9 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     return false;
   }
   Fh1NoteResolve(written_address, written_length);
+  if (fh1_test_aids_) [[unlikely]] {
+    Fh1TestAidsResolved(written_address, written_length);
+  }
 
   if (written_length && !Fh1SynchronizeResolve(written_address, written_length))
     REXGPU_ERROR("FH1 cross-scale resolve synchronization failed");
@@ -9736,7 +10116,11 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
   if (submission_thread_) {
     // Only the fences of submissions the thread has submitted can be waited for.
     if (await_submission > submission_completed_) {
+#if REX_PLATFORM_MAC
+      fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().submission_thread_wait_ms);
+#else
       fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().gpu_wait_ms);
+#endif
       AwaitSubmissionThread(await_submission);
     }
     if (submission_thread_failed_.load(std::memory_order_acquire)) {
@@ -9762,7 +10146,11 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // order."
     VkResult wait_result;
     {
+#if REX_PLATFORM_MAC
+      fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().device_fence_wait_ms);
+#else
       fh1_frame_cost::Timer cost_timer(fh1_frame_cost::Current().gpu_wait_ms);
+#endif
       wait_result =
           dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
                               submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
@@ -10526,7 +10914,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
                           stencil_transfers, stencil_masked);
             }
           }
-        });
+        },
+        render_target_cache_ ? render_target_cache_->fh1_scene_surface() : nullptr);
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
 
@@ -10823,6 +11212,14 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   scissor.offset[1] *= draw_resolution_scale_y;
   scissor.extent[0] *= draw_resolution_scale_x;
   scissor.extent[1] *= draw_resolution_scale_y;
+  // FH1 (0690, test only): the clear view on the scene image at twice its coordinates.
+  if (const Fh1SceneSurface* fh1_scene = render_target_cache_->fh1_scene_surface();
+      fh1_scene && fh1_scene->clear_view()) {
+    scissor.offset[0] *= 2;
+    scissor.offset[1] *= 2;
+    scissor.extent[0] *= 2;
+    scissor.extent[1] *= 2;
+  }
   if (render_target_cache_->UsesFractionalRaster()) {
   scissor.offset[0] = uint32_t(float(scissor.offset[0]) * render_target_cache_->raster_scale_x());
   scissor.offset[1] = uint32_t(float(scissor.offset[1]) * render_target_cache_->raster_scale_y());
@@ -11135,8 +11532,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   if (draw_util::IsPrimitiveLine(regs)) {
     flags |= SpirvShaderTranslator::kSysFlag_PrimitiveLine;
   }
-  // MSAA sample count.
-  flags |= uint32_t(rb_surface_info.msaa_samples)
+  // MSAA sample count (FH1 0690: the scene image's for its draws, test only).
+  flags |= uint32_t(render_target_cache_->Fh1SceneSamples(rb_surface_info.msaa_samples))
            << SpirvShaderTranslator::kSysFlag_MsaaSamples_Shift;
   // Depth format.
   if (rb_depth_info.depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {

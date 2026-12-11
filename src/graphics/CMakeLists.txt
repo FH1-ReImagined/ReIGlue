@@ -21,6 +21,7 @@ set(REXGPU_XENOS_SOURCES
     fh1_native_shadow.cpp
     fh1_native_list.cpp
     fh1_pass_ledger.cpp
+    fh1_scene_marks.cpp
     util/draw_extent_estimator.cpp
     util/draw.cpp
     packet_disassembler.cpp
@@ -53,6 +54,7 @@ set(REXGPU_XENOS_VULKAN_SOURCES
     vulkan/fh1_device_memory.cpp
     vulkan/fh1_host_memory.cpp
     vulkan/fh1_pipeline_lookahead.cpp
+    vulkan/fh1_scene_surface.cpp
     vulkan/fh1_dlss.cpp
     vulkan/fh1_fsr3.cpp
     vulkan/fh1_smaa.cpp
