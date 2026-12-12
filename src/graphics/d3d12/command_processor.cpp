@@ -335,13 +335,15 @@ ID3D12RootSignature* D3D12CommandProcessor::GetRootSignature(const DxbcShader* v
   ++index_offset;
   assert_true(index_offset <= 32);
 
-  // Try an existing root signature.
-  auto it = root_signatures_bindful_.find(index);
-  if (it != root_signatures_bindful_.end()) {
-    return it->second;
-  }
+  return root_signatures_bindful_.GetOrCreate(index, [&] {
+    return CreateBindfulRootSignature(vertex_visibility, texture_count_vertex, sampler_count_vertex,
+                                      texture_count_pixel, sampler_count_pixel);
+  });
+}
 
-  // Create a new one.
+ID3D12RootSignature* D3D12CommandProcessor::CreateBindfulRootSignature(
+    D3D12_SHADER_VISIBILITY vertex_visibility, uint32_t texture_count_vertex,
+    uint32_t sampler_count_vertex, uint32_t texture_count_pixel, uint32_t sampler_count_pixel) {
   D3D12_ROOT_SIGNATURE_DESC desc;
   D3D12_ROOT_PARAMETER parameters[kRootParameter_Bindful_Count_Max];
   desc.NumParameters = kRootParameter_Bindful_Count_Base;
@@ -511,7 +513,6 @@ ID3D12RootSignature* D3D12CommandProcessor::GetRootSignature(const DxbcShader* v
         texture_count_pixel, sampler_count_pixel, texture_count_vertex, sampler_count_vertex);
     return nullptr;
   }
-  root_signatures_bindful_.emplace(index, root_signature);
   return root_signature;
 }
 
@@ -1760,10 +1761,7 @@ void D3D12CommandProcessor::ShutdownContext() {
   // Root signatures are used by pipelines, thus freed after the pipelines.
   ui::d3d12::util::ReleaseAndNull(root_signature_bindless_ds_);
   ui::d3d12::util::ReleaseAndNull(root_signature_bindless_vs_);
-  for (auto it : root_signatures_bindful_) {
-    it.second->Release();
-  }
-  root_signatures_bindful_.clear();
+  root_signatures_bindful_.Clear();
 
   if (bindless_resources_used_) {
     texture_cache_bindless_sampler_map_.clear();

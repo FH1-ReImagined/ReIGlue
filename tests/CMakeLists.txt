@@ -88,6 +88,12 @@ target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)
 add_test(NAME vulkan.pipeline_retirement COMMAND pipeline_retirement_test)
 
+# 1330: exercise the D3D12 cache with counted stand-ins, without a device or Windows headers.
+add_executable(bindful_root_signature_cache_test bindful_root_signature_cache_test.cpp)
+target_include_directories(bindful_root_signature_cache_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(bindful_root_signature_cache_test PRIVATE Threads::Threads)
+add_test(NAME d3d12.bindful_root_signature_cache COMMAND bindful_root_signature_cache_test)
+
 # 1290: the startup warm-up's progress lines (Direct3D 12's storage replay), header only, with
 # threads.
 add_executable(shader_warmup_progress_test shader_warmup_progress_test.cpp)
