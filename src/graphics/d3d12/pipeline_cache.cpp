@@ -796,6 +796,10 @@ void PipelineCache::EndSubmission() {
     shader_storage_file_flush_needed_ = false;
     pipeline_storage_file_flush_needed_ = false;
   }
+  FinishPipelineCreation();
+}
+
+void PipelineCache::FinishPipelineCreation() {
   if (!creation_threads_.empty()) {
     CreateQueuedPipelinesOnProcessorThread();
     // Await creation of all queued pipelines.
@@ -934,8 +938,8 @@ bool PipelineCache::ConfigurePipeline(
     const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
     reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask,
     uint32_t bound_depth_and_color_render_target_bits,
-    const uint32_t* bound_depth_and_color_render_target_formats, void** pipeline_handle_out,
-    ID3D12RootSignature** root_signature_out) {
+    const uint32_t* bound_depth_and_color_render_target_formats, bool force_sync,
+    void** pipeline_handle_out, ID3D12RootSignature** root_signature_out) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -943,8 +947,13 @@ bool PipelineCache::ConfigurePipeline(
   assert_not_null(pipeline_handle_out);
   assert_not_null(root_signature_out);
 
-  bool use_async = REXCVAR_GET(async_shader_compilation) && !creation_threads_.empty() &&
-                   pixel_shader != nullptr;
+  // A capture can start after a draw has queued this same pipeline. Finish the old work
+  // before inspecting translations or returning either cache hit, including its root signature.
+  if (force_sync && IsCreatingPipelines()) {
+    FinishPipelineCreation();
+  }
+  const bool use_async = !force_sync && REXCVAR_GET(async_shader_compilation) &&
+                         !creation_threads_.empty() && pixel_shader != nullptr;
 
   // Ensure shaders are translated - needed now for GetCurrentStateDescription.
   // Edge flags are not supported yet (because polygon primitives are not).

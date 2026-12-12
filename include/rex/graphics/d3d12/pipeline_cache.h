@@ -94,7 +94,8 @@ class PipelineCache {
                          uint32_t normalized_color_mask,
                          uint32_t bound_depth_and_color_render_target_bits,
                          const uint32_t* bound_depth_and_color_render_targets_formats,
-                         void** pipeline_handle_out, ID3D12RootSignature** root_signature_out);
+                         bool force_sync, void** pipeline_handle_out,
+                         ID3D12RootSignature** root_signature_out);
 
   // Returns a pipeline with deferred creation by its handle. May return nullptr
   // if failed to create the pipeline.
@@ -404,6 +405,8 @@ class PipelineCache {
 
   // Pipeline creation threads.
   void CreationThread(size_t thread_index);
+  // Command processor only. Finish queued work and wait for active workers.
+  void FinishPipelineCreation();
   void CreateQueuedPipelinesOnProcessorThread();
   std::mutex creation_request_lock_;
   std::condition_variable creation_request_cond_;
