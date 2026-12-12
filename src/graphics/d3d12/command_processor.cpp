@@ -2488,8 +2488,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
           &root_signature)) {
     return false;
   }
-  if ((force_sync || REXCVAR_GET(async_shader_compilation)) &&
-      pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+  if (!root_signature) {
     // After synchronous creation a null state means the pipeline failed.
     return !force_sync;
   }
