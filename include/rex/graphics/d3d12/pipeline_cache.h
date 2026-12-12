@@ -87,6 +87,7 @@ class PipelineCache {
 
   // If draw_util::IsRasterizationPotentiallyDone is false, the pixel shader
   // MUST be made nullptr BEFORE calling this!
+  // A null root on success means the draw cannot use the pipeline yet.
   bool ConfigurePipeline(D3D12Shader::D3D12Translation* vertex_shader,
                          D3D12Shader::D3D12Translation* pixel_shader,
                          const PrimitiveProcessor::ProcessingResult& primitive_processing_result,

@@ -1,4 +1,6 @@
 // CPU-only simulation of a cache miss or a hit on a pipeline already being built.
+#include <atomic>
+
 #define REXCVAR_GET(name) (name)
 struct ID3D12RootSignature {};
 enum class State { Missing, Queued, Busy, Ready, Failed };
@@ -15,6 +17,25 @@ struct Fixture {
   int* pixel_shader = &draws;
   ID3D12RootSignature placeholder, real;
   Fixture* pipeline_cache_ = this;
+  bool publish_at_check = false;
+  int root_reads = 0;
+  struct Pipeline {
+    struct StateLoad {
+      Fixture* owner;
+      constexpr bool load(std::memory_order order) {
+        if (owner->publish_at_check)
+          owner->state = State::Ready;
+        return order == std::memory_order_acquire && owner->state == State::Ready;
+      }
+    } state;
+    struct RootLoad {
+      Fixture* owner;
+      constexpr ID3D12RootSignature* load(std::memory_order) {
+        ++owner->root_reads;
+        return owner->state == State::Ready ? &owner->real : &owner->placeholder;
+      }
+    } root_signature;
+  } selected{{this}, {this}};
 
   constexpr bool IsCreatingPipelines() { return state == State::Queued || state == State::Busy; }
   constexpr void FinishPipelineCreation() {
@@ -22,17 +43,19 @@ struct Fixture {
     state = State::Ready;
   }
   constexpr bool ConfigurePipeline(int, int, int, int, int, int, int, bool force_sync,
-                                   void** handle, ID3D12RootSignature** signature) {
+                                   void** pipeline_handle_out,
+                                   ID3D12RootSignature** root_signature_out) {
     // PRODUCTION_POLICY
     if (state == State::Missing) {
       state = use_async ? State::Queued : State::Ready;
     }
-    *handle = this;
-    *signature = state == State::Ready ? &real : &placeholder;
+    struct {
+      ID3D12RootSignature* root_signature;
+    } runtime_description{use_async ? nullptr : &real};
     sync_pipeline_creation = false;  // The timer may expire while creating the pipeline.
-    return true;
+    // PRODUCTION_SELECTION
+    return select_pipeline(&selected);
   }
-  constexpr void* GetD3D12PipelineByHandle(void*) { return state == State::Ready ? this : nullptr; }
   constexpr bool Draw() {
     int vertex_shader_translation = 0, pixel_shader_translation = 0,
         primitive_processing_result = 0;
@@ -62,6 +85,28 @@ static_assert(Check(State::Queued, true, 1, 1));
 static_assert(Check(State::Busy, true, 1, 1));
 static_assert(Check(State::Ready, true, 1, 0));
 static_assert(Check(State::Failed, true, 0, 0, false));
+
+// Publish between handle selection and the acquire. Reading the root before checking
+// state would return the placeholder. A pending or failed draw must not load any root.
+constexpr bool Interleaved(State initial, bool publish) {
+  Fixture f;
+  f.state = initial;
+  f.publish_at_check = publish;
+  return f.Draw() && f.draws == int(publish) && f.root_reads == int(publish) && !f.waits;
+}
+static_assert(Interleaved(State::Missing, true));
+static_assert(Interleaved(State::Queued, true));
+static_assert(Interleaved(State::Busy, true));
+static_assert(Interleaved(State::Busy, false));
+static_assert(Interleaved(State::Failed, false));
+
+constexpr bool DeferredReplay() {
+  Fixture f;
+  f.async_shader_compilation = false;
+  f.state = State::Busy;
+  return f.Draw() && f.draws == 1 && !f.root_reads && !f.waits;
+}
+static_assert(DeferredReplay());
 
 constexpr bool CaptureBetweenOrdinaryDraws() {
   Fixture f;

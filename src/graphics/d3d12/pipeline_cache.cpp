@@ -952,8 +952,9 @@ bool PipelineCache::ConfigurePipeline(
   if (force_sync && IsCreatingPipelines()) {
     FinishPipelineCreation();
   }
-  const bool use_async = !force_sync && REXCVAR_GET(async_shader_compilation) &&
-                         !creation_threads_.empty() && pixel_shader != nullptr;
+  const bool require_ready = force_sync || REXCVAR_GET(async_shader_compilation);
+  const bool use_async =
+      !force_sync && require_ready && !creation_threads_.empty() && pixel_shader != nullptr;
 
   // Ensure shaders are translated - needed now for GetCurrentStateDescription.
   // Edge flags are not supported yet (because polygon primitives are not).
@@ -968,7 +969,7 @@ bool PipelineCache::ConfigurePipeline(
   if (!vertex_shader->shader().is_ucode_analyzed()) {
     vertex_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
   }
-  if (!vertex_shader->is_translated() && !use_async) {
+  if (!use_async && !vertex_shader->IsTranslationPublished()) {
     std::lock_guard<std::mutex> lock(translation_request_lock_);
     if (!vertex_shader->is_translated()) {
       if (!TranslateAnalyzedShader(*shader_translator_, *vertex_shader, dxbc_converter_, dxc_utils_,
@@ -994,7 +995,7 @@ bool PipelineCache::ConfigurePipeline(
     return false;
   }
   if (pixel_shader != nullptr) {
-    if (!pixel_shader->is_translated() && !use_async) {
+    if (!use_async && !pixel_shader->IsTranslationPublished()) {
       std::lock_guard<std::mutex> lock(translation_request_lock_);
       if (!pixel_shader->is_translated()) {
         pixel_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
@@ -1016,7 +1017,7 @@ bool PipelineCache::ConfigurePipeline(
         }
       }
     }
-    if (pixel_shader->is_translated() && !pixel_shader->is_valid()) {
+    if (pixel_shader->IsTranslationPublished() && !pixel_shader->is_valid()) {
       return false;
     }
   }
@@ -1030,11 +1031,25 @@ bool PipelineCache::ConfigurePipeline(
   }
   PipelineDescription& description = runtime_description.description;
 
+  auto select_pipeline = [&](Pipeline* pipeline) {
+    *pipeline_handle_out = pipeline;
+    if (!require_ready) {
+      // Ordinary synchronous draws have both translations and may defer a replayed PSO
+      // until submission. Their complete root is already available on this thread.
+      *root_signature_out = runtime_description.root_signature;
+    } else {
+      // The worker publishes the final root before the state. Acquire the state first
+      // so a ready draw always sees the matching root.
+      *root_signature_out = pipeline->state.load(std::memory_order_acquire)
+                                ? pipeline->root_signature.load(std::memory_order_acquire)
+                                : nullptr;
+    }
+    return true;
+  };
+
   if (current_pipeline_ != nullptr && !std::memcmp(&current_pipeline_->description.description,
                                                    &description, sizeof(description))) {
-    *pipeline_handle_out = current_pipeline_;
-    *root_signature_out = current_pipeline_->root_signature.load(std::memory_order_acquire);
-    return true;
+    return select_pipeline(current_pipeline_);
   }
 
   // Find an existing pipeline in the cache.
@@ -1045,9 +1060,7 @@ bool PipelineCache::ConfigurePipeline(
     if (!std::memcmp(&found_pipeline->description.description, &description, sizeof(description))) {
       PROFILE_PIPELINE_CACHE_HIT();
       current_pipeline_ = found_pipeline;
-      *pipeline_handle_out = found_pipeline;
-      *root_signature_out = found_pipeline->root_signature.load(std::memory_order_acquire);
-      return true;
+      return select_pipeline(found_pipeline);
     }
   }
   PROFILE_PIPELINE_CACHE_MISS();
@@ -1093,9 +1106,7 @@ bool PipelineCache::ConfigurePipeline(
   }
 
   current_pipeline_ = new_pipeline;
-  *pipeline_handle_out = new_pipeline;
-  *root_signature_out = new_pipeline->root_signature.load(std::memory_order_acquire);
-  return true;
+  return select_pipeline(new_pipeline);
 }
 
 bool PipelineCache::TranslateAnalyzedShader(DxbcShaderTranslator& translator,
@@ -1107,6 +1118,9 @@ bool PipelineCache::TranslateAnalyzedShader(DxbcShaderTranslator& translator,
   // Perform translation.
   // If this fails the shader will be marked as invalid and ignored later.
   if (!translator.TranslateAnalyzedShader(translation)) {
+    if (translation.is_translated()) {
+      translation.PublishTranslation();
+    }
     REXGPU_ERROR("Shader {:016X} translation failed; marking as ignored", shader.ucode_data_hash());
     return false;
   }
@@ -1272,6 +1286,7 @@ bool PipelineCache::TranslateAnalyzedShader(DxbcShaderTranslator& translator,
                                                     : "d3d12");
   }
 
+  translation.PublishTranslation();
   return translation.is_valid();
 }
 
@@ -1318,14 +1333,16 @@ bool PipelineCache::GetCurrentStateDescription(
   bool edram_rov_used =
       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
 
-  // Root signature.
-  runtime_description_out.root_signature = command_processor_.GetRootSignature(
-      static_cast<const DxbcShader*>(&vertex_shader->shader()),
-      (pixel_shader && !for_placeholder) ? static_cast<const DxbcShader*>(&pixel_shader->shader())
-                                         : nullptr,
-      tessellated);
-  if (runtime_description_out.root_signature == nullptr) {
-    return false;
+  // Even the vertex bindings may still be changing. A queued draw gets its root only
+  // after both translations succeed in PrepareRuntimeDescriptionForQueuedCreation.
+  if (!for_placeholder) {
+    runtime_description_out.root_signature = command_processor_.GetRootSignature(
+        static_cast<const DxbcShader*>(&vertex_shader->shader()),
+        pixel_shader ? static_cast<const DxbcShader*>(&pixel_shader->shader()) : nullptr,
+        tessellated);
+    if (runtime_description_out.root_signature == nullptr) {
+      return false;
+    }
   }
 
   // Vertex shader.
@@ -3184,7 +3201,7 @@ bool PipelineCache::PrepareRuntimeDescriptionForQueuedCreation(
     if (!translation) {
       return true;
     }
-    if (!translation->is_translated()) {
+    if (!translation->IsTranslationPublished()) {
       std::lock_guard<std::mutex> lock(translation_request_lock_);
       if (!translation->is_translated()) {
         translation->shader().AnalyzeUcode(ucode_disasm_buffer_);
