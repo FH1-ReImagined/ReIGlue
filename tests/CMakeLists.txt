@@ -88,6 +88,13 @@ target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)
 add_test(NAME vulkan.pipeline_retirement COMMAND pipeline_retirement_test)
 
+# 1270 (review): the bounds of spirv_specialize_texture_signs' specialized pipelines (kept, and
+# queued or being built), and the generic pipeline at either limit; header only, with threads.
+add_executable(specialized_pipeline_set_test specialized_pipeline_set_test.cpp)
+target_include_directories(specialized_pipeline_set_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(specialized_pipeline_set_test PRIVATE Threads::Threads)
+add_test(NAME vulkan.specialized_pipeline_set COMMAND specialized_pipeline_set_test)
+
 # 1290: the startup warm-up's progress lines (Direct3D 12's storage replay), header only, with
 # threads.
 add_executable(shader_warmup_progress_test shader_warmup_progress_test.cpp)
@@ -214,3 +221,36 @@ add_test(NAME vulkan.shader_pack_file COMMAND shader_pack_file_test)
 add_executable(shader_prebuild_test shader_prebuild_test.cpp)
 target_include_directories(shader_prebuild_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME graphics.shader_prebuild COMMAND shader_prebuild_test)
+
+# The SPIR-V translator's switches for weak GPUs (1270), on hand-written microcode: off gives
+# the SPIR-V and keys of before, each switch only its change. Built from the plugin's translator
+# sources, as rexglue-shaders is (the plugin exports none of them); no GPU.
+if(REXGLUE_USE_VULKAN)
+    add_executable(shader_switches_test shader_switches_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/util/draw.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_builder.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_alu.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_memexport.cpp
+        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/spirv_translator_rb.cpp)
+    target_include_directories(shader_switches_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+        $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(shader_switches_test PRIVATE
+        $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS> REX_INLINE_BIT_SCANS=1)
+    target_compile_options(shader_switches_test PRIVATE -Wno-unused-variable)
+    target_link_libraries(shader_switches_test PRIVATE
+        rexruntime xxHash::xxhash Vulkan::Headers GPUOpen::VulkanMemoryAllocator
+        glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler)
+    set_target_properties(shader_switches_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+    add_test(NAME gpu.shader_switches COMMAND shader_switches_test)
+endif()
