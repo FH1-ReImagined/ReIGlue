@@ -13,7 +13,7 @@ is the patch number in Forza Horizon 1: ReImagined's former `patches/rexglue-sdk
   runtime and platform fixes, diagnostics, codegen and build. Any ReXGlue game can use them; they are
   the candidates for upstream.
 
-238 commits: 180 general (Performance 69, Xenos GPU 34, Input 20, Runtime and platform 19, Codegen and build 14, Diagnostics 21, Workarounds and defaults 3), 57 Forza-specific (Upscaling and HUD 23, VR 8, Input 6, Game-specific fixes 6, Texture packs 4, Diagnostics 8, Shader-hash effects 2) and one without a category yet (0630).
+239 commits: 181 general (Performance 70, Xenos GPU 34, Input 20, Runtime and platform 19, Codegen and build 14, Diagnostics 21, Workarounds and defaults 3), 57 Forza-specific (Upscaling and HUD 23, VR 8, Input 6, Game-specific fixes 6, Texture packs 4, Diagnostics 8, Shader-hash effects 2) and one without a category yet (0630).
 `patches/sdl3/` holds the one patch to the SDL submodule (0147) and `patches/ffmpeg/` the one to
 FFmpeg (0413); see the README. Issue numbers (`#45`)
 in the commit messages are Forza Horizon 1: ReImagined's issues; the table links them.
