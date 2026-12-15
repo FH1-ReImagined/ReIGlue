@@ -102,6 +102,35 @@ target_include_directories(shader_warmup_progress_test PRIVATE ${PROJECT_SOURCE_
 target_link_libraries(shader_warmup_progress_test PRIVATE Threads::Threads)
 add_test(NAME gpu.shader_warmup_progress COMMAND shader_warmup_progress_test)
 
+# ReIGlue 1280: resolves into up-to-date textures, on the real TextureCache and SharedMemory with a
+# backend that records its loads (no GPU). Its own process: Memory maps 4.5GB.
+if(MSVC)
+    set(RESOLVE_INTO_TEXTURES_MATH ${PROJECT_SOURCE_DIR}/src/core/math_msvc.cpp)
+else()
+    set(RESOLVE_INTO_TEXTURES_MATH ${PROJECT_SOURCE_DIR}/src/core/math_gcc.cpp)
+endif()
+add_executable(resolve_into_textures_test resolve_into_textures_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack_format.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/util.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/info_formats.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/shared_memory.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp)
+target_include_directories(resolve_into_textures_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+target_compile_definitions(resolve_into_textures_test PRIVATE
+    $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS>)
+target_link_libraries(resolve_into_textures_test PRIVATE rexruntime xxHash::xxhash)
+target_compile_options(resolve_into_textures_test PRIVATE
+    -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+    -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS)
+set_target_properties(resolve_into_textures_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME gpu.resolve_into_textures COMMAND resolve_into_textures_test)
+
 # PPC instruction tests (requires PPC toolchain)
 add_subdirectory(ppc)
 

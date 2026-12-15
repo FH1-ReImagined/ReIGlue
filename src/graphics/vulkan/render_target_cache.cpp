@@ -1578,12 +1578,22 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           command_processor_.SubmitBarriers(true);
           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
 
+          // ReIGlue 1280: resolves into up-to-date textures (off by default), noted around the
+          // invalidation of the textures below.
+          const bool into_textures = texture_cache.resolves_into_textures();
+          if (into_textures) {
+            texture_cache.BeginResolveIntoTextures(copy_info.copy_dest_extent_start,
+                                                   copy_info.copy_dest_extent_length);
+          }
           // Invalidate textures and mark the range as scaled if needed.
           texture_cache.MarkRangeAsResolved(copy_info.copy_dest_extent_start,
                                             copy_info.copy_dest_extent_length);
           written_address_out = copy_info.copy_dest_extent_start;
           written_length_out = copy_info.copy_dest_extent_length;
           copied = true;
+          if (into_textures) {
+            texture_cache.EndResolveIntoTextures();
+          }
         }
       }
     }
