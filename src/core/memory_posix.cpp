@@ -51,6 +51,46 @@
 #include <sys/ioctl.h>
 #endif
 
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID && !defined(PROCMAP_QUERY)
+// Kernel headers older than Linux 6.11 do not declare PROCMAP_QUERY, and the #ifdef PROCMAP_QUERY
+// below then compiles the fast lookup out. The linux-amd64 release builds run in ubuntu:22.04
+// (Linux 5.15 headers), so every released SDK parsed all of /proc/self/maps on each write-watch
+// fault, under the global critical region. The ioctl is a stable kernel ABI (include/uapi/linux/
+// fs.h, Linux 6.11): declare it here so the fast path is always built. On a kernel without it the
+// ioctl fails with ENOTTY and QueryMapEntry falls back to reading /proc/self/maps, as before.
+#include <linux/ioctl.h>
+#include <linux/types.h>
+#ifndef PROCFS_IOCTL_MAGIC  // Linux 6.7-6.10 headers have it (PAGEMAP_SCAN)
+#define PROCFS_IOCTL_MAGIC 'f'
+#endif
+enum procmap_query_flags {
+  PROCMAP_QUERY_VMA_READABLE = 0x01,
+  PROCMAP_QUERY_VMA_WRITABLE = 0x02,
+  PROCMAP_QUERY_VMA_EXECUTABLE = 0x04,
+  PROCMAP_QUERY_VMA_SHARED = 0x08,
+  PROCMAP_QUERY_COVERING_OR_NEXT_VMA = 0x10,
+  PROCMAP_QUERY_FILE_BACKED_VMA = 0x20,
+};
+struct procmap_query {
+  __u64 size;
+  __u64 query_flags;
+  __u64 query_addr;
+  __u64 vma_start;
+  __u64 vma_end;
+  __u64 vma_flags;
+  __u64 vma_page_size;
+  __u64 vma_offset;
+  __u64 inode;
+  __u32 dev_major;
+  __u32 dev_minor;
+  __u32 vma_name_size;
+  __u32 build_id_size;
+  __u64 vma_name_addr;
+  __u64 build_id_addr;
+};
+#define PROCMAP_QUERY _IOWR(PROCFS_IOCTL_MAGIC, 17, struct procmap_query)
+#endif  // PROCMAP_QUERY fallback declaration
+
 #if REX_PLATFORM_ANDROID
 #include <string.h>
 

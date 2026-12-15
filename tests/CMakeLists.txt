@@ -88,6 +88,13 @@ target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)
 add_test(NAME vulkan.pipeline_retirement COMMAND pipeline_retirement_test)
 
+# 1290: the startup warm-up's progress lines (Direct3D 12's storage replay), header only, with
+# threads.
+add_executable(shader_warmup_progress_test shader_warmup_progress_test.cpp)
+target_include_directories(shader_warmup_progress_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(shader_warmup_progress_test PRIVATE Threads::Threads)
+add_test(NAME gpu.shader_warmup_progress COMMAND shader_warmup_progress_test)
+
 # ReIGlue 1280: resolves into up-to-date textures, on the real TextureCache and SharedMemory with a
 # backend that records its loads (no GPU). Its own process: Memory maps 4.5GB.
 if(MSVC)
@@ -202,3 +209,8 @@ add_test(NAME vulkan.driver_cache_file COMMAND driver_cache_file_test)
 add_executable(shader_pack_file_test shader_pack_file_test.cpp)
 target_include_directories(shader_pack_file_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME vulkan.shader_pack_file COMMAND shader_pack_file_test)
+
+# FH1 (1300, #1074): the shader prebuild run's start decision and log lines, header only.
+add_executable(shader_prebuild_test shader_prebuild_test.cpp)
+target_include_directories(shader_prebuild_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME graphics.shader_prebuild COMMAND shader_prebuild_test)
