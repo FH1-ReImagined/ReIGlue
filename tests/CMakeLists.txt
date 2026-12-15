@@ -88,6 +88,13 @@ target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)
 add_test(NAME vulkan.pipeline_retirement COMMAND pipeline_retirement_test)
 
+# 1270 (review): the bounds of spirv_specialize_texture_signs' specialized pipelines (kept, and
+# queued or being built), and the generic pipeline at either limit; header only, with threads.
+add_executable(specialized_pipeline_set_test specialized_pipeline_set_test.cpp)
+target_include_directories(specialized_pipeline_set_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(specialized_pipeline_set_test PRIVATE Threads::Threads)
+add_test(NAME vulkan.specialized_pipeline_set COMMAND specialized_pipeline_set_test)
+
 # 1290: the startup warm-up's progress lines (Direct3D 12's storage replay), header only, with
 # threads.
 add_executable(shader_warmup_progress_test shader_warmup_progress_test.cpp)

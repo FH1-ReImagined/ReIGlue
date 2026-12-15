@@ -1553,19 +1553,16 @@ void VulkanPipelineCache::Shutdown() {
   if (!specialized_pipelines_.empty()) {
     // How many pipelines the switch adds: the specialized ones, and the descriptions they are
     // for (each has its own pipeline too).
-    REXGPU_INFO(
-        "Vulkan texture signs (spirv_specialize_texture_signs): {} specialized pipelines "
-        "for {} descriptions ({} built, {} failed)",
-        specialized_pipelines_.size(), specialized_descriptions_.size(), specialized_built_.load(),
-        specialized_failed_.load());
+    LogSpecializedPipelines("at shutdown");
   }
-  for (const auto& [key, specialized] : specialized_pipelines_) {
-    VkPipeline pipeline = specialized->pipeline.second.pipeline.load(std::memory_order_acquire);
+  // Only here are they destroyed: none is evicted while the game runs (SpecializedPipelineSet).
+  specialized_pipelines_.ForEach([&dfn, device](const SpecializedPipeline& specialized) {
+    VkPipeline pipeline = specialized.pipeline.second.pipeline.load(std::memory_order_acquire);
     if (pipeline != VK_NULL_HANDLE) {
       dfn.vkDestroyPipeline(device, pipeline, nullptr);
     }
-  }
-  specialized_pipelines_.clear();
+  });
+  specialized_pipelines_.Clear();
   specialized_descriptions_.clear();
   specialized_description_count_.store(0, std::memory_order_relaxed);
   fh1_frame_cost::GetSizes().pipelines.store(int64_t(pipelines_.size()), std::memory_order_relaxed);
@@ -1854,9 +1851,8 @@ bool VulkanPipelineCache::ConfigurePipeline(
   // the draw as before). ConfigureGenericPipeline leaves last_pipeline_ at it then.
   if (pixel_shader && pipeline_handle_out && *pipeline_handle_out &&
       pipeline_out != VK_NULL_HANDLE && pipeline_layout_out &&
-      SpirvShaderTranslator::Modification(pixel_shader->modification())
-          .pixel.texture_signs_specialized &&
-      last_pipeline_ && &last_pipeline_->second == *pipeline_handle_out &&
+      SpecializesTextureSigns(pixel_shader->modification()) && last_pipeline_ &&
+      &last_pipeline_->second == *pipeline_handle_out &&
       !last_pipeline_->second.is_placeholder.load(std::memory_order_acquire)) {
     UseSpecializedPipeline(*last_pipeline_, *pixel_shader, pipeline_out, pipeline_layout_out,
                            pipeline_handle_out);
@@ -1871,67 +1867,97 @@ void VulkanPipelineCache::UseSpecializedPipeline(
   // The signs the system constant will hold for this draw (the textures were requested before
   // the pipeline: VulkanCommandProcessor::IssueDraw), only for the textures the pixel shader
   // reads (its vertex shader reads them at run time).
-  SpecializedKey key{
+  const SpecializedKey key{
       generic.first,
       PackTextureSigns(static_cast<const VulkanShader&>(pixel_shader.shader())
                            .GetUsedTextureMaskAfterTranslation(),
                        [this](uint32_t index) {
                          return command_processor_.GetActiveTextureSwizzledSigns(index);
                        })};
-  auto [it, inserted] = specialized_pipelines_.try_emplace(key);
-  if (inserted) {
-    it->second = std::make_unique<SpecializedPipeline>(generic.first);
-    if (specialized_descriptions_.insert(generic.first.GetHash()).second) {
-      specialized_description_count_.store(uint32_t(specialized_descriptions_.size()),
-                                           std::memory_order_relaxed);
-    }
-    PipelineCreationArguments creation_arguments;
-    if (!TryGetPipelineCreationArgumentsForDescription(generic.first, &it->second->pipeline,
-                                                       creation_arguments)) {
-      it->second->done.store(true, std::memory_order_release);
-      return;
-    }
-    creation_arguments.specialize_texture_signs = true;
-    creation_arguments.texture_signs = key.texture_signs;
-    {
-      std::lock_guard<std::mutex> lock(specialization_lock_);
-      if (!specialization_thread_) {
-        specialization_shutdown_ = false;
-        specialization_thread_ =
-            rex::thread::Thread::Create({}, [this]() { SpecializationThread(); });
-        if (specialization_thread_) {
-          specialization_thread_->set_name("Vulkan Specialize");
+  using Outcome = decltype(specialized_pipelines_)::Outcome;
+  const auto result = specialized_pipelines_.Use(
+      key, [&generic]() { return std::make_unique<SpecializedPipeline>(generic.first); },
+      [this, &generic, &key](SpecializedPipeline& specialized) {
+        if (specialized_descriptions_.insert(generic.first.GetHash()).second) {
+          specialized_description_count_.store(uint32_t(specialized_descriptions_.size()),
+                                               std::memory_order_relaxed);
         }
-      }
+        return QueueSpecializedPipeline(generic.first, key.texture_signs, specialized);
+      },
+      [](const SpecializedPipeline& specialized) {
+        return specialized.done.load(std::memory_order_acquire) &&
+               specialized.pipeline.second.pipeline.load(std::memory_order_acquire) !=
+                   VK_NULL_HANDLE &&
+               specialized.pipeline.second.pipeline_layout.load(std::memory_order_acquire);
+      });
+  if (result.outcome == Outcome::kRefusedRetained || result.outcome == Outcome::kRefusedInFlight) {
+    // Logged at the first refusal at each limit, then at 2, 4, 8, ... of them.
+    const auto counts = specialized_pipelines_.GetCounts();
+    const uint64_t refused = result.outcome == Outcome::kRefusedRetained ? counts.refused_retained
+                                                                         : counts.refused_in_flight;
+    if ((refused & (refused - 1)) == 0) {
+      LogSpecializedPipelines(result.outcome == Outcome::kRefusedRetained
+                                  ? "at the limit of kept ones"
+                                  : "at the limit of queued ones");
+    }
+  }
+  if (!result.draw_with) {
+    return;  // The description's own pipeline draws: new, being built, failed or refused.
+  }
+  SpecializedPipeline& specialized = *result.draw_with;
+  pipeline_out = specialized.pipeline.second.pipeline.load(std::memory_order_acquire);
+  pipeline_layout_out = specialized.pipeline.second.pipeline_layout.load(std::memory_order_acquire);
+  *pipeline_handle_out = &specialized.pipeline.second;
+}
+
+bool VulkanPipelineCache::QueueSpecializedPipeline(const PipelineDescription& description,
+                                                   const TextureSignsWords& texture_signs,
+                                                   SpecializedPipeline& specialized) {
+  PipelineCreationArguments creation_arguments;
+  if (!TryGetPipelineCreationArgumentsForDescription(description, &specialized.pipeline,
+                                                     creation_arguments)) {
+    specialized.done.store(true, std::memory_order_release);
+    return false;
+  }
+  creation_arguments.specialize_texture_signs = true;
+  creation_arguments.texture_signs = texture_signs;
+  {
+    std::lock_guard<std::mutex> lock(specialization_lock_);
+    if (!specialization_thread_) {
+      specialization_shutdown_ = false;
+      specialization_thread_ =
+          rex::thread::Thread::Create({}, [this]() { SpecializationThread(); });
       if (specialization_thread_) {
-        specialization_queue_.emplace_back(it->second.get(), creation_arguments);
-      } else {
-        it->second->done.store(true, std::memory_order_release);
+        specialization_thread_->set_name("Vulkan Specialize");
       }
     }
-    specialization_cond_.notify_one();
-    return;
+    if (!specialization_thread_) {
+      specialized.done.store(true, std::memory_order_release);
+      return false;
+    }
+    specialization_queue_.emplace_back(&specialized, creation_arguments);
   }
-  SpecializedPipeline& specialized = *it->second;
-  if (!specialized.done.load(std::memory_order_acquire)) {
-    return;
-  }
-  const VkPipeline pipeline = specialized.pipeline.second.pipeline.load(std::memory_order_acquire);
-  const PipelineLayoutProvider* pipeline_layout =
-      specialized.pipeline.second.pipeline_layout.load(std::memory_order_acquire);
-  if (pipeline == VK_NULL_HANDLE || !pipeline_layout) {
-    return;  // Not made: the description's own pipeline draws.
-  }
-  pipeline_out = pipeline;
-  pipeline_layout_out = pipeline_layout;
-  *pipeline_handle_out = &specialized.pipeline.second;
+  specialization_cond_.notify_one();
+  return true;
+}
+
+void VulkanPipelineCache::LogSpecializedPipelines(const char* when) const {
+  const auto counts = specialized_pipelines_.GetCounts();
+  REXGPU_INFO(
+      "Vulkan texture signs (spirv_specialize_texture_signs), {}: {} specialized pipelines "
+      "built, {} failed, {} queued or building (limit {}), {} kept (limit {}) for {} "
+      "descriptions; draws refused a new one: {} at the kept limit, {} at the queued limit "
+      "(they use the description's own pipeline)",
+      when, counts.built, counts.failed, counts.in_flight, specialized_pipelines_.max_in_flight(),
+      counts.retained, specialized_pipelines_.max_retained(),
+      specialized_description_count_.load(std::memory_order_relaxed), counts.refused_retained,
+      counts.refused_in_flight);
 }
 
 void VulkanPipelineCache::SpecializationThread() {
   while (true) {
     SpecializedPipeline* specialized;
     PipelineCreationArguments creation_arguments;
-    size_t queued;
     {
       std::unique_lock<std::mutex> lock(specialization_lock_);
       specialization_cond_.wait(
@@ -1942,22 +1968,16 @@ void VulkanPipelineCache::SpecializationThread() {
       specialized = specialization_queue_.front().first;
       creation_arguments = specialization_queue_.front().second;
       specialization_queue_.pop_front();
-      queued = specialization_queue_.size();
     }
     const bool created = EnsurePipelineCreated(creation_arguments);
     specialized->done.store(true, std::memory_order_release);
-    const uint32_t built =
-        created ? specialized_built_.fetch_add(1) + 1 : specialized_built_.load();
-    const uint32_t failed =
-        created ? specialized_failed_.load() : specialized_failed_.fetch_add(1) + 1;
+    specialized_pipelines_.Finished(created);
     // The count, for the pipeline count check of the switch (the game usually ends without a
     // shutdown, so it is logged as it grows): at 1, 2, 4, ... 64, then every 64.
-    const uint32_t count = built + failed;
+    const auto counts = specialized_pipelines_.GetCounts();
+    const uint32_t count = counts.built + counts.failed;
     if ((count & (count - 1)) == 0 || count % 64 == 0) {
-      REXGPU_INFO(
-          "Vulkan texture signs (spirv_specialize_texture_signs): {} specialized pipelines "
-          "built, {} failed, {} queued, for {} descriptions",
-          built, failed, queued, specialized_description_count_.load(std::memory_order_relaxed));
+      LogSpecializedPipelines("progress");
     }
   }
 }
@@ -1966,6 +1986,8 @@ void VulkanPipelineCache::ShutdownSpecializationThread() {
   {
     std::lock_guard<std::mutex> lock(specialization_lock_);
     specialization_shutdown_ = true;
+    // Dropped unbuilt: no longer in flight (for the counts at shutdown).
+    specialized_pipelines_.Dropped(uint32_t(specialization_queue_.size()));
     specialization_queue_.clear();
   }
   specialization_cond_.notify_all();

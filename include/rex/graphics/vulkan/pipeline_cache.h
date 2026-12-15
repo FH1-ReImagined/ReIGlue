@@ -26,6 +26,7 @@
 #include <rex/graphics/vulkan/driver_cache_file.h>
 #include <rex/graphics/vulkan/pipeline_retirement_queue.h>
 #include <rex/graphics/vulkan/shader_pack_file.h>
+#include <rex/graphics/vulkan/specialized_pipeline_set.h>
 #include <rex/graphics/pipeline_store_file.h>
 #include <thread>
 #include <unordered_map>
@@ -303,6 +304,14 @@ class VulkanPipelineCache {
   static uint16_t EncodeShaderPackSamplerBinding(const SpirvShader::SamplerBinding& b) {
     return uint16_t(b.fetch_constant | uint32_t(b.mag_filter) << 5 | uint32_t(b.min_filter) << 7 |
                     uint32_t(b.mip_filter) << 9 | uint32_t(b.aniso_filter) << 11);
+  }
+
+  // ReIGlue 1270: whether draws with this pixel shader modification look for a specialized
+  // pipeline (spirv_specialize_texture_signs on). With the switch off the bit is never set, so
+  // ConfigurePipeline does what it did before and the specialized pipelines stay empty.
+  static bool SpecializesTextureSigns(uint64_t pixel_shader_modification) {
+    return SpirvShaderTranslator::Modification(pixel_shader_modification)
+        .pixel.texture_signs_specialized;
   }
 
   // ReIGlue 1270 (spirv_specialize_texture_signs): the specialization constants' values for the
@@ -655,7 +664,9 @@ class VulkanPipelineCache {
   // a thread of its own in the background (never waited for, never stored); until it is, the
   // draw uses the description's own pipeline, whose constants keep their default and read the
   // signs from the system constant as without the switch. Command processor thread, but
-  // `done` and the pipeline, which the specialization thread sets.
+  // `done` and the pipeline, which the specialization thread sets. How many are kept, and how
+  // many are queued or being built at a time, is bounded (SpecializedPipelineSet: 1024 and 16);
+  // a draw refused at a limit uses the description's own pipeline.
   struct SpecializedKey {
     PipelineDescription description;
     TextureSignsWords texture_signs;
@@ -676,7 +687,7 @@ class VulkanPipelineCache {
     explicit SpecializedPipeline(const PipelineDescription& description)
         : pipeline(description, Pipeline()) {}
   };
-  std::unordered_map<SpecializedKey, std::unique_ptr<SpecializedPipeline>, SpecializedKeyHasher>
+  SpecializedPipelineSet<SpecializedKey, SpecializedPipeline, SpecializedKeyHasher>
       specialized_pipelines_;
   // The pipeline of the draw's description (all of ConfigurePipeline before ReIGlue 1270).
   bool ConfigureGenericPipeline(
@@ -686,12 +697,20 @@ class VulkanPipelineCache {
       VulkanRenderTargetCache::RenderPassKey render_pass_key, VkPipeline& pipeline_out,
       const PipelineLayoutProvider*& pipeline_layout_out, void** pipeline_handle_out);
   // Takes the specialized pipeline for the description's pipeline `generic` (ready, not a
-  // placeholder) and the textures bound now, if it is built; queues it if it is new.
+  // placeholder) and the textures bound now, if it is built; queues it if it is new and within
+  // the limits of specialized_pipelines_.
   void UseSpecializedPipeline(const std::pair<const PipelineDescription, Pipeline>& generic,
                               const VulkanShader::VulkanTranslation& pixel_shader,
                               VkPipeline& pipeline_out,
                               const PipelineLayoutProvider*& pipeline_layout_out,
                               void** pipeline_handle_out);
+  // Queues the new `specialized` for building; false if it cannot be (then it is done, without
+  // a pipeline).
+  bool QueueSpecializedPipeline(const PipelineDescription& description,
+                                const TextureSignsWords& texture_signs,
+                                SpecializedPipeline& specialized);
+  // The counts of the specialized pipelines, logged as they grow and at shutdown.
+  void LogSpecializedPipelines(const char* when) const;
   void SpecializationThread();
   void ShutdownSpecializationThread();
   std::mutex specialization_lock_;
@@ -699,8 +718,6 @@ class VulkanPipelineCache {
   std::deque<std::pair<SpecializedPipeline*, PipelineCreationArguments>> specialization_queue_;
   bool specialization_shutdown_ = false;
   std::unique_ptr<rex::thread::Thread> specialization_thread_;
-  std::atomic<uint32_t> specialized_built_{0};
-  std::atomic<uint32_t> specialized_failed_{0};
   // The descriptions with at least one specialized pipeline (command processor thread), and their
   // count for the specialization thread's log lines.
   std::unordered_set<uint64_t> specialized_descriptions_;

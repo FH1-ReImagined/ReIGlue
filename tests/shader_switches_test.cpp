@@ -836,6 +836,11 @@ int main(int argc, char** argv) {
           (stored | sw.modification_bit));
     CHECK(SpirvShaderTranslator::WithDefaultSwitchBits(stored | sw.modification_bit, off_default) ==
           stored);
+    // Draws look for a specialized pipeline only with texture signs on; with it off (the
+    // default) ConfigurePipeline never reaches the specialized pipelines, so none is made.
+    CHECK(!rex::graphics::vulkan::VulkanPipelineCache::SpecializesTextureSigns(off_default));
+    CHECK(rex::graphics::vulkan::VulkanPipelineCache::SpecializesTextureSigns(on_default) ==
+          (sw.modification_bit == (UINT64_C(1) << 55)));
 
     // (b) The SPIR-V: the switch's change, and only where it applies.
     std::vector<std::vector<uint32_t>> on(programs.size());
