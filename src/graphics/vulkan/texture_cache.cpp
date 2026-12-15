@@ -62,12 +62,6 @@ REXCVAR_DEFINE_BOOL(resolve_into_current_textures, false, "GPU/Vulkan",
                     "away, instead of the whole texture reloading when it is next used. Should "
                     "not change the picture")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_BOOL(resolve_partial_into_outdated_textures, false, "GPU/Vulkan",
-                    "For weak GPUs, off by default, can change the picture: a resolve from the "
-                    "top left corner that covers only the top rows of a texture that was out of "
-                    "date loads those rows and marks the texture up to date; the rows below keep "
-                    "their older contents instead of what else was written to that memory")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::graphics::vulkan {
 
@@ -1556,8 +1550,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     }
     return LoadScaledTextureDirect(vulkan_texture);
   }
-  // ReIGlue 1280: rows of one level, written to the image itself.
+  // ReIGlue 1280: rows of one level of 2D tiling, written to the image itself.
   if (load_rows_.active && (!load_base || load_mips || texture_key.mip_max_level ||
+                            vulkan_texture.force_load_3d_tiling() ||
                             vulkan_texture.upload_texture() != &vulkan_texture)) {
     return false;
   }
@@ -2749,12 +2744,11 @@ void VulkanTextureCache::UseScaledResolveBufferForWrite(uint64_t written_start_s
 
 bool VulkanTextureCache::Initialize() {
   // ReIGlue 1280.
-  SetResolveIntoTextures(REXCVAR_GET(resolve_into_current_textures),
-                         REXCVAR_GET(resolve_partial_into_outdated_textures));
+  SetResolveIntoTextures(REXCVAR_GET(resolve_into_current_textures));
   if (resolves_into_textures()) {
-    REXGPU_INFO("Resolves into textures: up-to-date textures {}, outdated textures in part {}",
-                REXCVAR_GET(resolve_into_current_textures) ? "on" : "off",
-                REXCVAR_GET(resolve_partial_into_outdated_textures) ? "on" : "off");
+    REXGPU_INFO(
+        "Resolves into textures: up-to-date textures load the rows a resolve wrote "
+        "(resolve_into_current_textures)");
   }
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanInstance::Functions& ifn = vulkan_device->vulkan_instance()->functions();

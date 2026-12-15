@@ -1,24 +1,24 @@
-// Resolves into textures (ReIGlue 1280: resolve_into_current_textures,
-// resolve_partial_into_outdated_textures), on the real TextureCache and SharedMemory with a
-// backend that records its loads (no GPU):
+// Resolves into up-to-date textures (ReIGlue 1280: resolve_into_current_textures), on the real
+// TextureCache and SharedMemory with a backend that records its loads (no GPU):
 //  - the tile rows of a tiled texture: rows 32 * k further are row pitch * 32 * k bytes further
 //    for every x, at 4, 8 and 16 bytes per block (texture_util::GetTiledOffset2D, which the load
 //    shaders compute), so a band of tile rows loads as a texture of its own; not at 1 or 2
 //    bytes, which are left out;
 //  - GetResolveRowBand: the rows of a range, and the textures it leaves out;
-//  - both switches off: the same loads and the same outdated textures as a cache that never
-//    hears of a resolve into textures, step by step;
-//  - into current textures: an up-to-date texture a resolve writes in part loads the rows the
-//    resolve wrote and is up to date; one it writes whole, one with mips, one of 2-byte texels,
-//    an outdated one: as before; a CPU write after it still makes it outdated;
-//  - partial into outdated textures: only an outdated texture at the destination, loaded
-//    before, of the destination's pitch and block size, taller than the resolve, from the
-//    corner; a CPU write to its rows below keeps it outdated; on its own, it leaves up-to-date
-//    textures to their usual load;
+//  - the switch off: the same loads and the same outdated textures as a cache that never hears
+//    of a resolve into textures, step by step;
+//  - on: an up-to-date texture a resolve writes in part loads the rows the resolve wrote and is
+//    up to date; one it writes whole, one with mips, one of 2-byte texels, an outdated one: as
+//    before; a CPU write after it still makes it outdated;
+//  - a write to the bottom rows (by the GPU or the CPU) followed by a resolve into the top left
+//    corner: the texture is not loaded in part, and its next load is a whole one, so the bottom
+//    rows are loaded again; when the bottom write is itself a resolve into the texture, its rows
+//    are loaded right after it;
+//  - a CPU write between the resolve and the end of it, and a row load the backend refuses: the
+//    texture stays outdated and loads whole;
 //  - a scaled cache (2x2): scaled textures as above; an unscaled texture over the memory of a
-//    scaled resolve from its corner is not loaded;
-//  - with texture packs on, and in VR's second eye: neither applies;
-//  - the resolve's registers as BeginResolveIntoTextures takes them.
+//    scaled resolve is not loaded;
+//  - with texture packs on, and in VR's second eye: it does not apply.
 // Its own process: Memory maps 4.5GB.
 #include <cstdint>
 #include <cstdio>
@@ -33,7 +33,6 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/shared_memory.h>
-#include <rex/graphics/util/draw.h>
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
 #include <rex/system/xmemory.h>
@@ -146,8 +145,12 @@ class TestCache final : public TextureCache {
   }
   bool LoadTextureBaseRowsImpl(Texture& texture, uint32_t row_first, uint32_t row_count) override {
     loads.push_back({&texture, true, false, true, row_first, row_count});
-    return true;
+    return !refuse_rows;
   }
+
+ public:
+  // The backend cannot load these rows (a format, tiling or image it does not load in part).
+  bool refuse_rows = false;
 };
 
 TestCache::Key MakeKey(uint32_t physical, uint32_t width, uint32_t height,
@@ -171,28 +174,16 @@ TestCache::Key MakeKey(uint32_t physical, uint32_t width, uint32_t height,
   return key;
 }
 
-// A resolve of `rows` x `width` from the corner of a destination at `dest_base` with that pitch,
-// writing [start, start + length).
-TextureCache::ResolveIntoTextures Resolve(uint32_t start, uint32_t length, uint32_t dest_base,
-                                          uint32_t pitch_bytes, uint32_t bytes_per_block,
-                                          uint32_t rows, uint32_t width) {
-  TextureCache::ResolveIntoTextures resolve;
-  resolve.extent_start = start;
-  resolve.extent_length = length;
-  resolve.dest_base = dest_base;
-  resolve.dest_row_pitch_bytes = pitch_bytes;
-  resolve.dest_bytes_per_block = bytes_per_block;
-  resolve.rows = rows;
-  resolve.width = width;
-  resolve.from_origin = start == dest_base;
-  return resolve;
-}
+// A resolve writing [start, start + length).
+struct Range {
+  uint32_t start;
+  uint32_t length;
+};
 
-void DoResolve(TestCache& cache, const TextureCache::ResolveIntoTextures& resolve,
-               bool into_textures = true) {
+void DoResolve(TestCache& cache, Range resolve, bool into_textures = true) {
   if (into_textures)
-    cache.BeginResolveIntoTextures(resolve);
-  cache.MarkRangeAsResolved(resolve.extent_start, resolve.extent_length);
+    cache.BeginResolveIntoTextures(resolve.start, resolve.length);
+  cache.MarkRangeAsResolved(resolve.start, resolve.length);
   if (into_textures)
     cache.EndResolveIntoTextures();
 }
@@ -278,9 +269,9 @@ struct Fixture {
   RegisterFile registers;
   TestSharedMemory shared_memory{TestMemory()};
   std::unique_ptr<TestCache> cache;
-  explicit Fixture(bool into_current, bool partial, uint32_t scale = 1) {
+  explicit Fixture(bool into_current, uint32_t scale = 1) {
     cache = std::make_unique<TestCache>(registers, shared_memory, scale);
-    cache->SetResolveIntoTextures(into_current, partial);
+    cache->SetResolveIntoTextures(into_current);
   }
 };
 
@@ -291,6 +282,10 @@ void AllocateGuest() {
     return;
   allocated = true;
   REQUIRE(E0().AllocFixed(E0Address(0x0A000000), 0x02000000, 0x1000, kCommit, kReadWrite));
+}
+
+bool IsWholeLoad(const TestCache::LoadCall& load, const void* texture) {
+  return load.texture == texture && load.base && !load.rows;
 }
 
 // One script of textures and resolves, run on a cache. Returns the loads and, after each step,
@@ -312,22 +307,18 @@ std::vector<uint32_t> Script(TestCache& cache, bool into_textures) {
   note();
   // Part of the first texture (tile rows 2 and 3), all of the second, part of the third and
   // the fourth.
-  DoResolve(cache,
-            Resolve(0x0A000000 + 2 * kTileRow1024, 2 * kTileRow1024, 0x0A000000, 4096, 4, 64, 1024),
-            into_textures);
+  DoResolve(cache, {0x0A000000 + 2 * kTileRow1024, 2 * kTileRow1024}, into_textures);
   note();
-  DoResolve(cache, Resolve(0x0A400000, 32 * kTileRow1024, 0x0A400000, 4096, 4, 1024, 1024),
-            into_textures);
+  DoResolve(cache, {0x0A400000, 32 * kTileRow1024}, into_textures);
   note();
-  DoResolve(cache, Resolve(0x0A800000, kTileRow1024, 0x0A800000, 4096, 4, 32, 1024), into_textures);
-  DoResolve(cache, Resolve(0x0B000000, 0x10000, 0x0B000000, 2048, 2, 32, 1024), into_textures);
+  DoResolve(cache, {0x0A800000, kTileRow1024}, into_textures);
+  DoResolve(cache, {0x0B000000, 0x10000}, into_textures);
   note();
   // The CPU writes rows of the first texture far from the resolve.
   GuestStore(0x0A000000 + 20 * kTileRow1024, 1);
   note();
   // The second texture (out of date), resolved into from its corner, 520 rows.
-  DoResolve(cache, Resolve(0x0A400000, 17 * kTileRow1024, 0x0A400000, 4096, 4, 520, 520),
-            into_textures);
+  DoResolve(cache, {0x0A400000, 17 * kTileRow1024}, into_textures);
   note();
   for (auto* texture : textures)
     cache.Load(texture);
@@ -335,19 +326,19 @@ std::vector<uint32_t> Script(TestCache& cache, bool into_textures) {
   return states;
 }
 
-void SwitchesOff() {
-  current_case = "switches off";
+void SwitchOff() {
+  current_case = "switch off";
   AllocateGuest();
   std::vector<uint32_t> main_states, off_states;
   std::vector<TestCache::LoadCall> main_loads, off_loads;
   {
-    Fixture main_like(false, false);
+    Fixture main_like(false);
     main_states = Script(*main_like.cache, false);
     main_loads = main_like.cache->loads;
     CHECK(!main_like.cache->resolves_into_textures());
   }
   {
-    Fixture off(false, false);
+    Fixture off(false);
     off_states = Script(*off.cache, true);
     off_loads = off.cache->loads;
   }
@@ -362,7 +353,7 @@ void SwitchesOff() {
 void IntoCurrent() {
   current_case = "into current textures";
   AllocateGuest();
-  Fixture f(true, false);
+  Fixture f(true);
   TestCache& cache = *f.cache;
   auto* t = cache.Find(MakeKey(0x0A000000, 1024, 1024, xenos::TextureFormat::k_8_8_8_8));
   auto* mips = cache.Find(MakeKey(0x0A800000, 1024, 1024, xenos::TextureFormat::k_8_8_8_8, 10));
@@ -373,8 +364,7 @@ void IntoCurrent() {
   cache.loads.clear();
 
   // Tile rows 2 and 3 of t: those rows loaded, up to date.
-  DoResolve(cache,
-            Resolve(0x0A000000 + 2 * kTileRow1024 + 64, kTileRow1024, 0x0A000000, 4096, 4, 32, 64));
+  DoResolve(cache, {0x0A000000 + 2 * kTileRow1024 + 64, kTileRow1024});
   CHECK(cache.loads.size() == 1 && cache.loads[0].texture == t && cache.loads[0].rows &&
         cache.loads[0].row_first == 64 && cache.loads[0].row_count == 64);
   CHECK(TestCache::Outdated(t) == 0);
@@ -384,14 +374,14 @@ void IntoCurrent() {
   cache.Load(t);
   cache.loads.clear();
   // All of it: no rows, outdated as before (loaded whole when used).
-  DoResolve(cache, Resolve(0x0A000000, 32 * kTileRow1024, 0x0A000000, 4096, 4, 1024, 1024));
+  DoResolve(cache, {0x0A000000, 32 * kTileRow1024});
   CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
-  // An outdated texture: nothing (and nothing for partial resolves, which are off).
-  DoResolve(cache, Resolve(0x0A000000, kTileRow1024, 0x0A000000, 4096, 4, 32, 1024));
+  // An outdated texture: nothing.
+  DoResolve(cache, {0x0A000000, kTileRow1024});
   CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
   // With mips, of 2-byte texels: outdated as before.
-  DoResolve(cache, Resolve(0x0A800000, kTileRow1024, 0x0A800000, 4096, 4, 32, 1024));
-  DoResolve(cache, Resolve(0x0B000000, 0x10000, 0x0B000000, 2048, 2, 32, 1024));
+  DoResolve(cache, {0x0A800000, kTileRow1024});
+  DoResolve(cache, {0x0B000000, 0x10000});
   CHECK(cache.loads.empty());
   CHECK(TestCache::Outdated(mips) != 0 && TestCache::Outdated(t565) != 0);
   // The last tile row of a texture of 720 rows (rows 704 to 719).
@@ -399,135 +389,138 @@ void IntoCurrent() {
   REQUIRE(t720 && cache.Load(t720));
   cache.loads.clear();
   const uint32_t tile_row_1280 = 1280 * 4 * 32;
-  DoResolve(cache,
-            Resolve(0x0B800000 + 22 * tile_row_1280, tile_row_1280, 0x0B800000, 5120, 4, 16, 1280));
+  DoResolve(cache, {0x0B800000 + 22 * tile_row_1280, tile_row_1280});
   CHECK(cache.loads.size() == 1 && cache.loads[0].row_first == 704 &&
         cache.loads[0].row_count == 16 && TestCache::Outdated(t720) == 0);
 }
 
-void PartialIntoOutdated() {
-  current_case = "partial into outdated textures";
+// A write to the bottom rows of a texture, then a resolve into its top left corner (FH1's
+// shadow cascades: 520 x 520 into a 1024 x 1024 24_8 texture). The corner resolve must not make
+// the texture up to date with the bottom rows as they were: it stays outdated and its next load
+// is a whole one, which loads the bottom rows again.
+void BottomRowsThenCorner() {
   AllocateGuest();
-  for (int into_current = 0; into_current < 2; ++into_current) {
-    Fixture f(into_current != 0, true);
+  const uint32_t base = 0x0A400000;
+  const Range bottom = {base + 25 * kTileRow1024, kTileRow1024};  // rows 800 to 831
+  const Range corner = {base, 17 * kTileRow1024};                 // rows 0 to 543
+  // The bottom write by the GPU (not a resolve into textures) and by the CPU.
+  for (int cpu = 0; cpu < 2; ++cpu) {
+    current_case = cpu ? "CPU write to the bottom rows, then a corner resolve"
+                       : "GPU write to the bottom rows, then a corner resolve";
+    Fixture f(true);
     TestCache& cache = *f.cache;
-    // FH1's shadow cascades: 520 x 520 into the corner of a 1024 x 1024 24_8 texture.
-    const uint32_t base = 0x0A400000;
     auto* t = cache.Find(MakeKey(base, 1024, 1024, xenos::TextureFormat::k_24_8));
     REQUIRE(t && cache.Load(t));
-    // Other writes of the GPU to its memory (not a resolve into textures; with into current
-    // textures on, such a resolve would load those rows): out of date.
-    DoResolve(cache,
-              Resolve(base + 25 * kTileRow1024, 0x1000, base + 25 * kTileRow1024, 4096, 4, 8, 8),
-              false);
+    if (cpu) {
+      GuestStore(bottom.start, 1);
+    } else {
+      DoResolve(cache, bottom, false);
+    }
     REQUIRE(TestCache::Outdated(t) != 0);
     cache.loads.clear();
-    // Not from the corner, another pitch, another block size, all of its rows: nothing.
-    auto off_corner = Resolve(base + kTileRow1024, 17 * kTileRow1024, base, 4096, 4, 520, 520);
-    off_corner.from_origin = false;
-    DoResolve(cache, off_corner);
-    DoResolve(cache, Resolve(base, 17 * kTileRow1024, base, 8192, 4, 520, 520));
-    DoResolve(cache, Resolve(base, 17 * kTileRow1024, base, 4096, 8, 520, 520));
-    DoResolve(cache, Resolve(base, 32 * kTileRow1024, base, 4096, 4, 1024, 1024));
-    CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
-    // The cascade: rows 0 to 543 loaded, up to date.
-    DoResolve(cache, Resolve(base, 17 * kTileRow1024, base, 4096, 4, 520, 520));
-    CHECK(cache.loads.size() == 1 && cache.loads[0].texture == t && cache.loads[0].rows &&
-          cache.loads[0].row_first == 0 && cache.loads[0].row_count == 544);
-    CHECK(TestCache::Outdated(t) == 0);
-    // Watched again: a write below makes it outdated.
-    GuestStore(base + 28 * kTileRow1024, 1);
-    CHECK(TestCache::Outdated(t) != 0);
-    cache.loads.clear();
-    // A CPU write to its rows below the cascade before the resolve: the rows are loaded, but
-    // the texture stays outdated (loaded whole when used).
-    DoResolve(cache, Resolve(base, 17 * kTileRow1024, base, 4096, 4, 520, 520));
-    CHECK(cache.loads.size() == 1 && TestCache::Outdated(t) != 0);
-    cache.loads.clear();
-    // A texture never loaded: nothing.
-    auto* fresh = cache.Find(MakeKey(0x0AC00000, 1024, 1024, xenos::TextureFormat::k_24_8));
-    REQUIRE(fresh);
-    DoResolve(cache, Resolve(0x0AC00000, 17 * kTileRow1024, 0x0AC00000, 4096, 4, 520, 520));
-    CHECK(cache.loads.empty());
-  }
-  // Off (into current on): an outdated texture is not loaded in part.
-  {
-    Fixture f(true, false);
-    TestCache& cache = *f.cache;
-    const uint32_t base = 0x0A400000;
-    auto* t = cache.Find(MakeKey(base, 1024, 1024, xenos::TextureFormat::k_24_8));
-    REQUIRE(t && cache.Load(t));
-    DoResolve(cache,
-              Resolve(base + 25 * kTileRow1024, 0x1000, base + 25 * kTileRow1024, 4096, 4, 8, 8),
-              false);
-    cache.loads.clear();
-    DoResolve(cache, Resolve(base, 17 * kTileRow1024, base, 4096, 4, 520, 520));
-    CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
-  }
-  // On its own (into current off): an up-to-date texture is left to its usual load, whether
-  // the resolve is from its corner or not.
-  {
-    Fixture f(false, true);
-    TestCache& cache = *f.cache;
-    const uint32_t base = 0x0A400000;
-    auto* t = cache.Find(MakeKey(base, 1024, 1024, xenos::TextureFormat::k_24_8));
-    REQUIRE(t && cache.Load(t));
-    cache.loads.clear();
-    DoResolve(cache, Resolve(base, 17 * kTileRow1024, base, 4096, 4, 520, 520));
+    DoResolve(cache, corner);
     CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
     REQUIRE(cache.Load(t));
+    CHECK(cache.loads.size() == 1 && IsWholeLoad(cache.loads[0], t));
+    CHECK(TestCache::Outdated(t) == 0);
+  }
+  // Both writes resolves into the texture: each loads the rows it wrote, the bottom ones first.
+  current_case = "bottom resolve, then a corner resolve";
+  Fixture f(true);
+  TestCache& cache = *f.cache;
+  auto* t = cache.Find(MakeKey(base, 1024, 1024, xenos::TextureFormat::k_24_8));
+  REQUIRE(t && cache.Load(t));
+  cache.loads.clear();
+  DoResolve(cache, bottom);
+  DoResolve(cache, corner);
+  CHECK(cache.loads.size() == 2);
+  if (cache.loads.size() == 2) {
+    CHECK(cache.loads[0].rows && cache.loads[0].row_first == 800 && cache.loads[0].row_count == 32);
+    CHECK(cache.loads[1].rows && cache.loads[1].row_first == 0 && cache.loads[1].row_count == 544);
+  }
+  CHECK(TestCache::Outdated(t) == 0);
+}
+
+// A CPU write to rows the resolve did not write, between the resolve's invalidation and the end
+// of the resolve (another thread), and a row load the backend refuses: no rows loaded or the
+// rows loaded in vain, the texture outdated and loaded whole when used.
+void WriteDuringResolveAndRefusedRows() {
+  AllocateGuest();
+  const uint32_t base = 0x0A000000;
+  const Range rows_2_3 = {base + 2 * kTileRow1024, 2 * kTileRow1024};
+  {
+    current_case = "CPU write during the resolve";
+    Fixture f(true);
+    TestCache& cache = *f.cache;
+    auto* t = cache.Find(MakeKey(base, 1024, 1024, xenos::TextureFormat::k_8_8_8_8));
+    REQUIRE(t && cache.Load(t));
     cache.loads.clear();
-    DoResolve(cache, Resolve(base + 2 * kTileRow1024, kTileRow1024, base, 4096, 4, 32, 1024));
+    cache.BeginResolveIntoTextures(rows_2_3.start, rows_2_3.length);
+    cache.MarkRangeAsResolved(rows_2_3.start, rows_2_3.length);
+    GuestStore(base + 20 * kTileRow1024, 1);
+    cache.EndResolveIntoTextures();
     CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
+    REQUIRE(cache.Load(t));
+    CHECK(cache.loads.size() == 1 && IsWholeLoad(cache.loads[0], t));
+  }
+  {
+    current_case = "row load refused";
+    Fixture f(true);
+    TestCache& cache = *f.cache;
+    auto* t = cache.Find(MakeKey(base, 1024, 1024, xenos::TextureFormat::k_8_8_8_8));
+    REQUIRE(t && cache.Load(t));
+    cache.loads.clear();
+    cache.refuse_rows = true;
+    DoResolve(cache, rows_2_3);
+    CHECK(cache.loads.size() == 1 && cache.loads[0].rows && TestCache::Outdated(t) != 0);
+    cache.refuse_rows = false;
+    cache.loads.clear();
+    REQUIRE(cache.Load(t));
+    CHECK(cache.loads.size() == 1 && IsWholeLoad(cache.loads[0], t));
   }
 }
 
 void Scaled() {
   current_case = "scaled (2x2)";
   AllocateGuest();
-  Fixture f(true, true, 2);
+  Fixture f(true, 2);
   TestCache& cache = *f.cache;
   auto* scaled =
       cache.Find(MakeKey(0x0A000000, 1024, 1024, xenos::TextureFormat::k_8_8_8_8, 0, true));
   auto* unscaled = cache.Find(MakeKey(0x0A000000, 1024, 1024, xenos::TextureFormat::k_8_8_8_8));
   REQUIRE(scaled && unscaled && cache.Load(scaled) && cache.Load(unscaled));
   cache.loads.clear();
-  DoResolve(cache, Resolve(0x0A000000 + 2 * kTileRow1024, 2 * kTileRow1024, 0x0A000000, 4096, 4, 64,
-                           1024));
+  DoResolve(cache, {0x0A000000 + 2 * kTileRow1024, 2 * kTileRow1024});
   // The scaled texture loads its rows; the unscaled one, which the scaled resolve did not
   // write, is outdated as before.
   CHECK(cache.loads.size() == 1 && cache.loads[0].texture == scaled &&
         cache.loads[0].row_first == 64 && cache.loads[0].row_count == 64);
   CHECK(TestCache::Outdated(scaled) == 0 && TestCache::Outdated(unscaled) != 0);
-  // A scaled resolve from the corner (520 x 520), the unscaled texture outdated and loaded
-  // before: not loaded in part (the scaled resolve did not write its memory, which still holds
-  // what was there before), still outdated. The scaled one, up to date, loads the rows.
+  // A scaled resolve from the corner (520 x 520): the scaled texture, up to date, loads the
+  // rows; the unscaled one stays outdated.
   cache.loads.clear();
-  DoResolve(cache, Resolve(0x0A000000, 17 * kTileRow1024, 0x0A000000, 4096, 4, 520, 520));
+  DoResolve(cache, {0x0A000000, 17 * kTileRow1024});
   CHECK(cache.loads.size() == 1 && cache.loads[0].texture == scaled &&
         cache.loads[0].row_first == 0 && cache.loads[0].row_count == 544);
   CHECK(TestCache::Outdated(scaled) == 0 && TestCache::Outdated(unscaled) != 0);
-  // Both outdated (another write, not a resolve into textures): the same resolve loads the
-  // scaled texture's rows only.
-  DoResolve(cache,
-            Resolve(0x0A000000 + 25 * kTileRow1024, 0x1000, 0x0A000000 + 25 * kTileRow1024, 4096, 4,
-                    8, 8),
-            false);
+  // The scaled texture outdated by a write to its bottom rows (not a resolve into textures):
+  // the corner resolve loads nothing, and its next load is a whole one.
+  DoResolve(cache, {0x0A000000 + 25 * kTileRow1024, 0x1000}, false);
   REQUIRE(TestCache::Outdated(scaled) != 0);
   cache.loads.clear();
-  DoResolve(cache, Resolve(0x0A000000, 17 * kTileRow1024, 0x0A000000, 4096, 4, 520, 520));
-  CHECK(cache.loads.size() == 1 && cache.loads[0].texture == scaled &&
-        cache.loads[0].row_first == 0 && cache.loads[0].row_count == 544);
-  CHECK(TestCache::Outdated(scaled) == 0 && TestCache::Outdated(unscaled) != 0);
+  DoResolve(cache, {0x0A000000, 17 * kTileRow1024});
+  CHECK(cache.loads.empty() && TestCache::Outdated(scaled) != 0);
+  REQUIRE(cache.Load(scaled));
+  CHECK(cache.loads.size() == 1 && IsWholeLoad(cache.loads[0], scaled));
 }
 
 // With texture packs on (a replaced texture is not its guest memory) and in VR's second eye
-// (0396), neither switch applies: no rows loaded, the texture outdated as before.
+// (0396), it does not apply: no rows loaded, the texture outdated as before.
 void PacksAndVrReplay() {
   AllocateGuest();
   for (int vr = 0; vr < 2; ++vr) {
     current_case = vr ? "VR's second eye" : "texture packs";
-    Fixture f(true, true);
+    Fixture f(true);
     TestCache& cache = *f.cache;
     const uint32_t base = 0x0A000000;
     auto* t = cache.Find(MakeKey(base, 1024, 1024, xenos::TextureFormat::k_8_8_8_8));
@@ -538,60 +531,12 @@ void PacksAndVrReplay() {
     } else {
       cache.SetTexturePacksOnForTesting(true);
     }
-    // Into current: tile rows 2 and 3 of an up-to-date texture.
-    DoResolve(cache, Resolve(base + 2 * kTileRow1024 + 64, kTileRow1024, base, 4096, 4, 32, 64));
-    CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
-    // Partial into outdated: 520 x 520 from its corner.
-    DoResolve(cache, Resolve(base, 17 * kTileRow1024, base, 4096, 4, 520, 520));
+    // Tile rows 2 and 3 of an up-to-date texture.
+    DoResolve(cache, {base + 2 * kTileRow1024 + 64, kTileRow1024});
     CHECK(cache.loads.empty() && TestCache::Outdated(t) != 0);
     f.shared_memory.Fh1SetKeepUploaded(false);
     cache.SetTexturePacksOnForTesting(false);
   }
-}
-
-// TextureCache::GetResolveIntoTextures: the resolve's registers as BeginResolveIntoTextures
-// takes them.
-void FromRegisters() {
-  current_case = "from the registers";
-  draw_util::ResolveInfo info{};
-  info.rb_copy_control.copy_src_select = 0;  // color
-  info.copy_dest_info.copy_dest_format = xenos::ColorFormat::k_8_8_8_8;
-  info.copy_dest_coordinate_info.pitch_aligned_div_32 = 1024 / 32;
-  info.coordinate_info.width_div_8 = 1024 / 8;
-  info.height_div_8 = 520 / 8;
-  info.copy_dest_base = 0x0A400000;
-  info.copy_dest_extent_start = 0x0A400000;
-  info.copy_dest_extent_length = 17 * kTileRow1024;
-  auto r = TextureCache::GetResolveIntoTextures(info);
-  CHECK(r.extent_start == 0x0A400000 && r.extent_length == 17 * kTileRow1024);
-  CHECK(r.dest_base == 0x0A400000);
-  CHECK(r.dest_bytes_per_block == 4 && r.dest_row_pitch_bytes == 4096);
-  CHECK(r.rows == 520 && r.width == 1024);
-  CHECK(r.from_origin);
-  // 8 bytes per block: the pitch in bytes doubles.
-  auto info_64 = info;
-  info_64.copy_dest_info.copy_dest_format = xenos::ColorFormat::k_16_16_16_16;
-  r = TextureCache::GetResolveIntoTextures(info_64);
-  CHECK(r.dest_bytes_per_block == 8 && r.dest_row_pitch_bytes == 8192);
-  // Depth: 4 bytes per block whatever the color format says.
-  auto depth = info_64;
-  depth.rb_copy_control.copy_src_select = xenos::kMaxColorRenderTargets;
-  r = TextureCache::GetResolveIntoTextures(depth);
-  CHECK(r.dest_bytes_per_block == 4 && r.dest_row_pitch_bytes == 4096 && r.from_origin);
-  // Not from the corner: an offset in x or y, an array destination, or a range that starts
-  // past the base.
-  auto offset_x = info;
-  offset_x.copy_dest_coordinate_info.offset_x_div_8 = 1;
-  CHECK(!TextureCache::GetResolveIntoTextures(offset_x).from_origin);
-  auto offset_y = info;
-  offset_y.copy_dest_coordinate_info.offset_y_div_8 = 1;
-  CHECK(!TextureCache::GetResolveIntoTextures(offset_y).from_origin);
-  auto array = info;
-  array.copy_dest_info.copy_dest_array = 1;
-  CHECK(!TextureCache::GetResolveIntoTextures(array).from_origin);
-  auto later = info;
-  later.copy_dest_extent_start = info.copy_dest_base + 0x1000;
-  CHECK(!TextureCache::GetResolveIntoTextures(later).from_origin);
 }
 
 }  // namespace
@@ -599,16 +544,16 @@ void FromRegisters() {
 int main() {
   TileRows();
   RowBands();
-  SwitchesOff();
+  SwitchOff();
   IntoCurrent();
-  PartialIntoOutdated();
+  BottomRowsThenCorner();
+  WriteDuringResolveAndRefusedRows();
   Scaled();
   PacksAndVrReplay();
-  FromRegisters();
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;
   }
-  std::printf("resolves into textures: all checks passed\n");
+  std::printf("resolves into up-to-date textures: all checks passed\n");
   return 0;
 }

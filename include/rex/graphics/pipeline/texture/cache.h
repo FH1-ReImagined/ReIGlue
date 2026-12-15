@@ -18,7 +18,6 @@
 #include <memory>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include <rex/assert.h>
@@ -34,10 +33,6 @@ namespace rex::graphics {
 namespace texture_pack {
 class Packs;
 }  // namespace texture_pack
-
-namespace draw_util {
-struct ResolveInfo;
-}  // namespace draw_util
 
 // Manages host copies of guest textures, performing untiling, format and endian
 // conversion of textures stored in the shared memory, and also handling
@@ -93,42 +88,21 @@ class TextureCache {
 
   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
 
-  // ReIGlue 1280 (FH1 #1032): resolves into textures, both off by default.
-  //  - into_current (resolve_into_current_textures): a texture that was up to date and whose
-  //    memory the resolve wrote in part loads only the rows of 32-row tile rows the resolve wrote,
-  //    right after the resolve, and is up to date again; the same as loading it whole, because
-  //    the rest of its memory did not change. No change to the picture.
-  //  - partial_into_outdated (resolve_partial_into_outdated_textures): a texture that was out
-  //    of date, at the resolve's destination, which the resolve writes from its top left corner
-  //    but not to its bottom, loads the rows the resolve wrote and is up to date again; its
-  //    rows below keep what it held before instead of what was written to that memory since.
-  //    Can change the picture where the game samples those rows.
-  // Both only for single-level, single-slice tiled 2D textures of blocks of at least 4 bytes,
-  // scaled like the resolve, without texture packs and outside VR's second eye. Call
+  // ReIGlue 1280 (FH1 #1032): resolves into up-to-date textures (resolve_into_current_textures),
+  // off by default. A texture that was up to date and whose memory the resolve wrote in part
+  // loads only the 32-row tile rows the resolve wrote, right after the resolve, and is up to date
+  // again; the same as loading it whole, because the rest of its memory did not change: its
+  // watch was still in place when the resolve wrote, and every page of it is still valid (no CPU
+  // write since). Any other texture (outdated before the resolve, written whole, or one the
+  // row load does not handle) stays outdated and loads whole when used, as without the switch.
+  // Only for single-level, single-slice tiled 2D textures of blocks of at least 4 bytes, scaled
+  // like the resolve, without texture packs and outside VR's second eye. Call
   // BeginResolveIntoTextures before the resolve's MarkRangeAsResolved and
-  // EndResolveIntoTextures after it, on the GPU thread.
-  struct ResolveIntoTextures {
-    // The memory the resolve writes (unscaled), from RB_COPY_DEST_BASE.
-    uint32_t extent_start;
-    uint32_t extent_length;
-    uint32_t dest_base;
-    // The destination's row pitch in bytes and bytes per block (for partial_into_outdated).
-    uint32_t dest_row_pitch_bytes;
-    uint32_t dest_bytes_per_block;
-    // The rows and the width (in blocks) the resolve writes from the destination's top left.
-    uint32_t rows;
-    uint32_t width;
-    // No destination offset and not a 3D or array destination: the resolve starts at block
-    // (0, 0) of a texture at dest_base.
-    bool from_origin;
-  };
-  // The resolve's destination as BeginResolveIntoTextures takes it.
-  static ResolveIntoTextures GetResolveIntoTextures(const draw_util::ResolveInfo& resolve_info);
-  void SetResolveIntoTextures(bool into_current, bool partial_into_outdated);
-  bool resolves_into_textures() const {
-    return resolve_into_current_ || resolve_partial_into_outdated_;
-  }
-  void BeginResolveIntoTextures(const ResolveIntoTextures& resolve);
+  // EndResolveIntoTextures after it, on the GPU thread; the range is the memory the resolve
+  // writes (unscaled).
+  void SetResolveIntoTextures(bool into_current);
+  bool resolves_into_textures() const { return resolve_into_current_; }
+  void BeginResolveIntoTextures(uint32_t extent_start, uint32_t extent_length);
   void EndResolveIntoTextures();
   bool HasScaledResolveRange(uint32_t address, uint32_t length) {
     return IsRangeScaledResolved(address, length);
@@ -379,11 +353,6 @@ class TextureCache {
     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
 
     PackState pack_state_;
-
-    // ReIGlue 1280: whether the texture has been loaded at least once.
-    bool loaded_once_ = false;
-
-    friend class TextureCache;
   };
 
  public:
@@ -767,31 +736,26 @@ class TextureCache {
   // constants have been changed.
   std::atomic<bool> texture_became_outdated_{false};
 
-  // ReIGlue 1280: resolves into textures.
+  // ReIGlue 1280: resolves into up-to-date textures.
   bool resolve_into_current_ = false;
-  bool resolve_partial_into_outdated_ = false;
   // Between BeginResolveIntoTextures and EndResolveIntoTextures: the thread making the resolve,
   // whose base level watches are noted (textures that were up to date); else no thread. Atomic:
   // the watch callback reads it on any thread that invalidates memory.
   std::atomic<std::thread::id> resolve_capture_thread_{};
-  ResolveIntoTextures resolve_ = {};
+  uint32_t resolve_extent_start_ = 0;
+  uint32_t resolve_extent_length_ = 0;
   std::vector<Texture*> resolve_captured_;
   struct ResolveTarget {
     Texture* texture;
     uint32_t row_first;
     uint32_t row_count;
-    bool partial_outdated;
   };
   std::vector<ResolveTarget> resolve_targets_;
-  // With partial_into_outdated: the textures by base address.
-  std::unordered_multimap<uint32_t, Texture*> textures_by_base_;
-  // Counts for the log, and the texture keys a partial resolve applied to (logged once each).
+  // Counts for the log.
   uint64_t resolve_into_current_count_ = 0;
   uint64_t resolve_into_current_rows_ = 0;
   uint64_t resolve_into_current_unwritten_ = 0;
-  uint64_t resolve_partial_count_ = 0;
   uint64_t resolve_into_textures_logged_ = 0;
-  std::unordered_set<TextureKey, TextureKey::Hasher> resolve_partial_logged_keys_;
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount> texture_bindings_;
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
