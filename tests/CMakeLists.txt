@@ -88,6 +88,13 @@ target_include_directories(pipeline_retirement_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(pipeline_retirement_test PRIVATE Threads::Threads)
 add_test(NAME vulkan.pipeline_retirement COMMAND pipeline_retirement_test)
 
+# 1290: the startup warm-up's progress lines (Direct3D 12's storage replay), header only, with
+# threads.
+add_executable(shader_warmup_progress_test shader_warmup_progress_test.cpp)
+target_include_directories(shader_warmup_progress_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(shader_warmup_progress_test PRIVATE Threads::Threads)
+add_test(NAME gpu.shader_warmup_progress COMMAND shader_warmup_progress_test)
+
 # PPC instruction tests (requires PPC toolchain)
 add_subdirectory(ppc)
 
@@ -173,6 +180,11 @@ add_test(NAME vulkan.driver_cache_file COMMAND driver_cache_file_test)
 add_executable(shader_pack_file_test shader_pack_file_test.cpp)
 target_include_directories(shader_pack_file_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME vulkan.shader_pack_file COMMAND shader_pack_file_test)
+
+# FH1 (1300, #1074): the shader prebuild run's start decision and log lines, header only.
+add_executable(shader_prebuild_test shader_prebuild_test.cpp)
+target_include_directories(shader_prebuild_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME graphics.shader_prebuild COMMAND shader_prebuild_test)
 
 # The SPIR-V translator's switches for weak GPUs (1270), on hand-written microcode: off gives
 # the SPIR-V and keys of before, each switch only its change. Built from the plugin's translator
