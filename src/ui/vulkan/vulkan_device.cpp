@@ -25,6 +25,7 @@
 #include <rex/ui/vulkan/device.h>
 #include <rex/ui/vulkan/fh1_breadcrumbs.h>
 
+#include "fh1_device_creation.h"
 #include "vulkan_creation_hooks.h"
 
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
@@ -374,12 +375,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
   const bool device_fault_offered = ext_EXT_device_fault;
   if (ext_EXT_device_fault && !REXCVAR_GET(gpu_device_lost_fault_info)) {
+    // As on main: neither the extension nor its feature structure.
     ext_EXT_device_fault = false;
-    enabled_extensions.erase(std::remove_if(enabled_extensions.begin(), enabled_extensions.end(),
-                                            [](const char* name) {
-                                              return std::strcmp(name, "VK_EXT_device_fault") == 0;
-                                            }),
-                             enabled_extensions.end());
+    fh1_device_creation::EraseExtension(enabled_extensions, "VK_EXT_device_fault");
   }
 
   if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
@@ -496,6 +494,26 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     ifn.vkGetPhysicalDeviceProperties2(physical_device, &properties_2);
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
+  }
+
+  // FH1 (#1131): only deviceFault (vkGetDeviceFaultInfoEXT after a loss), never the vendor's
+  // binary crash dump. With the extension offered but not the feature, the extension and its
+  // feature structure leave the device creation again, as with the cvar off: decided here, before
+  // the enabled extensions are logged.
+  bool device_fault_enabled = false;
+  if (ext_EXT_device_fault) {
+    device_fault_enabled = features_EXT_device_fault.supported.deviceFault != VK_FALSE;
+    features_EXT_device_fault.enabled.deviceFault = VK_TRUE;
+    features_EXT_device_fault.enabled.deviceFaultVendorBinary = VK_FALSE;
+    if (!device_fault_enabled) {
+      ext_EXT_device_fault = false;
+      fh1_device_creation::EraseExtension(enabled_extensions, "VK_EXT_device_fault");
+      device_create_info.enabledExtensionCount = uint32_t(enabled_extensions.size());
+      device_create_info.ppEnabledExtensionNames = enabled_extensions.data();
+      fh1_device_creation::UnlinkFromChain(
+          reinterpret_cast<VkBaseOutStructure*>(&device_create_info),
+          reinterpret_cast<const VkBaseOutStructure*>(&features_EXT_device_fault.enabled));
+    }
   }
 
   uint32_t queue_family_count = 0;
@@ -868,34 +886,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE_2(features_KHR_present_mode_fifo_latest_ready, presentModeFifoLatestReady)
   }
 
-  // FH1 (#1131): only deviceFault (vkGetDeviceFaultInfoEXT after a loss), never the vendor's
-  // binary crash dump. With the extension offered but not the feature, the extension and its
-  // feature structure leave the device creation again, as with the cvar off.
-  bool device_fault_enabled = false;
-  if (ext_EXT_device_fault) {
-    device_fault_enabled = features_EXT_device_fault.supported.deviceFault != VK_FALSE;
-    features_EXT_device_fault.enabled.deviceFault = VK_TRUE;
-    features_EXT_device_fault.enabled.deviceFaultVendorBinary = VK_FALSE;
-    if (!device_fault_enabled) {
-      enabled_extensions.erase(
-          std::remove_if(
-              enabled_extensions.begin(), enabled_extensions.end(),
-              [](const char* name) { return std::strcmp(name, "VK_EXT_device_fault") == 0; }),
-          enabled_extensions.end());
-      device_create_info.enabledExtensionCount = uint32_t(enabled_extensions.size());
-      device_create_info.ppEnabledExtensionNames = enabled_extensions.data();
-      // Out of the device's feature chain again (Link put it there).
-      auto* const unlinked =
-          reinterpret_cast<VkBaseOutStructure*>(&features_EXT_device_fault.enabled);
-      for (auto* node = reinterpret_cast<VkBaseOutStructure*>(&device_create_info);
-           node && node->pNext; node = node->pNext) {
-        if (node->pNext == unlinked) {
-          node->pNext = unlinked->pNext;
-          break;
-        }
-      }
-    }
-  }
+  // FH1 (#1131): whether the driver offers VK_EXT_device_fault, and what was done with it
+  // (decided after the feature query, above).
   if (with_gpu_emulation) {
     REXLOG_INFO(
         "Vulkan VK_EXT_device_fault: {}",

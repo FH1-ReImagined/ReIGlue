@@ -3309,7 +3309,11 @@ void VulkanCommandProcessor::SubmissionThread() {
                                               job.wait_semaphores, job.wait_stage_masks);
       const char* failure = result == VK_SUCCESS ? nullptr : "Failed to replay/submit Vulkan work";
       if (!failure) {
-        fh1_submitted_to_queue.store(job.submission, std::memory_order_release);  // FH1 (#1131)
+        // FH1 (#1131): only once the whole submission is on the queue. On MetalFX's split path
+        // (ReplayAndSubmit) the first part is submitted before the rest; if the final submit
+        // fails, that part is on the queue already, and the report can then call its draws "not
+        // submitted yet".
+        fh1_submitted_to_queue.store(job.submission, std::memory_order_release);
       }
       if (failure) {
         REXGPU_ERROR("{} (submission {}, threaded submission)", failure, job.submission);
@@ -10946,6 +10950,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
         REXGPU_ERROR("MetalFX: submission failed ({})", int(result));
         device_lost_ = true; return false;
       }
+      // FH1 (#1131): only once the whole submission is on the queue. On MetalFX's split path the
+      // first part is submitted before the rest; if the final submit fails, that part is on the
+      // queue already, and the report can then call its draws "not submitted yet".
       fh1_submitted_to_queue.store(GetCurrentSubmission(), std::memory_order_release);
     } else {
       if (dfn.vkResetCommandPool(device, command_buffer.pool, 0) != VK_SUCCESS) {
