@@ -861,6 +861,17 @@ uint64_t TestGpuLossFrame() {
 // FORZA_TEST_DEVICE_FAULT_QUERY=1 asks for it anyway (a test of the report on a driver that
 // answers on a working device, as RADV does).
 std::atomic<bool> fh1_test_loss_forced{false};
+// FH1 (#1131): the newest submission handed to the queue (vkQueueSubmit returned VK_SUCCESS), on
+// the submission thread or the command processor's: the trail also holds submissions not on the
+// queue yet, whose draws the GPU never had.
+std::atomic<uint64_t> fh1_submitted_to_queue{0};
+// FH1 (#1131): a driver call's result; VK_ERROR_DEVICE_LOST is noted for the fault query, which
+// may only be called on a lost device.
+VkResult Fh1DriverResult(VkResult result) {
+  if (result == VK_ERROR_DEVICE_LOST)
+    ui::vulkan::Fh1NoteDriverDeviceLost();
+  return result;
+}
 bool TestDeviceFaultQuery() {
   static const bool on = [] {
     const char* value = std::getenv("FORZA_TEST_DEVICE_FAULT_QUERY");
@@ -2979,6 +2990,7 @@ void VulkanCommandProcessor::Fh1BreadcrumbsInitialize() {
   fh1_breadcrumbs_on = false;
   fh1_setup_breadcrumbs_on = false;
   fh1_test_hang_done = false;
+  fh1_submitted_to_queue.store(0, std::memory_order_relaxed);
   // FH1 (#1131): the driver's report of the fault, whether or not there are breadcrumbs.
   fh1_get_device_fault_info =
       ui::vulkan::Fh1DeviceFaultEnabled()
@@ -3092,10 +3104,10 @@ constexpr auto kFh1DeviceFaultWait = std::chrono::seconds(3);
 
 void Fh1LogDeviceFault(PFN_vkGetDeviceFaultInfoEXT get_fault, VkDevice device) {
   namespace t = fh1_device_lost_trail;
-  if (fh1_test_loss_forced.load(std::memory_order_acquire) && !TestDeviceFaultQuery()) {
-    REXGPU_ERROR(
-        "GPU fault info (VK_EXT_device_fault): not asked, the loss was made by "
-        "FORZA_TEST_GPU_LOSS_AT_FRAME and the device is not lost");
+  if (const char* why = t::DeviceFaultQuerySkipReason(
+          ui::vulkan::Fh1DriverReportedDeviceLost(),
+          fh1_test_loss_forced.load(std::memory_order_acquire), TestDeviceFaultQuery())) {
+    REXGPU_ERROR("GPU fault info (VK_EXT_device_fault): not asked: {}", why);
     return;
   }
   struct Shared {
@@ -3184,7 +3196,8 @@ void VulkanCommandProcessor::Fh1ReportBreadcrumbs(const char* source) {
   if (!details.empty())
     REXGPU_ERROR("{}", details);
   // FH1 (#1131): the unfinished entry and the ones recorded after it in its submission.
-  for (const std::string& line : fh1_device_lost_trail::DescribeFollowing(fh1_trail, finished)) {
+  for (const std::string& line : fh1_device_lost_trail::DescribeFollowing(
+           fh1_trail, finished, fh1_submitted_to_queue.load(std::memory_order_acquire))) {
     REXGPU_ERROR("{}", line);
   }
 }
@@ -3195,24 +3208,26 @@ VkResult VulkanCommandProcessor::ReplayAndSubmit(
     const std::vector<VkPipelineStageFlags>& stages) {
   const auto* device = GetVulkanDevice();
   const auto& f = device->functions();
-  VkResult result = f.vkResetCommandPool(device->device(), buffer.pool, 0);
+  // FH1 (#1131): every driver call's result goes through Fh1DriverResult; the
+  // VK_ERROR_DEVICE_LOST made up below when ExecuteStreams fails does not.
+  VkResult result = Fh1DriverResult(f.vkResetCommandPool(device->device(), buffer.pool, 0));
   if (result != VK_SUCCESS) return result;
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  result = f.vkBeginCommandBuffer(buffer.buffer, &begin);
+  result = Fh1DriverResult(f.vkBeginCommandBuffer(buffer.buffer, &begin));
   if (result != VK_SUCCESS) return result;
   // Ordinary submissions retain the existing allocation-free replay path.
   if (!streams.native_upscale) {
     VkCommandBuffer command = deferred_command_buffer_.ExecuteStreams(buffer.buffer, streams);
     if (!command) return VK_ERROR_DEVICE_LOST;
-    result = f.vkEndCommandBuffer(command);
+    result = Fh1DriverResult(f.vkEndCommandBuffer(command));
     if (result != VK_SUCCESS) return result;
     VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     info.waitSemaphoreCount = uint32_t(waits.size());
     info.pWaitSemaphores = waits.data(); info.pWaitDstStageMask = stages.data();
     info.commandBufferCount = 1; info.pCommandBuffers = &command;
     auto queue = device->AcquireQueue(device->queue_family_graphics_compute(), 0);
-    return f.vkQueueSubmit(queue.queue(), 1, &info, fence);
+    return Fh1DriverResult(f.vkQueueSubmit(queue.queue(), 1, &info, fence));
   }
   std::vector<VkSemaphore> pending_waits = waits;
   std::vector<VkPipelineStageFlags> pending_stages = stages;
@@ -3231,18 +3246,18 @@ VkResult VulkanCommandProcessor::ReplayAndSubmit(
     info.commandBufferCount = 1; info.pCommandBuffers = &command;
     info.signalSemaphoreCount = signal ? 1 : 0; info.pSignalSemaphores = signal ? &signal : nullptr;
     auto queue = device->AcquireQueue(device->queue_family_graphics_compute(), 0);
-    return f.vkQueueSubmit(queue.queue(), 1, &info, completion);
+    return Fh1DriverResult(f.vkQueueSubmit(queue.queue(), 1, &info, completion));
   };
   Fh1Dlss::SplitSubmission split = [&](VkCommandBuffer& command, const Fh1Dlss::NativeSubmission& native) {
     // One reconstruction point per submission. Both buffers live until the final fence.
     if (split_used || !buffer.continuation || !native.ready || !native.complete || !native.encode)
       return false;
-    result = f.vkEndCommandBuffer(command);
+    result = Fh1DriverResult(f.vkEndCommandBuffer(command));
     if (result != VK_SUCCESS) return false;
     result = submit(command, native.ready, native.value, VK_NULL_HANDLE);
     if (result != VK_SUCCESS || !native.encode()) return false;
     command = buffer.continuation;
-    result = f.vkBeginCommandBuffer(command, &begin);
+    result = Fh1DriverResult(f.vkBeginCommandBuffer(command, &begin));
     if (result != VK_SUCCESS) return false;
     pending_waits = {native.complete}; pending_values = {native.value};
     pending_stages = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
@@ -3251,7 +3266,7 @@ VkResult VulkanCommandProcessor::ReplayAndSubmit(
   };
   VkCommandBuffer command = deferred_command_buffer_.ExecuteStreams(buffer.buffer, streams, split);
   if (!command) return result == VK_SUCCESS ? VK_ERROR_DEVICE_LOST : result;
-  result = f.vkEndCommandBuffer(command);
+  result = Fh1DriverResult(f.vkEndCommandBuffer(command));
   if (result != VK_SUCCESS) return result;
   return submit(command, VK_NULL_HANDLE, 0, fence);
 }
@@ -3293,6 +3308,9 @@ void VulkanCommandProcessor::SubmissionThread() {
       const VkResult result = ReplayAndSubmit(job.command_buffer, job.streams, job.fence,
                                               job.wait_semaphores, job.wait_stage_masks);
       const char* failure = result == VK_SUCCESS ? nullptr : "Failed to replay/submit Vulkan work";
+      if (!failure) {
+        fh1_submitted_to_queue.store(job.submission, std::memory_order_release);  // FH1 (#1131)
+      }
       if (failure) {
         REXGPU_ERROR("{} (submission {}, threaded submission)", failure, job.submission);
         if (result == VK_ERROR_DEVICE_LOST) {
@@ -10346,6 +10364,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
       REXGPU_ERROR("Failed to await submission completion Vulkan fences (VkResult {}, after {} ms)",
                    int(wait_result), waited_ms());
       if (wait_result == VK_ERROR_DEVICE_LOST) {
+        ui::vulkan::Fh1NoteDriverDeviceLost();  // FH1 (#1131)
         device_lost_ = true;
       }
     }
@@ -10354,8 +10373,8 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
   // submission themselves can be executed out of order, but Xenia serializes
   // that for simplicity.
   while (fences_awaited < fences_total) {
-    VkResult fence_status =
-        dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
+    VkResult fence_status = Fh1DriverResult(
+        dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0));
     if (TestGpuLossFrame() && frame_current_ >= TestGpuLossFrame()) {
       fence_status = VK_ERROR_DEVICE_LOST;
       fh1_test_loss_forced.store(true, std::memory_order_release);
@@ -10927,6 +10946,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
         REXGPU_ERROR("MetalFX: submission failed ({})", int(result));
         device_lost_ = true; return false;
       }
+      fh1_submitted_to_queue.store(GetCurrentSubmission(), std::memory_order_release);
     } else {
       if (dfn.vkResetCommandPool(device, command_buffer.pool, 0) != VK_SUCCESS) {
         REXGPU_ERROR("Failed to reset a Vulkan command pool");
@@ -10972,7 +10992,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       {
         ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
             vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
-        submit_result = dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence);
+        submit_result =
+            Fh1DriverResult(dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence));
+      }
+      if (submit_result == VK_SUCCESS) {
+        fh1_submitted_to_queue.store(GetCurrentSubmission(), std::memory_order_release);
       }
       if (submit_result != VK_SUCCESS) {
         REXGPU_ERROR("Failed to submit a Vulkan command buffer");

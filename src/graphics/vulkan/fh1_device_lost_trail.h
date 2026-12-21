@@ -196,7 +196,11 @@ struct Range {
 };
 
 // The last draws and resolves recorded (written by the command processor thread only; read
-// once, after a device loss, when nothing is recorded any more).
+// once, after a device loss). The reader is not always that thread: when the presenter sees the
+// loss first, the report runs on the UI thread while the command processor may still be
+// recording, without a lock. Every index is taken modulo the array sizes, so nothing is read
+// out of bounds, but an entry being written then can be read half old and half new: a line of
+// the report can mix two draws.
 class Trail {
  public:
   static constexpr uint32_t kEntries = 1u << 14;  // 4 frames of a busy race
@@ -474,6 +478,11 @@ inline std::string DescribeDetails(const Trail& trail, uint32_t finished, uint32
 // draw is written at the bottom of the pipe once everything before it has finished, so the GPU
 // may have had all of these in flight when it hung. Empty when every recorded entry finished or
 // the unfinished one is no longer in the trail.
+//
+// submitted: the newest submission handed to the queue (0: unknown, taken as all of them). The
+// trail also holds the submission still being recorded or waiting for the submission thread;
+// when the unfinished entry is in such a submission, none of its draws was on the GPU, so one
+// line says so and no draw is listed as in flight.
 constexpr uint32_t kFollowing = 16;
 
 inline uint32_t NextSeq(uint32_t seq) {
@@ -527,13 +536,26 @@ inline std::string DescribeFollowingEntry(const Trail& trail, const Entry& e, ui
 }
 
 inline std::vector<std::string> DescribeFollowing(const Trail& trail, uint32_t finished,
-                                                  uint32_t after = kFollowing) {
+                                                  uint64_t submitted, uint32_t after = kFollowing) {
   std::vector<std::string> out;
   if (finished == trail.last_recorded())
     return out;
   const Entry* const first = trail.Find(NextSeq(finished));
   if (!first)
     return out;
+  if (submitted && first->submission > submitted) {
+    std::string line =
+        Format("GPU breadcrumbs, the unfinished #%" PRIu32 " is in submission %" PRIu64
+               ", which had not been submitted yet (the newest submitted is %" PRIu64 "): ",
+               first->seq, first->submission, submitted);
+    // (Appended, not formatted: Format's buffer is 256 characters.)
+    line +=
+        "every draw on the GPU had finished, so the hang was in other work on the queue (after "
+        "the last draw of a submission, or the presenter's) or the loss did not come from a "
+        "draw";
+    out.push_back(std::move(line));
+    return out;
+  }
   std::vector<const Entry*> listed{first};
   uint32_t more = 0;
   // Bounded by the trail: a number it no longer (or not yet) holds ends the walk.
@@ -569,6 +591,23 @@ inline std::vector<std::string> DescribeFollowing(const Trail& trail, uint32_t f
       last_render_pass = listed[i]->render_pass_key;
   }
   return out;
+}
+
+// FH1 (#1131): whether to call vkGetDeviceFaultInfoEXT, which may only be called on a lost device
+// (VUID-vkGetDeviceFaultInfoEXT-device-07336). driver_lost: a driver call returned
+// VK_ERROR_DEVICE_LOST (a fence wait, a submission, the presenter's acquire or present);
+// test_loss: FORZA_TEST_GPU_LOSS_AT_FRAME made the loss up; test_query:
+// FORZA_TEST_DEVICE_FAULT_QUERY=1 asks anyway after that made-up loss. Returns nullptr to ask, or
+// the reason it does not ask.
+inline const char* DeviceFaultQuerySkipReason(bool driver_lost, bool test_loss, bool test_query) {
+  if (driver_lost)
+    return nullptr;
+  if (test_loss)
+    return test_query ? nullptr
+                      : "the loss was made by FORZA_TEST_GPU_LOSS_AT_FRAME and the device is not "
+                        "lost";
+  return "no driver call returned VK_ERROR_DEVICE_LOST (the work failed in another way), and the "
+         "query needs a lost device";
 }
 
 // FH1 (#1131): what vkGetDeviceFaultInfoEXT returned (VK_EXT_device_fault), without the Vulkan

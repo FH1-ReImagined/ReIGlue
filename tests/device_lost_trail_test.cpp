@@ -86,7 +86,7 @@ void TestFollowing() {
       finished = seq;
   }
   trail.Record(t::Kind::kDraw, 23963, 12201, 6, 1, 2, Strip());  // the next submission
-  std::vector<std::string> lines = t::DescribeFollowing(trail, finished);
+  std::vector<std::string> lines = t::DescribeFollowing(trail, finished, 0);
   Print(lines);
   // The head line, the unfinished draw and 16 after it.
   assert(lines.size() == 1 + 1 + t::kFollowing);
@@ -112,9 +112,9 @@ void TestFollowing() {
 
   // A submission shorter than the window: every entry after it, then the end of the submission.
   // The resolve is listed as one.
-  lines = t::DescribeFollowing(trail, 36);
+  lines = t::DescribeFollowing(trail, 36, 0);
   assert(Has(lines[4], "GPU breadcrumbs, #40 (+3): resolve 40 of 1001") && !Has(lines[4], "VS"));
-  lines = t::DescribeFollowing(trail, 1001 - 6);
+  lines = t::DescribeFollowing(trail, 1001 - 6, 0);
   Print(lines);
   assert(lines.size() == 1 + 6);
   assert(Has(lines[0],
@@ -122,20 +122,52 @@ void TestFollowing() {
              "submission)"));
   assert(Has(lines[6], "#1001 (+5): draw 1001 of 1001"));
   // The unfinished draw is the last of its submission.
-  lines = t::DescribeFollowing(trail, 1000);
+  lines = t::DescribeFollowing(trail, 1000, 0);
   assert(lines.size() == 2);
   assert(Has(lines[0],
              "the unfinished #1001: it is the last entry recorded in submission 23962, "
              "so the GPU had nothing after it of this submission"));
   // The last one recorded of all, in a submission of its own.
-  lines = t::DescribeFollowing(trail, 1001);
+  lines = t::DescribeFollowing(trail, 1001, 0);
   assert(lines.size() == 2 && Has(lines[0],
                                   "#1002: it is the last entry recorded in submission "
                                   "23963"));
   // Everything finished, or the unfinished number no longer in the trail: nothing.
-  assert(t::DescribeFollowing(trail, trail.last_recorded()).empty());
+  assert(t::DescribeFollowing(trail, trail.last_recorded(), 0).empty());
   // Fewer lines on request.
-  assert(t::DescribeFollowing(trail, finished, 8).size() == 1 + 1 + 8);
+  assert(t::DescribeFollowing(trail, finished, 23963, 8).size() == 1 + 1 + 8);
+
+  // The newest submission on the queue: 23962 was submitted, so its draws are listed as before.
+  assert(t::DescribeFollowing(trail, finished, 23962).size() == 1 + 1 + t::kFollowing);
+  // The unfinished entry in a submission not handed to the queue yet (#1131's race evidence:
+  // 23962 submitted and finished to its last draw, the next one still recorded): one line, no
+  // draw listed as in flight.
+  lines = t::DescribeFollowing(trail, 1001, 23962);
+  Print(lines);
+  assert(lines.size() == 1);
+  assert(lines[0] ==
+         "GPU breadcrumbs, the unfinished #1002 is in submission 23963, which had not been "
+         "submitted yet (the newest submitted is 23962): every draw on the GPU had finished, so "
+         "the hang was in other work on the queue (after the last draw of a submission, or the "
+         "presenter's) or the loss did not come from a draw");
+  assert(t::DescribeFollowing(trail, finished, 23961).size() == 1);
+  // 0: the newest submitted is not known, so every entry is taken as submitted (as before).
+  assert(t::DescribeFollowing(trail, finished, 0).size() == 1 + 1 + t::kFollowing);
+}
+
+void TestFaultQueryDecision() {
+  // A driver call returned VK_ERROR_DEVICE_LOST: ask, also when the test hook fired too.
+  assert(!t::DeviceFaultQuerySkipReason(true, false, false));
+  assert(!t::DeviceFaultQuerySkipReason(true, true, false));
+  // The loss was reported for another failure (vkQueueSubmit out of memory, ExecuteStreams):
+  // the device is not lost, so no query, with the reason.
+  const char* why = t::DeviceFaultQuerySkipReason(false, false, false);
+  assert(why && Has(why, "no driver call returned VK_ERROR_DEVICE_LOST"));
+  assert(t::DeviceFaultQuerySkipReason(false, false, true));  // the test switch alone: no
+  // The made-up test loss: not asked, unless the test switch asks anyway.
+  why = t::DeviceFaultQuerySkipReason(false, true, false);
+  assert(why && Has(why, "FORZA_TEST_GPU_LOSS_AT_FRAME"));
+  assert(!t::DeviceFaultQuerySkipReason(false, true, true));
 }
 
 void TestWrap() {
@@ -148,7 +180,7 @@ void TestWrap() {
     trail.Record(t::Kind::kDraw, 2, 2, 3, 0x100 + i, 2, Quads());
   // Numbers kEntries - 2 .. kEntries + 37 are submission 2; slot 0 holds kEntries now.
   const uint32_t unfinished = t::Trail::kEntries - 1;
-  std::vector<std::string> lines = t::DescribeFollowing(trail, unfinished - 1);
+  std::vector<std::string> lines = t::DescribeFollowing(trail, unfinished - 1, 0);
   assert(lines.size() == 1 + 1 + t::kFollowing);
   assert(Has(lines[0], "it and the 16 recorded after it in submission 2 (22 more after those)"));
   assert(Has(lines[1], "#16383 (unfinished): draw 2 of 40"));
@@ -157,9 +189,9 @@ void TestWrap() {
   // The overwritten numbers are gone: the walk stops at a number the trail does not hold.
   for (uint32_t i = 0; i < t::Trail::kEntries; ++i)
     trail.Record(t::Kind::kDraw, 3, 3, 3, 1, 2);
-  assert(t::DescribeFollowing(trail, unfinished - 1).empty());
+  assert(t::DescribeFollowing(trail, unfinished - 1, 0).empty());
   // Entries recorded without facts still get their line, without the primitive part.
-  lines = t::DescribeFollowing(trail, trail.last_recorded() - 2);
+  lines = t::DescribeFollowing(trail, trail.last_recorded() - 2, 0);
   assert(lines.size() == 3 && Has(lines[1], "3 vertices") && !Has(lines[1], "geometry"));
 }
 
@@ -215,6 +247,7 @@ int main() {
   TestFollowing();
   TestWrap();
   TestFault();
+  TestFaultQueryDecision();
   std::printf("device lost trail: OK\n");
   return 0;
 }

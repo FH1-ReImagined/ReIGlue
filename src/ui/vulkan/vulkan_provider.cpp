@@ -43,12 +43,15 @@ REXCVAR_DEFINE_BOOL(
     "marks every draw (VK_AMD_buffer_marker, VK_NV_device_diagnostic_checkpoints), Direct3D 12 "
     "turns on DRED")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// FH1 (#1131): the driver's own account of a device loss (VK_EXT_device_fault).
+// FH1 (#1131): the driver's own account of a device loss (VK_EXT_device_fault). Off by default
+// until it has run on more drivers than RADV: it adds an extension and a feature structure to
+// the device creation, which has no second try if a driver refuses it. The start line says
+// whether the driver offers it either way.
 REXCVAR_DEFINE_BOOL(
-    gpu_device_lost_fault_info, true, "GPU",
+    gpu_device_lost_fault_info, false, "GPU",
     "When the graphics driver resets the GPU (device lost), also log the driver's report of the "
     "fault (Vulkan VK_EXT_device_fault where the driver offers it: only its deviceFault feature "
-    "is enabled, no vendor crash dump)")
+    "is enabled, no vendor crash dump). Off by default; for a GPU that resets")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(vulkan_prefer_geometry_shader, true, "UI/Vulkan",

@@ -34,12 +34,19 @@ namespace rex::ui::vulkan {
 namespace {
 std::atomic<int> fh1_breadcrumb_extension{0};
 std::atomic<bool> fh1_device_fault{false};
+std::atomic<bool> fh1_driver_device_lost{false};
 }  // namespace
 Fh1BreadcrumbExtension Fh1GetBreadcrumbExtension() {
   return Fh1BreadcrumbExtension(fh1_breadcrumb_extension.load(std::memory_order_acquire));
 }
 bool Fh1DeviceFaultEnabled() {
   return fh1_device_fault.load(std::memory_order_acquire);
+}
+void Fh1NoteDriverDeviceLost() {
+  fh1_driver_device_lost.store(true, std::memory_order_release);
+}
+bool Fh1DriverReportedDeviceLost() {
+  return fh1_driver_device_lost.load(std::memory_order_acquire);
 }
 }  // namespace rex::ui::vulkan
 
@@ -862,13 +869,32 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
 
   // FH1 (#1131): only deviceFault (vkGetDeviceFaultInfoEXT after a loss), never the vendor's
-  // binary crash dump. With the extension offered but not the feature, the extension stays
-  // enabled with the feature off (valid, and nothing is asked of the driver).
+  // binary crash dump. With the extension offered but not the feature, the extension and its
+  // feature structure leave the device creation again, as with the cvar off.
   bool device_fault_enabled = false;
   if (ext_EXT_device_fault) {
     device_fault_enabled = features_EXT_device_fault.supported.deviceFault != VK_FALSE;
-    features_EXT_device_fault.enabled.deviceFault = device_fault_enabled ? VK_TRUE : VK_FALSE;
+    features_EXT_device_fault.enabled.deviceFault = VK_TRUE;
     features_EXT_device_fault.enabled.deviceFaultVendorBinary = VK_FALSE;
+    if (!device_fault_enabled) {
+      enabled_extensions.erase(
+          std::remove_if(
+              enabled_extensions.begin(), enabled_extensions.end(),
+              [](const char* name) { return std::strcmp(name, "VK_EXT_device_fault") == 0; }),
+          enabled_extensions.end());
+      device_create_info.enabledExtensionCount = uint32_t(enabled_extensions.size());
+      device_create_info.ppEnabledExtensionNames = enabled_extensions.data();
+      // Out of the device's feature chain again (Link put it there).
+      auto* const unlinked =
+          reinterpret_cast<VkBaseOutStructure*>(&features_EXT_device_fault.enabled);
+      for (auto* node = reinterpret_cast<VkBaseOutStructure*>(&device_create_info);
+           node && node->pNext; node = node->pNext) {
+        if (node->pNext == unlinked) {
+          node->pNext = unlinked->pNext;
+          break;
+        }
+      }
+    }
   }
   if (with_gpu_emulation) {
     REXLOG_INFO(
@@ -881,7 +907,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
         : device_fault_enabled
             ? "offered by the driver, enabled (deviceFault only): a device loss also logs the "
               "driver's report of the fault"
-            : "offered by the driver without its deviceFault feature: not used");
+            : "offered by the driver without its deviceFault feature: not enabled");
   }
 
 #undef XE_UI_VULKAN_LIMIT
