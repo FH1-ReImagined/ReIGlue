@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <cstdint>
@@ -20,6 +22,7 @@
 #include <cstring>
 #include <iterator>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <filesystem>
 #include <deque>
@@ -853,6 +856,45 @@ uint64_t TestGpuLossFrame() {
   }();
   return frame;
 }
+// FH1 (#1131): set once that hook has reported a loss: the device is not lost then, and
+// vkGetDeviceFaultInfoEXT may only be called on a lost device, so the report leaves it out unless
+// FORZA_TEST_DEVICE_FAULT_QUERY=1 asks for it anyway (a test of the report on a driver that
+// answers on a working device, as RADV does).
+std::atomic<bool> fh1_test_loss_forced{false};
+bool TestDeviceFaultQuery() {
+  static const bool on = [] {
+    const char* value = std::getenv("FORZA_TEST_DEVICE_FAULT_QUERY");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  return on;
+}
+
+// FH1 (#1131): the trail's primitive and vertex shader type names rest on these values.
+static_assert(uint32_t(xenos::PrimitiveType::kPointList) == 0x01 &&
+              uint32_t(xenos::PrimitiveType::kTriangleStrip) == 0x06 &&
+              uint32_t(xenos::PrimitiveType::kRectangleList) == 0x08 &&
+              uint32_t(xenos::PrimitiveType::kQuadList) == 0x0D &&
+              uint32_t(xenos::PrimitiveType::kQuadPatch) == 0x12);
+static_assert(uint32_t(Shader::HostVertexShaderType::kVertex) ==
+                  fh1_device_lost_trail::kHostVertexShaderVertex &&
+              uint32_t(Shader::HostVertexShaderType::kDomainStart) ==
+                  fh1_device_lost_trail::kHostVertexShaderDomainStart &&
+              uint32_t(Shader::HostVertexShaderType::kDomainEnd) ==
+                  fh1_device_lost_trail::kHostVertexShaderDomainEnd &&
+              uint32_t(Shader::HostVertexShaderType::kPointListAsTriangleStrip) ==
+                  fh1_device_lost_trail::kHostVertexShaderPointListAsTriangleStrip &&
+              uint32_t(Shader::HostVertexShaderType::kRectangleListAsTriangleStrip) ==
+                  fh1_device_lost_trail::kHostVertexShaderRectangleListAsTriangleStrip);
+static_assert(uint32_t(Shader::HostVertexShaderType::kRectangleListAsTriangleStrip) < 16);
+// VkDeviceFaultAddressTypeEXT's values, as FaultAddressTypeName names them.
+static_assert(VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT == 0 &&
+              VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT == 1 &&
+              VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT == 2 &&
+              VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT == 3 &&
+              VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT == 4 &&
+              VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT == 5 &&
+              VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT == 6);
+static_assert(VK_INCOMPLETE == 5);
 
 // FH1 (#913): the command buffer's work counts as the trail keeps them (the same fields: a field
 // added to one and not to the other changes the size).
@@ -886,6 +928,8 @@ uint32_t fh1_breadcrumb_memory_type = 0;
 const volatile uint32_t* fh1_breadcrumb_values = nullptr;
 PFN_vkGetQueueCheckpointDataNV fh1_get_queue_checkpoint_data = nullptr;
 bool fh1_breadcrumbs_on = false;
+// FH1 (#1131): VK_EXT_device_fault's query, when its feature is enabled (Fh1DeviceFaultEnabled).
+PFN_vkGetDeviceFaultInfoEXT fh1_get_device_fault_info = nullptr;
 // FH1 (#913): fh1_breadcrumbs_on and gpu_device_lost_setup_breadcrumbs; the details of the draw
 // being recorded, from before its draw command to its Record.
 bool fh1_setup_breadcrumbs_on = false;
@@ -2935,6 +2979,11 @@ void VulkanCommandProcessor::Fh1BreadcrumbsInitialize() {
   fh1_breadcrumbs_on = false;
   fh1_setup_breadcrumbs_on = false;
   fh1_test_hang_done = false;
+  // FH1 (#1131): the driver's report of the fault, whether or not there are breadcrumbs.
+  fh1_get_device_fault_info =
+      ui::vulkan::Fh1DeviceFaultEnabled()
+          ? reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(get("vkGetDeviceFaultInfoEXT"))
+          : nullptr;
   const ui::vulkan::Fh1BreadcrumbExtension extension = ui::vulkan::Fh1GetBreadcrumbExtension();
   const char* name = "none";
   if (extension == ui::vulkan::Fh1BreadcrumbExtension::kAmdBufferMarker) {
@@ -2991,11 +3040,107 @@ void VulkanCommandProcessor::Fh1BreadcrumbsInitialize() {
                   ? ", with the work before each draw and a marker after it "
                     "(gpu_device_lost_setup_breadcrumbs)"
                   : ", with the work before each draw (gpu_device_lost_setup_breadcrumbs)");
-  if (!fh1_breadcrumbs_on) return;
+  if (!fh1_breadcrumbs_on && !fh1_get_device_fault_info)
+    return;
   fh1_device_lost_report::Set([this, name] { Fh1ReportDeviceLost(name); });
 }
 
+namespace {
+// FH1 (#1131): vkGetDeviceFaultInfoEXT's answer, in the trail's words (DescribeFault).
+fh1_device_lost_trail::Fault Fh1QueryDeviceFault(PFN_vkGetDeviceFaultInfoEXT get_fault,
+                                                 VkDevice device) {
+  namespace t = fh1_device_lost_trail;
+  t::Fault fault;
+  VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+  VkResult result = get_fault(device, &counts, nullptr);
+  if (result < 0) {
+    fault.result = int32_t(result);
+    return fault;
+  }
+  // The vendor binary is never asked for (deviceFaultVendorBinary is not enabled).
+  counts.addressInfoCount = std::min<uint32_t>(counts.addressInfoCount, 64);
+  counts.vendorInfoCount = std::min<uint32_t>(counts.vendorInfoCount, 64);
+  counts.vendorBinarySize = 0;
+  std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+  std::vector<VkDeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
+  VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+  info.pAddressInfos = addresses.empty() ? nullptr : addresses.data();
+  info.pVendorInfos = vendors.empty() ? nullptr : vendors.data();
+  info.pVendorBinaryData = nullptr;
+  result = get_fault(device, &counts, &info);
+  fault.result = int32_t(result);
+  if (result < 0)
+    return fault;
+  fault.description = t::CleanDriverText(info.description, sizeof(info.description));
+  for (uint32_t i = 0; i < std::min<uint32_t>(counts.addressInfoCount, uint32_t(addresses.size()));
+       ++i) {
+    fault.addresses.push_back({uint32_t(addresses[i].addressType), addresses[i].reportedAddress,
+                               addresses[i].addressPrecision});
+  }
+  for (uint32_t i = 0; i < std::min<uint32_t>(counts.vendorInfoCount, uint32_t(vendors.size()));
+       ++i) {
+    fault.vendors.push_back(
+        {t::CleanDriverText(vendors[i].description, sizeof(vendors[i].description)),
+         vendors[i].vendorFaultCode, vendors[i].vendorFaultData});
+  }
+  return fault;
+}
+
+// FH1 (#1131): the query on a thread of its own, waited for at most this long: a driver that
+// hangs in it must not keep the game from stopping (the lines before it are already written).
+constexpr auto kFh1DeviceFaultWait = std::chrono::seconds(3);
+
+void Fh1LogDeviceFault(PFN_vkGetDeviceFaultInfoEXT get_fault, VkDevice device) {
+  namespace t = fh1_device_lost_trail;
+  if (fh1_test_loss_forced.load(std::memory_order_acquire) && !TestDeviceFaultQuery()) {
+    REXGPU_ERROR(
+        "GPU fault info (VK_EXT_device_fault): not asked, the loss was made by "
+        "FORZA_TEST_GPU_LOSS_AT_FRAME and the device is not lost");
+    return;
+  }
+  struct Shared {
+    std::mutex mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+    t::Fault fault;
+  };
+  const auto shared = std::make_shared<Shared>();
+  try {
+    std::thread([shared, get_fault, device] {
+      t::Fault fault = Fh1QueryDeviceFault(get_fault, device);
+      std::lock_guard<std::mutex> lock(shared->mutex);
+      shared->fault = std::move(fault);
+      shared->done = true;
+      shared->done_cv.notify_all();
+    }).detach();
+  } catch (...) {
+    REXGPU_ERROR("GPU fault info (VK_EXT_device_fault): not asked, no thread could be started");
+    return;
+  }
+  std::unique_lock<std::mutex> lock(shared->mutex);
+  if (!shared->done_cv.wait_for(lock, kFh1DeviceFaultWait, [&] { return shared->done; })) {
+    REXGPU_ERROR("GPU fault info (VK_EXT_device_fault): the driver did not answer in {} s",
+                 std::chrono::duration_cast<std::chrono::seconds>(kFh1DeviceFaultWait).count());
+    return;
+  }
+  for (const std::string& line : t::DescribeFault(shared->fault)) {
+    REXGPU_ERROR("{}", line);
+  }
+}
+}  // namespace
+
 void VulkanCommandProcessor::Fh1ReportDeviceLost(const char* source) {
+  if (fh1_breadcrumbs_on) {
+    Fh1ReportBreadcrumbs(source);
+  }
+  if (fh1_get_device_fault_info) {
+    // Everything before the query is in the log file first, in case the driver hangs in it.
+    rex::FlushLogging();
+    Fh1LogDeviceFault(fh1_get_device_fault_info, GetVulkanDevice()->device());
+  }
+}
+
+void VulkanCommandProcessor::Fh1ReportBreadcrumbs(const char* source) {
   uint32_t issued = 0, finished = 0, setup_finished = 0;
   if (fh1_breadcrumb_values) {
     const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
@@ -3038,6 +3183,10 @@ void VulkanCommandProcessor::Fh1ReportDeviceLost(const char* source) {
       fh1_breadcrumb_values != nullptr);
   if (!details.empty())
     REXGPU_ERROR("{}", details);
+  // FH1 (#1131): the unfinished entry and the ones recorded after it in its submission.
+  for (const std::string& line : fh1_device_lost_trail::DescribeFollowing(fh1_trail, finished)) {
+    REXGPU_ERROR("{}", line);
+  }
 }
 
 VkResult VulkanCommandProcessor::ReplayAndSubmit(
@@ -3241,6 +3390,7 @@ void VulkanCommandProcessor::ShutdownContext() {
     dfn.vkUnmapMemory(device, fh1_breadcrumb_memory);
     fh1_breadcrumb_values = nullptr;
   }
+  fh1_get_device_fault_info = nullptr;
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, fh1_breadcrumbs.buffer);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, fh1_breadcrumb_memory);
   if (fh1_breadcrumbs.hang_event) {
@@ -8043,10 +8193,20 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   // FH1 (#551): the draw's number, written by the GPU once issued and once finished.
   if (fh1_breadcrumbs_on) {
+    // FH1 (#1131): how it was drawn, for the report's list of the draws after the unfinished one.
+    fh1_device_lost_trail::DrawFacts facts;
+    facts.guest_primitive = uint8_t(primitive_processing_result.guest_primitive_type);
+    facts.host_primitive = uint8_t(primitive_processing_result.host_primitive_type);
+    facts.host_vertex_shader = uint8_t(primitive_processing_result.host_vertex_shader_type);
+    facts.indexed = primitive_processing_result.index_buffer_type !=
+                        PrimitiveProcessor::ProcessedIndexBufferType::kNone &&
+                    !shader_32bit_index_dma;
+    facts.primitive_restart = primitive_processing_result.host_primitive_reset_enabled;
+    facts.render_pass_key = render_target_cache_->last_update_render_pass_key().key;
     const uint32_t seq = fh1_trail.Record(
         fh1_device_lost_trail::Kind::kDraw, GetCurrentSubmission(), frame_current_,
         primitive_processing_result.host_draw_vertex_count, vertex_shader->ucode_data_hash(),
-        pixel_shader ? pixel_shader->ucode_data_hash() : 0);
+        pixel_shader ? pixel_shader->ucode_data_hash() : 0, facts);
     if (fh1_setup_breadcrumbs_on) [[unlikely]] {
       // FH1 (#913): the draw command itself is not work recorded before the next draw.
       deferred_command_buffer_.Fh1TakeWork();
@@ -10198,6 +10358,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
         dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
     if (TestGpuLossFrame() && frame_current_ >= TestGpuLossFrame()) {
       fence_status = VK_ERROR_DEVICE_LOST;
+      fh1_test_loss_forced.store(true, std::memory_order_release);
     }
     if (fence_status != VK_SUCCESS) {
       if (fence_status == VK_ERROR_DEVICE_LOST) {

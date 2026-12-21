@@ -13,4 +13,9 @@ enum class Fh1BreadcrumbExtension : int {
 
 Fh1BreadcrumbExtension Fh1GetBreadcrumbExtension();
 
+// FH1 (#1131): VK_EXT_device_fault's deviceFault feature is enabled on the GPU emulation device
+// (cvar gpu_device_lost_fault_info, default on, where the driver offers it): after a loss,
+// vkGetDeviceFaultInfoEXT gives the driver's report of the fault.
+bool Fh1DeviceFaultEnabled();
+
 }  // namespace rex::ui::vulkan

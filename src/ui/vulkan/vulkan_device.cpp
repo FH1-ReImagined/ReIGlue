@@ -28,13 +28,18 @@
 #include "vulkan_creation_hooks.h"
 
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
+REXCVAR_DECLARE(bool, gpu_device_lost_fault_info);
 
 namespace rex::ui::vulkan {
 namespace {
 std::atomic<int> fh1_breadcrumb_extension{0};
+std::atomic<bool> fh1_device_fault{false};
 }  // namespace
 Fh1BreadcrumbExtension Fh1GetBreadcrumbExtension() {
   return Fh1BreadcrumbExtension(fh1_breadcrumb_extension.load(std::memory_order_acquire));
+}
+bool Fh1DeviceFaultEnabled() {
+  return fh1_device_fault.load(std::memory_order_acquire);
 }
 }  // namespace rex::ui::vulkan
 
@@ -305,6 +310,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     XE_UI_VULKAN_LOCAL_EXTENSION(NV_device_diagnostic_checkpoints)
   }
+  // FH1 (#1131): the driver's report of a device loss. Always looked for, so that the log says
+  // whether the driver offers it; left out below when gpu_device_lost_fault_info is off.
+  bool ext_EXT_device_fault = false;
+  if (with_gpu_emulation && get_physical_device_properties2_supported) {
+    XE_UI_VULKAN_LOCAL_EXTENSION(EXT_device_fault)
+  }
 
 #undef XE_UI_VULKAN_STRUCT_EXTENSION
 #undef XE_UI_VULKAN_LOCAL_EXTENSION
@@ -353,6 +364,15 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
                          return std::strcmp(name, "VK_NV_device_diagnostic_checkpoints") == 0;
                        }),
         enabled_extensions.end());
+  }
+  const bool device_fault_offered = ext_EXT_device_fault;
+  if (ext_EXT_device_fault && !REXCVAR_GET(gpu_device_lost_fault_info)) {
+    ext_EXT_device_fault = false;
+    enabled_extensions.erase(std::remove_if(enabled_extensions.begin(), enabled_extensions.end(),
+                                            [](const char* name) {
+                                              return std::strcmp(name, "VK_EXT_device_fault") == 0;
+                                            }),
+                             enabled_extensions.end());
   }
 
   if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
@@ -414,6 +434,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR>
       features_KHR_present_mode_fifo_latest_ready;
+  VulkanFeatures<VkPhysicalDeviceFaultFeaturesEXT,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT>
+      features_EXT_device_fault;
 
   if (get_physical_device_properties2_supported) {
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
@@ -460,6 +483,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (ext_EXT_present_mode_fifo_latest_ready || ext_KHR_present_mode_fifo_latest_ready) {
       features_KHR_present_mode_fifo_latest_ready.Link(supported_features_2, device_create_info);
+    }
+    if (ext_EXT_device_fault) {
+      features_EXT_device_fault.Link(supported_features_2, device_create_info);
     }
     ifn.vkGetPhysicalDeviceProperties2(physical_device, &properties_2);
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
@@ -835,6 +861,29 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE_2(features_KHR_present_mode_fifo_latest_ready, presentModeFifoLatestReady)
   }
 
+  // FH1 (#1131): only deviceFault (vkGetDeviceFaultInfoEXT after a loss), never the vendor's
+  // binary crash dump. With the extension offered but not the feature, the extension stays
+  // enabled with the feature off (valid, and nothing is asked of the driver).
+  bool device_fault_enabled = false;
+  if (ext_EXT_device_fault) {
+    device_fault_enabled = features_EXT_device_fault.supported.deviceFault != VK_FALSE;
+    features_EXT_device_fault.enabled.deviceFault = device_fault_enabled ? VK_TRUE : VK_FALSE;
+    features_EXT_device_fault.enabled.deviceFaultVendorBinary = VK_FALSE;
+  }
+  if (with_gpu_emulation) {
+    REXLOG_INFO(
+        "Vulkan VK_EXT_device_fault: {}",
+        !get_physical_device_properties2_supported
+            ? "not looked for (no VK_KHR_get_physical_device_properties2)"
+        : !device_fault_offered ? "not offered by the driver"
+        : !REXCVAR_GET(gpu_device_lost_fault_info)
+            ? "offered by the driver, not enabled (gpu_device_lost_fault_info off)"
+        : device_fault_enabled
+            ? "offered by the driver, enabled (deviceFault only): a device loss also logs the "
+              "driver's report of the fault"
+            : "offered by the driver without its deviceFault feature: not used");
+  }
+
 #undef XE_UI_VULKAN_LIMIT
 #undef XE_UI_VULKAN_ENUM_LIMIT
 #undef XE_UI_VULKAN_FEATURE
@@ -864,6 +913,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
             : ext_NV_device_diagnostic_checkpoints ? Fh1BreadcrumbExtension::kNvCheckpoints
                                                    : Fh1BreadcrumbExtension::kNone),
         std::memory_order_release);
+    fh1_device_fault.store(device_fault_enabled, std::memory_order_release);
   }
 
   // Load device functions.

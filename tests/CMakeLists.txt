@@ -32,6 +32,12 @@ add_executable(occlusion_query_ends_test occlusion_query_ends_test.cpp)
 target_include_directories(occlusion_query_ends_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME graphics.occlusion_query_ends COMMAND occlusion_query_ends_test)
 
+# FH1 (1350, #1131): the device-lost report's draws after the unfinished one and the driver's
+# fault report in words, header only.
+add_executable(device_lost_trail_test device_lost_trail_test.cpp)
+target_include_directories(device_lost_trail_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/vulkan)
+add_test(NAME vulkan.device_lost_trail COMMAND device_lost_trail_test)
+
 # FH1 (0690): the scene surface's scope, routing rule, resolve bands and switches, header only.
 add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
 target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
