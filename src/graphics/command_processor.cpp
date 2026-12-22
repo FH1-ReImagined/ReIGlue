@@ -12,6 +12,7 @@
 #include "fh1_command_cursor.h"
 #include "fh1_scene_marks.h"
 #include "fh1_frame_cost.h"
+#include "fh1_frame_cost_csv.h"
 #include "fh1_list_trace.h"
 #include "fh1_pm4_trace.h"
 #include "fh1_vr_stereo.h"
@@ -236,6 +237,9 @@ bool CommandProcessor::Initialize() {
       }));
   worker_thread_->set_name("GPU Commands");
   worker_thread_->Create();
+
+  // FH1 (#1198): a set fh1_frame_cost_csv that no command processor writes says so.
+  fh1_frame_cost::WarnIfCsvNotWritten();
 
   return true;
 }

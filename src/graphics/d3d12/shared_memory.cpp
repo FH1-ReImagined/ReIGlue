@@ -21,6 +21,9 @@
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
+#include "../fh1_frame_cost.h"
+#include "../fh1_frame_cost_csv.h"
+
 REXCVAR_DEFINE_BOOL(d3d12_tiled_shared_memory, true, "GPU/D3D12",
                     "Use tiled shared memory on D3D12")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -317,6 +320,16 @@ bool D3D12SharedMemory::UploadRanges(
                            Fh1GpuProfileCore::kUpload);
   if (upload_page_ranges.empty()) {
     return true;
+  }
+  // FH1 (#1198): guest memory the CPU wrote, copied for the GPU, for the frame cost CSV while it
+  // is written (as Vulkan's VulkanSharedMemory::UploadRanges).
+  const bool cost_on = fh1_frame_cost::D3D12CountersOn();
+  fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
+  fh1_frame_cost::GatedTimer cost_timer(cost_on, cost.upload_ms);
+  if (cost_on) {
+    for (const auto& range : upload_page_ranges) {
+      cost.upload_bytes += uint64_t(range.second) << page_size_log2();
+    }
   }
   CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
   command_processor_.SubmitBarriers();

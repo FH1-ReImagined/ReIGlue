@@ -52,6 +52,7 @@
 #include <rex/ui/vulkan/fh1_breadcrumbs.h>
 #include <rex/platform.h>
 #include "../fh1_frame_cost.h"
+#include "../fh1_frame_cost_csv.h"
 #include "../fh1_pass_ledger.h"
 #include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
@@ -256,11 +257,6 @@ REXCVAR_DEFINE_BOOL(vulkan_readback_log_misses, false, "GPU/Vulkan",
                     "readback_resolve = some/fast: log every resolve copied back on a cache miss "
                     "(otherwise the first 20, then at most one every 10 s)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-
-REXCVAR_DEFINE_STRING(fh1_frame_cost_csv, "", "GPU/Vulkan",
-                      "Testing: write what the command processor did in every frame (draws, "
-                      "textures, uploads, pipelines, render targets, waits) to this CSV file")
-    .debug_only();
 
 // FH1 (1085): fh1_gpu_profile, fh1_gpu_profile_csv and fh1_gpu_profile_shaders are defined with
 // the profile's shared part (src/graphics/fh1_gpu_profile.cpp), for every renderer.
@@ -1083,66 +1079,12 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanGraphicsSystem* graphics_sy
   legacy_readback_memexport_cvar_name_ = "vulkan_readback_memexport";
   fh1_vulkan_device_ =
       static_cast<const ui::vulkan::VulkanProvider*>(graphics_system->provider())->vulkan_device();
+  fh1_frame_cost::RegisterCsvWriter("Vulkan");  // FH1 (#1198)
 }
 
 VulkanCommandProcessor::~VulkanCommandProcessor() = default;
 
 namespace {
-
-// FH1 (#45, #400): the command processor thread's CPU time, in ms since it started, from a
-// precise clock and a coarse one (negative where there is none; fh1_frame_cost.h CpuClock
-// decides which one times the frames). Linux and macOS: CLOCK_THREAD_CPUTIME_ID, no coarse one.
-// Windows: the thread's cycles (QueryThreadCycleTime) at the time stamp counter's rate, measured
-// once for 2 ms against QueryPerformanceCounter, only with an invariant time stamp counter
-// (CPUID 0x80000007 EDX bit 8); and GetThreadTimes, which CpuClock checks the cycles against.
-double ThreadCpuPreciseMs() {
-#if REX_PLATFORM_WIN32
-#if REX_ARCH_AMD64
-  static const double cycles_per_ms = [] {
-    int regs[4] = {};
-    __cpuid(regs, int(0x80000000u));
-    const uint32_t max_extended_leaf = uint32_t(regs[0]);
-    uint32_t edx = 0;
-    if (max_extended_leaf >= 0x80000007u) {
-      __cpuid(regs, int(0x80000007u));
-      edx = uint32_t(regs[3]);
-    }
-    if (!fh1_frame_cost::InvariantTsc(max_extended_leaf, edx)) return 0.0;
-    LARGE_INTEGER frequency, first, last;
-    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&first)) return 0.0;
-    const uint64_t tsc_first = __rdtsc();
-    do {
-      QueryPerformanceCounter(&last);
-    } while (last.QuadPart - first.QuadPart < frequency.QuadPart / 500);
-    const uint64_t tsc_last = __rdtsc();
-    return fh1_frame_cost::CyclesPerMs(tsc_first, tsc_last, first.QuadPart, last.QuadPart,
-                                       frequency.QuadPart);
-  }();
-  ULONG64 cycles = 0;
-  if (cycles_per_ms <= 0 || !QueryThreadCycleTime(GetCurrentThread(), &cycles)) return -1;
-  return fh1_frame_cost::CyclesToMs(cycles, cycles_per_ms);
-#else
-  return -1;
-#endif
-#else
-  timespec ts;
-  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return -1;
-  return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) / 1.0e6;
-#endif
-}
-
-double ThreadCpuCoarseMs() {
-#if REX_PLATFORM_WIN32
-  FILETIME creation, exited, kernel, user;
-  if (!GetThreadTimes(GetCurrentThread(), &creation, &exited, &kernel, &user)) return -1;
-  const auto units = [](const FILETIME& f) {
-    return uint64_t(f.dwHighDateTime) << 32 | uint64_t(f.dwLowDateTime);
-  };
-  return fh1_frame_cost::ThreadTimesToMs(units(kernel), units(user));
-#else
-  return -1;
-#endif
-}
 
 // FH1 (#45): the process's resident memory, in bytes (0 where not known: Windows).
 uint64_t ProcessResidentBytes() {
@@ -1289,14 +1231,13 @@ Fh1ReadbackMissLog& GetReadbackMissLog() {
 // frames were much slower than usual, every frame to fh1_frame_cost_csv, and once a minute a
 // summary of the minute's frames and what the caches hold (fill_snapshot completes it).
 template <typename FillSnapshot>
-void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
-                     uint32_t render_target_count, FillSnapshot&& fill_snapshot,
-                     const Fh1SceneSurface* scene_surface = nullptr) {
+void Fh1EndFrameCost(uint64_t render_target_bytes, uint32_t render_target_count,
+                     FillSnapshot&& fill_snapshot, const Fh1SceneSurface* scene_surface = nullptr) {
   FrameCostState& state = GetFrameCostState();
   fh1_frame_cost::Frame& frame = fh1_frame_cost::Current();
   const auto now = std::chrono::steady_clock::now();
-  const double precise_cpu_ms = ThreadCpuPreciseMs();
-  const double coarse_cpu_ms = ThreadCpuCoarseMs();
+  const double precise_cpu_ms = fh1_frame_cost::ThreadCpuPreciseMs();
+  const double coarse_cpu_ms = fh1_frame_cost::ThreadCpuCoarseMs();
   if (!state.started) {
     state.started = true;
     state.start = state.last = now;
@@ -1304,6 +1245,8 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
     const fh1_frame_cost::Sizes& sizes = fh1_frame_cost::GetSizes();
     state.summary.SetStart(sizes.watch_nodes_visited.load(std::memory_order_relaxed),
                            sizes.watch_fires.load(std::memory_order_relaxed));
+    // FH1 (#1198): the other threads' counters since the start are not the first frame's.
+    fh1_frame_cost::GetBackground().Take(frame);
     frame = fh1_frame_cost::Frame();
     return;
   }
@@ -1330,29 +1273,10 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
   const double t = std::chrono::duration<double>(now - state.start).count();
   if (!state.csv_tried) {
     state.csv_tried = true;
-    const std::string path = REXCVAR_GET(fh1_frame_cost_csv);
-    if (!path.empty()) {
-      state.csv = std::fopen(path.c_str(), "w");
-      if (state.csv) {
-        std::fputs(
-            "epoch,t,ms,cpu_ms,gpu_wait_ms,guest_wait_ms,draws,textures_created,texture_created_bytes,"
-            "texture_create_ms,texture_loads,texture_load_bytes,texture_load_ms,textures_evicted,"
-            "texture_evicted_bytes,upload_bytes,upload_ms,shaders,shader_ms,pipelines,pipeline_ms,"
-            "render_targets,render_target_bytes,render_target_ms,render_target_trims,"
-            "texture_total_mb,render_target_total_mb,render_target_count,readbacks,readback_bytes,"
-            "readback_ms,readback_wait_ms,readbacks_skipped,cpu_per_frame,readbacks_deferred,"
-            "bg_pipelines,bg_pipeline_ms,bg_pipeline_max_ms,cpu_write_faults,cpu_write_fault_ms,"
-            "held,skipped_draws,queued_ahead,readback_buffers_created,readback_buffers_freed,"
-            "readback_free_ms,cpu_invalidations,cpu_invalidation_ms",
-            state.csv);
-        // FH1 (0690, test only): the scene surface's columns.
-        if (scene_surface) {
-          std::fputs(Fh1SceneSurface::CsvHeader(), state.csv);
-          state.scene_columns = true;
-        }
-        std::fputc('\n', state.csv);
-      }
-    }
+    // FH1 (0690, test only): the scene surface's columns after the shared ones (#1198).
+    state.csv =
+        fh1_frame_cost::OpenCsv("Vulkan", scene_surface ? Fh1SceneSurface::CsvHeader() : "");
+    state.scene_columns = state.csv && scene_surface;
   }
   if (state.csv) {
     // FH1 (#614): the other threads' work and the frame end's hold, for the CSV only.
@@ -1366,37 +1290,13 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
       state.skipped_draws = la.skipped_draws;
       state.queued_ahead = la.queued_ahead;
     }
-    std::fprintf(state.csv,
-                 "%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%u,%u,%llu,%.3f,%u,%llu,%.3f,%u,%llu,%llu,%.3f,%u,"
-                 "%.3f,%u,%.3f,%u,%llu,%.3f,%u,%.1f,%.1f,%u,%u,%llu,%.3f,%.3f,%u,%d,%u,"
-                 "%u,%.3f,%.3f,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%u,%.3f",
-                 std::chrono::duration<double>(
-                     std::chrono::system_clock::now().time_since_epoch())
-                     .count(),
-                 t, frame.ms, frame.cpu_ms, frame.gpu_wait_ms, frame.guest_wait_ms, frame.draws,
-                 frame.textures_created, (unsigned long long)frame.texture_created_bytes,
-                 frame.texture_create_ms, frame.texture_loads,
-                 (unsigned long long)frame.texture_load_bytes, frame.texture_load_ms,
-                 frame.textures_evicted, (unsigned long long)frame.texture_evicted_bytes,
-                 (unsigned long long)frame.upload_bytes, frame.upload_ms, frame.shaders,
-                 frame.shader_ms, frame.pipelines, frame.pipeline_ms, frame.render_targets,
-                 (unsigned long long)frame.render_target_bytes, frame.render_target_ms,
-                 frame.render_target_trims, double(fh1_frame_cost::TextureBytes()) / 1048576.0,
-                 double(render_target_bytes) / 1048576.0, render_target_count, frame.readbacks,
-                 (unsigned long long)frame.readback_bytes, frame.readback_ms,
-                 frame.readback_wait_ms, frame.readbacks_skipped, int(frame.cpu_per_frame),
-                 frame.readbacks_deferred, frame.bg_pipelines, frame.bg_pipeline_ms,
-                 frame.bg_pipeline_max_ms, frame.cpu_write_faults, frame.cpu_write_fault_ms,
-                 frame.held, frame.skipped_draws, frame.queued_ahead,
-                 frame.readback_buffers_created, frame.readback_buffers_freed,
-                 frame.readback_free_ms, frame.cpu_invalidations, frame.cpu_invalidation_ms);
+    fh1_frame_cost::WriteCsvRow(state.csv, frame, t, render_target_bytes, render_target_count);
     if (scene_surface && state.scene_columns) {
       std::string scene_row;
       scene_surface->AppendCsvRow(scene_row);
       std::fputs(scene_row.c_str(), state.csv);
     }
-    std::fputc('\n', state.csv);
-    if (frame_index % 300 == 0) std::fflush(state.csv);
+    fh1_frame_cost::EndCsvRow(state.csv, now);
   }
   if (state.report.OnFrame(frame, t)) {
     REXGPU_WARN("{}", state.report.Line(t));
@@ -11035,7 +10935,6 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       TrimRenderTargetsIfNeeded();
     }
     Fh1EndFrameCost(
-        frame_current_,
         render_target_cache_ ? render_target_cache_->render_target_memory_bytes() : 0,
         render_target_cache_ ? render_target_cache_->render_target_count() : 0,
         [this](fh1_frame_cost::Snapshot& snapshot) {
