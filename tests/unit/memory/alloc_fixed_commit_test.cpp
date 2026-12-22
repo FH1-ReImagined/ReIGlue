@@ -77,6 +77,45 @@ TEST_CASE("AllocFixed commits a range split into many mappings", "[memory][alloc
   CHECK(r.base[page] == 3);
 }
 
+TEST_CASE("AllocFixed commits ranges that start or end inside a mapping", "[memory][alloc_fixed]") {
+  // Two mappings: pages 0-15 reserved only, pages 16-31 read-only.
+  const bool use_ioctl = GENERATE(true, false);
+  Lookup lookup(use_ioctl);
+  const size_t page = rex::memory::page_size();
+  Reservation r(32);
+  REQUIRE(r.base != nullptr);
+  REQUIRE(mprotect(r.base + 16 * page, 16 * page, PROT_READ) == 0);
+  // Several pages inside the first mapping, touching neither of its ends.
+  REQUIRE(rex::memory::AllocFixed(r.base + 2 * page, 5 * page, AllocationType::kCommit,
+                                  PageAccess::kReadWrite) == r.base + 2 * page);
+  r.base[2 * page] = 5;
+  r.base[7 * page - 1] = 6;
+  CHECK(r.base[2 * page] == 5);
+  // From the middle of the first mapping into the middle of the second.
+  REQUIRE(rex::memory::AllocFixed(r.base + 10 * page, 11 * page, AllocationType::kCommit,
+                                  PageAccess::kReadWrite) == r.base + 10 * page);
+  r.base[10 * page] = 7;
+  r.base[21 * page - 1] = 8;
+  CHECK(r.base[21 * page - 1] == 8);
+}
+
+TEST_CASE("AllocFixed does not commit past the end of a reservation", "[memory][alloc_fixed]") {
+  const bool use_ioctl = GENERATE(true, false);
+  Lookup lookup(use_ioctl);
+  const size_t page = rex::memory::page_size();
+  Reservation r(9);
+  REQUIRE(r.base != nullptr);
+  REQUIRE(munmap(r.base + 8 * page, page) == 0);  // the page after the 8 reserved ones: unmapped
+  // Pages 4-7 are reserved, page 8 is not mapped at all.
+  CHECK(rex::memory::AllocFixed(r.base + 4 * page, 5 * page, AllocationType::kCommit,
+                                PageAccess::kReadWrite) == nullptr);
+  // Refused before any change: the reserved pages are still no-access.
+  size_t length = 4 * page;
+  PageAccess access = PageAccess::kReadWrite;
+  REQUIRE(rex::memory::QueryProtect(r.base + 4 * page, length, access));
+  CHECK(access == PageAccess::kNoAccess);
+}
+
 TEST_CASE("AllocFixed does not commit over a gap", "[memory][alloc_fixed]") {
   const bool use_ioctl = GENERATE(true, false);
   Lookup lookup(use_ioctl);
