@@ -3527,9 +3527,12 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     readback_buffers_late_bytes_ -= late.size;
     readback_buffers_late_.pop_front();
     if (fh1_readback_lifetime::IsLogStep(++readback_buffers_late_destroyed_)) {
-      REXGPU_INFO("Readback buffers destroyed late: {} so far; {} waiting ({} MB, at most {} MB)",
-                  readback_buffers_late_destroyed_, readback_buffers_late_.size(),
-                  readback_buffers_late_bytes_ >> 20, readback_buffers_late_bytes_most_ >> 20);
+      REXGPU_INFO(
+          "Readback buffers destroyed late: {} so far; {} waiting ({} MB, at most {} MB); {} MB in "
+          "use",
+          readback_buffers_late_destroyed_, readback_buffers_late_.size(),
+          readback_buffers_late_bytes_ >> 20, readback_buffers_late_bytes_most_ >> 20,
+          ReadbackBytesInUse() >> 20);
     }
   }
 
@@ -5286,10 +5289,11 @@ bool D3D12CommandProcessor::ReleaseReadbackBuffer(ID3D12Resource* buffer, uint32
           std::max(readback_buffers_kept_bytes_most_, readback_buffers_kept_bytes_);
       if (fh1_readback_lifetime::IsLogStep(++readback_buffers_kept_total_)) {
         REXGPU_INFO(
-            "Readback buffers kept: {} in all; {} kept now ({} MB, at most {} MB), {} reused",
+            "Readback buffers kept: {} in all; {} kept now ({} MB, at most {} MB), {} reused; "
+            "{} MB in use",
             readback_buffers_kept_total_, readback_buffers_kept_.size(),
             readback_buffers_kept_bytes_ >> 20, readback_buffers_kept_bytes_most_ >> 20,
-            readback_buffers_kept_reused_);
+            readback_buffers_kept_reused_, ReadbackBytesInUse() >> 20);
       }
       break;
     case ReadbackReleaseMode::kLate:
@@ -5335,19 +5339,35 @@ std::string D3D12CommandProcessor::ReadbackReleaseReport() const {
   switch (readback_release_mode_) {
     case ReadbackReleaseMode::kKeep:
       return fmt::format(
-          "; release mode keep: {} kept now ({} MB, at most {} MB), {} kept in all, {} reused",
+          "; release mode keep: {} kept now ({} MB, at most {} MB), {} kept in all, {} reused; "
+          "{} MB in use",
           readback_buffers_kept_.size(), readback_buffers_kept_bytes_ >> 20,
           readback_buffers_kept_bytes_most_ >> 20, readback_buffers_kept_total_,
-          readback_buffers_kept_reused_);
+          readback_buffers_kept_reused_, ReadbackBytesInUse() >> 20);
     case ReadbackReleaseMode::kLate:
       return fmt::format(
-          "; release mode late ({} submissions): {} waiting ({} MB, at most {} MB), {} destroyed",
+          "; release mode late ({} submissions): {} waiting ({} MB, at most {} MB), {} destroyed; "
+          "{} MB in use",
           readback_release_delay_, readback_buffers_late_.size(),
           readback_buffers_late_bytes_ >> 20, readback_buffers_late_bytes_most_ >> 20,
-          readback_buffers_late_destroyed_);
+          readback_buffers_late_destroyed_, ReadbackBytesInUse() >> 20);
     default:
       return std::string();
   }
+}
+
+uint64_t D3D12CommandProcessor::ReadbackBytesInUse() const {
+  uint64_t bytes = readback_buffer_ ? readback_buffer_size_ : 0;
+  for (const auto* buffer_map : {&readback_buffers_, &memexport_readback_buffers_}) {
+    for (const auto& readback_pair : *buffer_map) {
+      for (uint32_t i = 0; i < 2; ++i) {
+        if (readback_pair.second.buffers[i]) {
+          bytes += readback_pair.second.sizes[i];
+        }
+      }
+    }
+  }
+  return bytes;
 }
 
 bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {

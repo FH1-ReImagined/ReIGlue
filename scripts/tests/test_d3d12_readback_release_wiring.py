@@ -184,6 +184,7 @@ def test_log_lines_and_shutdown_know_the_kept_and_delayed_buffers():
     assert report.endswith("default:returnstd::string();}}")
     assert "; release mode keep: " in function_body(source, "ReadbackReleaseReport")
     assert "; release mode late (" in function_body(source, "ReadbackReleaseReport")
+    assert report.count("ReadbackBytesInUse()>>20") == 2
     lost = function_body(source, "LogDeviceRemovalDiagnostics")
     assert "released when it was done{}" in lost
     assert "readback_buffers_evicted_in_flight_, ReadbackReleaseReport());" in lost

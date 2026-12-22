@@ -397,6 +397,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   ID3D12Resource* TakeKeptReadbackBuffer(uint32_t size);
   // The kept and delayed buffers, for the "Readback maps:" line; empty with kNormal.
   std::string ReadbackReleaseReport() const;
+  // The bytes of the readback buffers in use (both maps' slots and the single buffer), so the
+  // test's log lines give what keep or late cost on top.
+  uint64_t ReadbackBytesInUse() const;
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
