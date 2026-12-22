@@ -18,6 +18,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -157,9 +158,14 @@ class Fh1GpuProfileCore {
   void EndReading(Clock::time_point now = Clock::now());
 
   // 1440: a submission of `frame` that is not measured (its slot not read yet, or its results not
-  // readable). The log line counts them and the frames they belong to: such a frame's other
-  // submissions still count, so its ms a frame is low by what was not measured.
+  // readable). The log line counts them and the distinct frames they belong to in the window. A
+  // frame with some submissions measured still counts in the frames, so its ms a frame is low by
+  // what was not measured; a frame with none measured is not counted at all. The skips are counted
+  // when they happen and the frames when they are read, so the two can fall in different windows.
   void NotMeasured(uint64_t frame);
+  // This window's counts so far (tests/fh1_gpu_profile_test.cpp).
+  uint64_t not_measured() const { return skipped_; }
+  uint64_t not_measured_frames() const { return uint64_t(skipped_frames_.size()); }
   // Submissions whose timestamps ran out (Fh1GpuProfileSlot::Mark), once each.
   uint64_t overflowed_ = 0;
 
@@ -180,7 +186,8 @@ class Fh1GpuProfileCore {
   std::vector<ZoneSum> sums_;
   double busy_ms_ = 0.0;
   uint64_t submissions_ = 0, frames_ = 0, last_frame_ = 0;
-  uint64_t skipped_ = 0, skipped_frames_ = 0, last_skipped_frame_ = ~uint64_t(0);
+  uint64_t skipped_ = 0;
+  std::unordered_set<uint64_t> skipped_frames_;  // the window's frames with a submission skipped
   uint32_t window_ = 0;
   std::unordered_map<uint64_t, uint16_t> draw_zones_;
   std::vector<std::string> draw_names_;

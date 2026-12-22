@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -53,6 +54,8 @@ class TestProfile : public Fh1GpuProfileCore {
   using Fh1GpuProfileCore::BeginReading;
   using Fh1GpuProfileCore::EndReading;
   using Fh1GpuProfileCore::NotMeasured;
+  using Fh1GpuProfileCore::not_measured;
+  using Fh1GpuProfileCore::not_measured_frames;
   using Fh1GpuProfileCore::StartReports;
   using Fh1GpuProfileCore::StopReports;
 
@@ -79,15 +82,18 @@ class TestProfile : public Fh1GpuProfileCore {
 };
 
 std::string CsvPath(const char* name) {
+  // Two runs at once on one machine get their own files.
+  static const uint32_t run = std::random_device{}();
   const std::filesystem::path path =
-      std::filesystem::temp_directory_path() / (std::string("fh1_gpu_profile_test_") + name + "_" +
-                                                std::to_string(std::rand()) + ".csv");
+      std::filesystem::temp_directory_path() /
+      (std::string("fh1_gpu_profile_test_") + name + "_" + std::to_string(run) + ".csv");
   std::filesystem::remove(path);
   return path.string();
 }
 
+// In text mode, as StartReports writes it (fopen "a": "\r\n" line ends on Windows).
 std::string ReadText(const std::string& path) {
-  std::ifstream file(path, std::ios::binary);
+  std::ifstream file(path);
   std::stringstream text;
   text << file.rdbuf();
   return text.str();
@@ -173,6 +179,7 @@ void SumsFramesTagsAndMask() {
                  {Tag(2, 1), Tag(3, 1), 0});
     p.NotMeasured(4);
     p.NotMeasured(4);
+    CHECK(p.not_measured() == 2 && p.not_measured_frames() == 1);
     p.EndReading(kStart + std::chrono::milliseconds(2000));
     p.StopReports();
   }
@@ -200,6 +207,25 @@ void SumsFramesTagsAndMask() {
   CHECK(lines[1] == "0,2.0,2,2.256,1280x720 1x 8_8_8_8,1.5000,1.00");
   CHECK(lines[2] == "0,2.0,2,2.256,resolve clear,0.5000,0.50");
   CHECK(lines[3] == "0,2.0,2,2.256,rt transfer,0.2560,0.50");
+  std::filesystem::remove(path);
+}
+
+// Submissions not measured and their frames, exact when a failed read of an older frame comes
+// between two skips of the newest one; reset at each report.
+void NotMeasuredFrames() {
+  const std::string path = CsvPath("skips");
+  TestProfile p;
+  p.StartReports(1.0, path, kStart);
+  p.NotMeasured(10);  // a slot not read yet
+  p.NotMeasured(8);   // a failed read of an older frame
+  p.NotMeasured(10);
+  CHECK(p.not_measured() == 3 && p.not_measured_frames() == 2);
+  // A window with nothing measured reports (a log line only) and starts again from 0.
+  p.BeginReading();
+  p.EndReading(kStart + std::chrono::milliseconds(1500));
+  CHECK(p.not_measured() == 0 && p.not_measured_frames() == 0);
+  p.StopReports();
+  CHECK(ReadText(path) == kHeader);  // no rows without a measured frame
   std::filesystem::remove(path);
 }
 
@@ -269,6 +295,18 @@ void ZoneIdsStopBelowNoZone() {
   }
   CHECK(last < Fh1GpuProfileCore::kNoZone);
   CHECK(p.AddZone(0x7D00000000000000ull, "~tex") != Fh1GpuProfileCore::kNoZone);
+  // Direct3D 12's render pass zones.
+  TestProfile d3d12;
+  const char* colors[1] = {"8_8_8_8"};
+  last = 0;
+  for (uint32_t i = 0; i < 0x10000; ++i) {
+    const uint16_t zone = d3d12.SurfaceDrawZone(i, 1280, 0, "D24S8", colors, 1, 0);
+    CHECK(zone != Fh1GpuProfileCore::kNoZone);
+    last = std::max(last, zone);
+  }
+  CHECK(last < Fh1GpuProfileCore::kNoZone);
+  CHECK(d3d12.SurfaceDrawZone(0x123456, 1280, 0, nullptr, colors, 1, 0x77) !=
+        Fh1GpuProfileCore::kNoZone);
 }
 
 }  // namespace
@@ -276,6 +314,7 @@ void ZoneIdsStopBelowNoZone() {
 int main() {
   ExactCsv();
   SumsFramesTagsAndMask();
+  NotMeasuredFrames();
   SlotRule();
   ZoneTracker();
   ZoneIdsStopBelowNoZone();

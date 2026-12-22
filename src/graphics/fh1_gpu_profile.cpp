@@ -133,10 +133,8 @@ void Fh1GpuProfileCore::EndReading(Clock::time_point now) {
 
 void Fh1GpuProfileCore::NotMeasured(uint64_t frame) {
   ++skipped_;
-  if (frame != last_skipped_frame_) {
-    last_skipped_frame_ = frame;
-    ++skipped_frames_;
-  }
+  // Exact: a failed read of an older frame can come between two skips of the newest one.
+  skipped_frames_.insert(frame);
 }
 
 const char* Fh1GpuProfileCore::LookupZoneName(uint16_t zone) const {
@@ -147,6 +145,14 @@ const char* Fh1GpuProfileCore::LookupZoneName(uint16_t zone) const {
 }
 
 void Fh1GpuProfileCore::Report(Clock::time_point now) {
+  if (!frames_ && (skipped_ || overflowed_)) {
+    // 1440: a window without a measured submission still says what it lost.
+    REXGPU_INFO(
+        "FH1 GPU profile: no submission measured in the last {:.0f} s ({} not measured in {} "
+        "frames, {} full)",
+        std::chrono::duration<double>(now - window_start_).count(), skipped_,
+        skipped_frames_.size(), overflowed_);
+  }
   if (frames_) {
     const double frames = double(frames_);
     std::vector<uint16_t> order;
@@ -175,8 +181,8 @@ void Fh1GpuProfileCore::Report(Clock::time_point now) {
     REXGPU_INFO(
         "FH1 GPU profile: {} frames, {:.2f} ms a frame in the command processor's submissions "
         "({:.1f} submissions a frame, {} not measured in {} frames, {} full): {}",
-        frames_, busy_ms_ / frames, double(submissions_) / frames, skipped_, skipped_frames_,
-        overflowed_, kinds);
+        frames_, busy_ms_ / frames, double(submissions_) / frames, skipped_,
+        skipped_frames_.size(), overflowed_, kinds);
     REXGPU_INFO("FH1 GPU profile: costliest render passes, ms a frame (intervals): {}", top);
     if (file_) {
       const double t = std::chrono::duration<double>(now - start_).count();
@@ -217,8 +223,8 @@ void Fh1GpuProfileCore::Report(Clock::time_point now) {
   ++window_;
   for (ZoneSum& sum : sums_) sum = ZoneSum();
   busy_ms_ = 0.0;
-  submissions_ = skipped_ = skipped_frames_ = overflowed_ = frames_ = 0;
-  last_skipped_frame_ = ~uint64_t(0);
+  submissions_ = skipped_ = overflowed_ = frames_ = 0;
+  skipped_frames_.clear();
 }
 
 uint16_t Fh1GpuProfileCore::AddZone(uint64_t key, std::string name) {

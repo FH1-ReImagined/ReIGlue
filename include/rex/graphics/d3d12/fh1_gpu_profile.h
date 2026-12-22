@@ -16,7 +16,9 @@
 //
 // A submission whose slot was not read yet (more submissions in flight than slots) is not
 // measured: the log line counts them and the frames they belong to ("N not measured in M
-// frames"); those frames' other submissions still count, so their ms a frame is low. A submission
+// frames"). A frame with some of its submissions measured still counts, so its ms a frame is low;
+// a frame with none measured is not counted, and the skips are counted when they happen, the
+// frames when they are read, so the two can fall in different windows. A submission
 // that reaches kQueriesPerSlot - 1 marks takes no more: its intervals up to the last mark are
 // kept, the rest of it is not measured and no end timestamp is written, so no interval spans
 // several zones or passes (counted once, "full" in the log), as on Vulkan (Fh1GpuProfileSlot).
