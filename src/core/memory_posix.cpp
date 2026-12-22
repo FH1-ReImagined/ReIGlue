@@ -222,10 +222,15 @@ static bool ParseProcMapsLine(const std::string& line, LinuxMapEntry& out) {
 // /proc/self/maps, which has thousands of lines once guest memory is watched
 // page by page, and which the access violation handler queries on every write
 // watch fault while holding the global critical region. Returns 1 if found, 0 if
-// the address is not mapped, -1 if the kernel lacks the ioctl.
+// the address is not mapped, -1 if the ioctl is unavailable.
+//
+// Set when the kernel lacks the ioctl (ENOTTY) or a policy refuses it (EPERM, EACCES): every
+// lookup then reads /proc/self/maps at once, without a failing ioctl first. EINTR or ENOMEM leave
+// it unset (that one lookup falls back).
+static std::atomic<bool> procmap_query_unavailable{false};
+
 static int QueryMapEntry(uintptr_t addr, LinuxMapEntry& out_entry) {
-  static std::atomic<bool> unsupported{false};
-  if (unsupported.load(std::memory_order_relaxed)) {
+  if (procmap_query_unavailable.load(std::memory_order_relaxed)) {
     return -1;
   }
   // One descriptor per thread: concurrent queries never share one.
@@ -248,8 +253,8 @@ static int QueryMapEntry(uintptr_t addr, LinuxMapEntry& out_entry) {
     if (errno == ENOENT) {
       return 0;
     }
-    if (errno == ENOTTY) {
-      unsupported.store(true, std::memory_order_relaxed);
+    if (errno == ENOTTY || errno == EPERM || errno == EACCES) {
+      procmap_query_unavailable.store(true, std::memory_order_relaxed);
     }
     return -1;
   }
@@ -264,8 +269,8 @@ static int QueryMapEntry(uintptr_t addr, LinuxMapEntry& out_entry) {
 }
 
 // Whether [begin, end) is covered by mappings with no gap, with PROCMAP_QUERY: the mapping covering
-// the cursor, or else the next one (a gap), one lookup per mapping. Returns 1 if covered, 0 if not,
-// -1 if the ioctl is unavailable.
+// the cursor (query_flags 0, so ENOENT is a gap), one lookup per mapping. Returns 1 if covered, 0
+// if not, -1 if the ioctl is unavailable.
 static int QueryRangeMapped(uintptr_t begin, uintptr_t end) {
   LinuxMapEntry e;
   uintptr_t cursor = begin;
@@ -361,6 +366,19 @@ static PageAccess PermsToPageAccess(const char perms[5]) {
 
 }  // namespace
 #endif  // REX_PLATFORM_LINUX
+
+namespace testing {
+// Test aid (tests/unit/memory/alloc_fixed_commit_test.cpp, declared there): false makes every
+// lookup use the /proc/self/maps fallback, as on a kernel without PROCMAP_QUERY; true lets the
+// next lookup try the ioctl again. Nothing else calls it.
+void SetProcmapQueryEnabled(bool enabled) {
+#if REX_PLATFORM_LINUX && defined(PROCMAP_QUERY)
+  procmap_query_unavailable.store(!enabled, std::memory_order_relaxed);
+#else
+  (void)enabled;
+#endif
+}
+}  // namespace testing
 
 void* AllocFixed(void* base_address, size_t length, AllocationType allocation_type,
                  PageAccess access) {

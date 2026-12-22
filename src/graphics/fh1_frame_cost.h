@@ -18,7 +18,11 @@
 #include <string>
 #include <vector>
 
-#include <rex/system/mmio_handler.h>
+namespace rex::runtime {
+// FH1 (#1176): declared in rex/system/mmio_handler.h, defined in the runtime; repeated here so this
+// header needs no runtime header. Only Background::Take() calls it.
+void TakeWriteFaultStats(uint64_t* count, uint64_t* ns);
+}  // namespace rex::runtime
 
 namespace rex::graphics::fh1_frame_cost {
 
@@ -65,9 +69,10 @@ struct Frame {
   uint32_t bg_pipelines = 0;     // real pipelines built on any thread (placeholders not counted)
   double bg_pipeline_ms = 0;     // their driver time, summed
   double bg_pipeline_max_ms = 0; // the longest one
-  uint32_t cpu_write_faults = 0;  // faults of guest writes to watched guest memory (any thread)
-  // Their handling, summed over threads (#1176): the lock wait, the protection lookup, the
-  // callbacks and the unprotect (rex::runtime::WriteWatchFaultStats), not the OS's delivery.
+  uint32_t cpu_write_faults = 0;  // guest write faults the access violation handler resolved
+  // (any thread; mostly watched guest memory). Their handling, summed over threads (#1176): the
+  // lock wait, the protection lookup, the callbacks and the unprotect
+  // (rex::runtime::TakeWriteFaultStats), not the OS's delivery.
   double cpu_write_fault_ms = 0;
   uint32_t held = 0;           // not presented: draws were skipped for pipelines not ready
   uint32_t skipped_draws = 0;  // draws skipped for them
@@ -158,9 +163,10 @@ struct Background {
     f.bg_pipelines = uint32_t(pipelines.exchange(0, std::memory_order_relaxed));
     f.bg_pipeline_ms = double(pipeline_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
     f.bg_pipeline_max_ms = double(pipeline_max_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
-    auto& faults = rex::runtime::write_watch_fault_stats();
-    f.cpu_write_faults = uint32_t(faults.count.exchange(0, std::memory_order_relaxed));
-    f.cpu_write_fault_ms = double(faults.ns.exchange(0, std::memory_order_relaxed)) / 1e6;
+    uint64_t write_faults = 0, write_fault_ns = 0;
+    rex::runtime::TakeWriteFaultStats(&write_faults, &write_fault_ns);
+    f.cpu_write_faults = uint32_t(write_faults);
+    f.cpu_write_fault_ms = double(write_fault_ns) / 1e6;
     f.cpu_invalidations = uint32_t(cpu_invalidations.exchange(0, std::memory_order_relaxed));
     f.cpu_invalidation_ms =
         double(cpu_invalidation_ns.exchange(0, std::memory_order_relaxed)) / 1e6;

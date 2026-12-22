@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <utility>
@@ -365,9 +366,19 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p, DecodedLoadStore& decoded
 #endif  // REX_ARCH
 }
 
-WriteWatchFaultStats& write_watch_fault_stats() {
-  static WriteWatchFaultStats stats;
-  return stats;
+namespace {
+// FH1 (#1176): TakeWriteFaultStats's counters. Constant-initialized (no init guard), so the fault
+// handler may update them inside a signal handler.
+struct WriteFaultStats {
+  std::atomic<uint64_t> count{0};
+  std::atomic<uint64_t> ns{0};
+};
+constinit WriteFaultStats write_fault_stats;
+}  // namespace
+
+void TakeWriteFaultStats(uint64_t* count, uint64_t* ns) {
+  *count = write_fault_stats.count.exchange(0, std::memory_order_relaxed);
+  *ns = write_fault_stats.ns.exchange(0, std::memory_order_relaxed);
 }
 
 bool MMIOHandler::ExceptionCallbackThunk(arch::Exception* ex, void* data) {
@@ -408,7 +419,7 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
     }
   }
   if (!range) {
-    // FH1 (#1176): a resolved write-watch fault and its time (WriteWatchFaultStats).
+    // FH1 (#1176): a resolved write fault and its time (TakeWriteFaultStats).
     const auto fault_start = std::chrono::steady_clock::now();
     bool handled = false;
     {
@@ -431,12 +442,11 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
       }
     }
     if (handled && is_write) {
-      WriteWatchFaultStats& stats = write_watch_fault_stats();
-      stats.count.fetch_add(1, std::memory_order_relaxed);
-      stats.ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      std::chrono::steady_clock::now() - fault_start)
-                                      .count()),
-                         std::memory_order_relaxed);
+      write_fault_stats.count.fetch_add(1, std::memory_order_relaxed);
+      write_fault_stats.ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - fault_start)
+                                                  .count()),
+                                     std::memory_order_relaxed);
     }
     return handled;
   }

@@ -651,19 +651,20 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
   // FH1 (#614): the invalidations with no fault (allocations, protection changes, releases,
   // decommits and file reads; exact_range true) and their time here (frame cost CSV, ReIGlue #75).
   // A guest write's fault (exact_range false) is counted and timed as a whole by the access
-  // violation handler (rex::runtime::WriteWatchFaultStats, #1176), this callback included.
+  // violation handler (rex::runtime::TakeWriteFaultStats, #1176), this callback included.
   struct InvalidationTimer {
-    bool fault;
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    bool timed;  // no fault: the clock is read only then
+    std::chrono::steady_clock::time_point start =
+        timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     ~InvalidationTimer() {
-      if (!fault) {
+      if (timed) {
         fh1_frame_cost::GetBackground().AddCpuInvalidation(
             uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                          std::chrono::steady_clock::now() - start)
                          .count()));
       }
     }
-  } invalidation_timer{!exact_range};
+  } invalidation_timer{exact_range};
 
   uint32_t page_first = physical_address_start >> page_size_log2_;
   uint32_t page_last = physical_address_last >> page_size_log2_;

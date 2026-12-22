@@ -1,18 +1,24 @@
 /**
  * @file        alloc_fixed_commit_test.cpp
  * @brief       AllocFixed's commit on an existing reservation (Linux): the range must be mapped
- *              with no gap, checked with PROCMAP_QUERY or by reading /proc/self/maps (1410)
+ *              with no gap, checked with PROCMAP_QUERY and with the /proc/self/maps fallback (1410)
  */
 
 #include <cstddef>
 #include <cstdint>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <rex/memory/utils.h>
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/mman.h>
+
+namespace rex::memory::testing {
+// src/core/memory_posix.cpp: false makes every mapping lookup read /proc/self/maps.
+void SetProcmapQueryEnabled(bool enabled);
+}  // namespace rex::memory::testing
 
 namespace {
 
@@ -33,9 +39,18 @@ struct Reservation {
   }
 };
 
+// Both ways of walking the mappings: the PROCMAP_QUERY ioctl (Linux 6.11+) and the /proc/self/maps
+// loop older kernels use. The ioctl is allowed again at the end of each case.
+struct Lookup {
+  explicit Lookup(bool use_ioctl) { rex::memory::testing::SetProcmapQueryEnabled(use_ioctl); }
+  ~Lookup() { rex::memory::testing::SetProcmapQueryEnabled(true); }
+};
+
 }  // namespace
 
 TEST_CASE("AllocFixed commits a whole reservation", "[memory][alloc_fixed]") {
+  const bool use_ioctl = GENERATE(true, false);
+  Lookup lookup(use_ioctl);
   Reservation r(16);
   REQUIRE(r.base != nullptr);
   REQUIRE(rex::memory::AllocFixed(r.base, r.length, AllocationType::kCommit,
@@ -47,6 +62,8 @@ TEST_CASE("AllocFixed commits a whole reservation", "[memory][alloc_fixed]") {
 
 TEST_CASE("AllocFixed commits a range split into many mappings", "[memory][alloc_fixed]") {
   // Alternating protections split the reservation into one mapping per page, as write watches do.
+  const bool use_ioctl = GENERATE(true, false);
+  Lookup lookup(use_ioctl);
   const size_t page = rex::memory::page_size();
   Reservation r(64);
   REQUIRE(r.base != nullptr);
@@ -61,12 +78,20 @@ TEST_CASE("AllocFixed commits a range split into many mappings", "[memory][alloc
 }
 
 TEST_CASE("AllocFixed does not commit over a gap", "[memory][alloc_fixed]") {
+  const bool use_ioctl = GENERATE(true, false);
+  Lookup lookup(use_ioctl);
   const size_t page = rex::memory::page_size();
   Reservation r(16);
   REQUIRE(r.base != nullptr);
   REQUIRE(munmap(r.base + 8 * page, page) == 0);  // a hole in the middle
   CHECK(rex::memory::AllocFixed(r.base, 16 * page, AllocationType::kCommit,
                                 PageAccess::kReadWrite) == nullptr);
+  // Refused before any change: the pages before the hole are still reserved only. (Without the
+  // check, the mprotect over the hole would fail too, but only after making them read-write.)
+  size_t length = 8 * page;
+  PageAccess access = PageAccess::kReadWrite;
+  REQUIRE(rex::memory::QueryProtect(r.base, length, access));
+  CHECK(access == PageAccess::kNoAccess);
   // The part before the hole is still committed as one range.
   CHECK(rex::memory::AllocFixed(r.base, 8 * page, AllocationType::kCommit,
                                 PageAccess::kReadWrite) == r.base);
