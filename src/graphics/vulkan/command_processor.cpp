@@ -1243,6 +1243,10 @@ void Fh1EndFrameCost(uint64_t render_target_bytes, uint32_t render_target_count,
                      FillSnapshot&& fill_snapshot, const Fh1SceneSurface* scene_surface = nullptr) {
   FrameCostState& state = GetFrameCostState();
   fh1_frame_cost::Frame& frame = fh1_frame_cost::Current();
+  // FH1 (#607, patch 1460): the thread timers run while this frame end writes them somewhere:
+  // the CSV, or the minute line (logged when the GPU log writes its info lines).
+  fh1_frame_cost::ThreadTimersOn().store(state.csv || fh1_frame_cost::MinuteLineLogged(),
+                                         std::memory_order_relaxed);
   const auto now = std::chrono::steady_clock::now();
   const double precise_cpu_ms = fh1_frame_cost::ThreadCpuPreciseMs();
   const double coarse_cpu_ms = fh1_frame_cost::ThreadCpuCoarseMs();
@@ -3261,6 +3265,10 @@ void VulkanCommandProcessor::AwaitPresentSteps() {
   if (present_steps_done_.load(std::memory_order_acquire) == present_steps_queued_) {
     return;
   }
+  // FH1 (#607, patch 1460): only a wait is timed (the swap's thread: the frame's counters).
+  fh1_frame_cost::GatedTimer cost_timer(
+      fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed),
+      fh1_frame_cost::Current().present_wait_ms);
   std::unique_lock<std::mutex> lock(submission_thread_mutex_);
   submission_thread_done_cond_.wait(lock, [this] {
     return present_steps_done_.load(std::memory_order_acquire) == present_steps_queued_;

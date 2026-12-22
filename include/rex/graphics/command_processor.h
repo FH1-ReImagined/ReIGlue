@@ -648,6 +648,18 @@ class CommandProcessor {
   std::atomic<uint64_t> record_completed_{0};
   // WAIT_REG_MEM's time on the decoder, added to the frame's cost by the recorder at the swap.
   std::atomic<int64_t> record_guest_wait_ns_{0};
+  // FH1 (#607, patch 1460): the decoder's thread timers (fh1_frame_cost.h), handed to the
+  // recorder the same way: the part of record_guest_wait_ns_ spent in RecordWaitStore, the
+  // time with the ring empty, and the decoder's CPU time (added at each swap it decodes). Only
+  // while fh1_frame_cost::ThreadTimersOn().
+  std::atomic<int64_t> record_guest_wait_store_ns_{0};
+  std::atomic<int64_t> record_ring_empty_ns_{0};
+  std::atomic<int64_t> record_decoder_cpu_ns_{0};
+  // Adds a stall's time with the ring empty to the frame: through record_ring_empty_ns_ while
+  // split, straight into the frame's counters otherwise (the command processor thread's own).
+  void Fh1AddRingEmpty(std::chrono::steady_clock::duration empty);
+  // At a swap the decoder decodes (split): its CPU time since the previous one.
+  void Fh1DecoderCpuAtSwap();
   uint64_t record_syncs_[kSyncReasonCount] = {};
   uint64_t record_batches_ = 0, record_swaps_ = 0;
   uint64_t record_registers_in_ = 0, record_registers_out_ = 0;

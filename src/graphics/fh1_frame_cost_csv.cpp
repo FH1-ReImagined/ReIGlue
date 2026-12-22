@@ -36,6 +36,7 @@ REXCVAR_DEFINE_STRING(fh1_frame_cost_csv, "", "GPU",
 
 namespace rex::graphics::fh1_frame_cost {
 
+// FH1 (#607, patch 1460): the last five are the thread timers (fh1_frame_cost.h Frame).
 const char kCsvColumns[] =
     "epoch,t,ms,cpu_ms,gpu_wait_ms,guest_wait_ms,draws,textures_created,texture_created_bytes,"
     "texture_create_ms,texture_loads,texture_load_bytes,texture_load_ms,textures_evicted,"
@@ -45,7 +46,8 @@ const char kCsvColumns[] =
     "readback_ms,readback_wait_ms,readbacks_skipped,cpu_per_frame,readbacks_deferred,"
     "bg_pipelines,bg_pipeline_ms,bg_pipeline_max_ms,cpu_write_faults,cpu_write_fault_ms,"
     "held,skipped_draws,queued_ahead,readback_buffers_created,readback_buffers_freed,"
-    "readback_free_ms,cpu_invalidations,cpu_invalidation_ms";
+    "readback_free_ms,cpu_invalidations,cpu_invalidation_ms,"
+    "decoder_cpu_ms,ring_empty_ms,guest_wait_store_ms,guest_wait_other_ms,present_wait_ms";
 
 bool CsvRequested() {
   const std::string path = REXCVAR_GET(fh1_frame_cost_csv);
@@ -77,7 +79,7 @@ void WriteCsvRow(std::FILE* csv, const Frame& frame, double t, uint64_t render_t
       csv,
       "%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%u,%u,%llu,%.3f,%u,%llu,%.3f,%u,%llu,%llu,%.3f,%u,"
       "%.3f,%u,%.3f,%u,%llu,%.3f,%u,%.1f,%.1f,%u,%u,%llu,%.3f,%.3f,%u,%d,%u,"
-      "%u,%.3f,%.3f,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%u,%.3f",
+      "%u,%.3f,%.3f,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f",
       std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(), t,
       frame.ms, frame.cpu_ms, frame.gpu_wait_ms, frame.guest_wait_ms, frame.draws,
       frame.textures_created, (unsigned long long)frame.texture_created_bytes,
@@ -93,7 +95,13 @@ void WriteCsvRow(std::FILE* csv, const Frame& frame, double t, uint64_t render_t
       frame.bg_pipelines, frame.bg_pipeline_ms, frame.bg_pipeline_max_ms, frame.cpu_write_faults,
       frame.cpu_write_fault_ms, frame.held, frame.skipped_draws, frame.queued_ahead,
       frame.readback_buffers_created, frame.readback_buffers_freed, frame.readback_free_ms,
-      frame.cpu_invalidations, frame.cpu_invalidation_ms);
+      frame.cpu_invalidations, frame.cpu_invalidation_ms, frame.decoder_cpu_ms, frame.ring_empty_ms,
+      frame.guest_wait_store_ms, frame.GuestWaitOtherMs(), frame.present_wait_ms);
+}
+
+bool MinuteLineLogged() {
+  const auto* logger = rex::GetLoggerRaw(rex::log::gpu());
+  return logger && logger->should_log(spdlog::level::info);
 }
 
 void EndCsvRow(std::FILE* csv, std::chrono::steady_clock::time_point now) {

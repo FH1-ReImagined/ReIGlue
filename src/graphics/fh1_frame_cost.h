@@ -87,6 +87,23 @@ struct Frame {
   // reads. Not in cpu_write_faults.
   uint32_t cpu_invalidations = 0;
   double cpu_invalidation_ms = 0;  // SharedMemory's invalidation callback for them
+  // FH1 (#607, patch 1460): which thread a frame waits for. Kept only while
+  // fh1_frame_cost::ThreadTimersOn() (fh1_frame_cost_csv.h: the CSV is written, or the minute
+  // line is logged); 0 otherwise and where a renderer cannot measure them.
+  // - decoder_cpu_ms: with gpu_split_command_processor, the decoder thread's ("GPU Commands")
+  //   CPU time between the swaps it decodes, from the same clocks as cpu_ms (which is then the
+  //   recorder's). 0 without the split: the decode is part of cpu_ms.
+  // - ring_empty_ms: wall-clock time the decoder (the command processor thread without the
+  //   split) spent with the ring empty, waiting for the game's commands.
+  // - guest_wait_store_ms: the part of guest_wait_ms spent waiting for a memory word the
+  //   recorder still had to store (RecordWaitStore: a fence, a scratch write-back); split only.
+  //   guest_wait_ms minus this is the wait for the game and the vblank.
+  // - present_wait_ms: wall-clock time the swap waited for the previous frame's present step
+  //   on the Vulkan submission thread (AwaitPresentSteps); Vulkan only.
+  double decoder_cpu_ms = 0;
+  double ring_empty_ms = 0;
+  double guest_wait_store_ms = 0;
+  double present_wait_ms = 0;
 
   void Add(const Frame& o) {
     ms += o.ms;
@@ -136,7 +153,13 @@ struct Frame {
     readback_free_ms += o.readback_free_ms;
     cpu_invalidations += o.cpu_invalidations;
     cpu_invalidation_ms += o.cpu_invalidation_ms;
+    decoder_cpu_ms += o.decoder_cpu_ms;
+    ring_empty_ms += o.ring_empty_ms;
+    guest_wait_store_ms += o.guest_wait_store_ms;
+    present_wait_ms += o.present_wait_ms;
   }
+  // guest_wait_ms that was not waiting for the recorder's stores (the game, the vblank).
+  double GuestWaitOtherMs() const { return std::max(0.0, guest_wait_ms - guest_wait_store_ms); }
 };
 
 // FH1 (#614): counters of other threads (pipeline creation threads, guest threads), taken at
@@ -647,28 +670,43 @@ class Summary {
         }
       }
     }
-    char text[1536];
+    // FH1 (#607, patch 1460): which thread the frames waited for (Frame's thread timers; all 0
+    // while they were off). The decoder's CPU time only with the split (0 without it).
+    char threads[192];
+    {
+      int used = std::snprintf(
+          threads, sizeof(threads),
+          "; waits a frame: ring empty %.1f ms, recorder's stores %.1f ms (in the game waits), "
+          "present steps %.1f ms",
+          sum_.ring_empty_ms / n, sum_.guest_wait_store_ms / n, sum_.present_wait_ms / n);
+      if (sum_.decoder_cpu_ms > 0 && used > 0 && size_t(used) < sizeof(threads)) {
+        std::snprintf(threads + used, sizeof(threads) - used,
+                      "; decoder %.1f ms CPU (%.2f us a draw)", sum_.decoder_cpu_ms / n,
+                      sum_.draws ? 1000.0 * sum_.decoder_cpu_ms / double(sum_.draws) : 0.0);
+      }
+    }
+    char text[1792];
     std::snprintf(
         text, sizeof(text),
         "GPU minute %u: %.1f fps (1%% low %.1f, worst %.0f ms); a frame: command processor %.1f "
         "ms CPU (%.2f us a draw), %.1f ms GPU waits, %.1f ms game waits, %.0f draws, %.2f MB "
         "uploads, %.1f "
-        "resolve readbacks, %.0f memory watch nodes checked (%.1f writes); a second: %.1f "
+        "resolve readbacks, %.0f memory watch nodes checked (%.1f writes)%s; a second: %.1f "
         "textures new, %.1f loaded, %.1f evicted, %.1f pipelines new; now: textures %lld (%.0f "
         "MB), render targets %u (%.0f MB), shaders %lld, pipelines %lld, framebuffers %lld, "
         "memory watches %lld (%lld nodes), readback buffers %u (%.0f MB, %u keys), guest memory "
         "%.0f MB virtual + %.0f MB physical%s%s%s",
         ++lines_, double(frames_) / seconds, low1_fps, worst_ms, sum_.cpu_ms / n,
-        sum_.draws ? 1000.0 * sum_.cpu_ms / double(sum_.draws) : 0.0, sum_.gpu_wait_ms / n, sum_.guest_wait_ms / n, double(sum_.draws) / n,
-        Mb(sum_.upload_bytes) / n, double(sum_.readbacks) / n, double(visited) / n,
-        double(fires) / n, double(sum_.textures_created) / seconds,
-        double(sum_.texture_loads) / seconds, double(sum_.textures_evicted) / seconds,
-        double(sum_.pipelines) / seconds, (long long)s.textures, Mb(s.texture_bytes),
-        s.render_targets, Mb(s.render_target_bytes), (long long)s.shaders,
-        (long long)s.pipelines, (long long)s.framebuffers, (long long)s.watch_ranges,
-        (long long)s.watch_nodes, s.readback_buffers, Mb(s.readback_buffer_bytes),
-        s.readback_keys, Mb(s.guest_virtual_bytes), Mb(s.guest_physical_bytes), memory, process,
-        sensors);
+        sum_.draws ? 1000.0 * sum_.cpu_ms / double(sum_.draws) : 0.0, sum_.gpu_wait_ms / n,
+        sum_.guest_wait_ms / n, double(sum_.draws) / n, Mb(sum_.upload_bytes) / n,
+        double(sum_.readbacks) / n, double(visited) / n, double(fires) / n, threads,
+        double(sum_.textures_created) / seconds, double(sum_.texture_loads) / seconds,
+        double(sum_.textures_evicted) / seconds, double(sum_.pipelines) / seconds,
+        (long long)s.textures, Mb(s.texture_bytes), s.render_targets, Mb(s.render_target_bytes),
+        (long long)s.shaders, (long long)s.pipelines, (long long)s.framebuffers,
+        (long long)s.watch_ranges, (long long)s.watch_nodes, s.readback_buffers,
+        Mb(s.readback_buffer_bytes), s.readback_keys, Mb(s.guest_virtual_bytes),
+        Mb(s.guest_physical_bytes), memory, process, sensors);
     window_start_ = now_seconds;
     frames_ = 0;
     sum_ = Frame();

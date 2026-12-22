@@ -31,15 +31,18 @@ COLUMNS = (
     "readback_ms,readback_wait_ms,readbacks_skipped,cpu_per_frame,readbacks_deferred,"
     "bg_pipelines,bg_pipeline_ms,bg_pipeline_max_ms,cpu_write_faults,cpu_write_fault_ms,"
     "held,skipped_draws,queued_ahead,readback_buffers_created,readback_buffers_freed,"
-    "readback_free_ms,cpu_invalidations,cpu_invalidation_ms"
+    "readback_free_ms,cpu_invalidations,cpu_invalidation_ms,"
+    # 1460 (FH1 #607): the thread timers, after every older column.
+    "decoder_cpu_ms,ring_empty_ms,guest_wait_store_ms,guest_wait_other_ms,present_wait_ms"
 )
 
 # Vulkan's row before 1430 (its fprintf in VulkanCommandProcessor's frame end): the shared writer
-# must print exactly this.
+# must print exactly this, then 1460's five columns.
 ROW_FORMAT = (
     "%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%u,%u,%llu,%.3f,%u,%llu,%.3f,%u,%llu,%llu,%.3f,%u,"
     "%.3f,%u,%.3f,%u,%llu,%.3f,%u,%.1f,%.1f,%u,%u,%llu,%.3f,%.3f,%u,%d,%u,"
     "%u,%.3f,%.3f,%u,%.3f,%u,%u,%u,%u,%u,%.3f,%u,%.3f"
+    ",%.3f,%.3f,%.3f,%.3f,%.3f"
 )
 ROW_ARGUMENTS = (
     "std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),"
@@ -56,7 +59,9 @@ ROW_ARGUMENTS = (
     "frame.readbacks_deferred,frame.bg_pipelines,frame.bg_pipeline_ms,frame.bg_pipeline_max_ms,"
     "frame.cpu_write_faults,frame.cpu_write_fault_ms,frame.held,frame.skipped_draws,"
     "frame.queued_ahead,frame.readback_buffers_created,frame.readback_buffers_freed,"
-    "frame.readback_free_ms,frame.cpu_invalidations,frame.cpu_invalidation_ms"
+    "frame.readback_free_ms,frame.cpu_invalidations,frame.cpu_invalidation_ms,"
+    "frame.decoder_cpu_ms,frame.ring_empty_ms,frame.guest_wait_store_ms,frame.GuestWaitOtherMs(),"
+    "frame.present_wait_ms"
 )
 
 
@@ -247,3 +252,55 @@ def test_first_frame_drains_the_other_threads_counters():
         first = block_after(frame_end, "if (!state.started) {")
         in_order(first, "fh1_frame_cost::GetBackground().Take(frame);",
                  "frame = fh1_frame_cost::Frame();", "return;")
+
+
+def test_row_has_one_value_per_column():
+    assert len(COLUMNS.split(",")) == len(ROW_FORMAT.split(",")) == 53
+
+
+def test_thread_timers_gate():
+    # 1460 (FH1 #607): the thread timers run only while a frame's numbers go somewhere. Vulkan sets
+    # the gate at every frame end (the CSV, or the minute line's info level), Direct3D 12 where it
+    # opens the file; nothing else sets it.
+    sets = [path for path in all_sources()
+            if re.search(r"ThreadTimersOn\(\)\s*\.store\(", read(path))]
+    assert sorted(sets) == sorted([VULKAN, D3D12]), sets
+    frame_end = function_body(read(VULKAN), "void Fh1EndFrameCost(")
+    in_order(frame_end, "fh1_frame_cost::ThreadTimersOn().store(state.csv || "
+             "fh1_frame_cost::MinuteLineLogged(),", "if (!state.started) {")
+    d3d12_end = function_body(read(D3D12), "void Fh1D3D12EndFrameCost(")
+    in_order(d3d12_end, "fh1_frame_cost::OpenCsv(\"Direct3D 12\")",
+             "fh1_frame_cost::ThreadTimersOn().store(state.csv != nullptr,", "if (!state.csv) {")
+    minute = function_body(read(SHARED), "bool MinuteLineLogged(")
+    assert squash("should_log(spdlog::level::info)") in squash(minute)
+
+
+def test_thread_timers_read_clocks_only_when_on():
+    common = read(COMMON)
+    # The stall loop: a pair of clock reads per stall, with the gate.
+    worker = function_body(common, "void CommandProcessor::WorkerThreadMain(")
+    in_order(worker, "const bool fh1_timed = fh1_frame_cost::ThreadTimersOn().load(",
+             "fh1_timed ? std::chrono::steady_clock::now() :", "do {", "} while (",
+             "if (fh1_timed) {", "Fh1AddRingEmpty(std::chrono::steady_clock::now() - fh1_empty_start);",
+             "ReturnFromWait();")
+    # The waits: the store part's clock reads only with the gate.
+    wait = function_body(common, "bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(")
+    in_order(wait, "const bool fh1_timed = record_split_ && is_memory &&",
+             "fh1_frame_cost::ThreadTimersOn().load(",
+             "if (fh1_timed && store_mark == std::chrono::steady_clock::time_point{}) {",
+             "if (!RecordWaitStore(", "RecordWaitProgress();", "store_mark = {};",
+             "} else if (fh1_timed) {", "store_ns +=", "record_guest_wait_store_ns_.fetch_add(")
+    # The swap hands the decoder's numbers to the recorder's frame, with the game waits.
+    swap = function_body(common, "bool CommandProcessor::ExecutePacketType3_XE_SWAP(")
+    in_order(swap, "if (fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {",
+             "Fh1DecoderCpuAtSwap();", "RecordCall([this,",
+             "record_guest_wait_ns_.exchange(0,",
+             "if (fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {",
+             "record_guest_wait_store_ns_.exchange(0,", "record_ring_empty_ns_.exchange(0,",
+             "record_decoder_cpu_ns_.exchange(0,", "IssueSwap(")
+    # Vulkan's present wait: timed only past the fast path, with the gate.
+    await_steps = function_body(read(VULKAN), "void VulkanCommandProcessor::AwaitPresentSteps(")
+    in_order(await_steps, "== present_steps_queued_) {", "return;",
+             "fh1_frame_cost::GatedTimer cost_timer(",
+             "fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed),",
+             "fh1_frame_cost::Current().present_wait_ms);", "submission_thread_done_cond_.wait(")
