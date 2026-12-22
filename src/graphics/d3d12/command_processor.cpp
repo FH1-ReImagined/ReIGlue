@@ -10,6 +10,7 @@
  */
 
 #include "../vulkan/fh1_submission_watch.h"
+#include "fh1_readback_lifetime.h"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -3216,6 +3217,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     deferred_command_list_.D3DCopyBufferRegion(rb.buffers[write_index], 0, shared_memory_buffer,
                                                written_address, written_length);
   }
+  // 1390 (FH1 #1093): the submission with the copy, for EvictOldReadbackBuffers.
+  rb.submission_written[write_index] = submission_current_;
 
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode != ReadbackResolveMode::kFull &&
@@ -3367,6 +3370,13 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
   }
   REXGPU_ERROR("D3D12 device removed: HRESULT 0x{:08X} - {}", static_cast<unsigned>(reason),
                reason_str);
+  // 1390 (FH1 #1093): whether the readback maps ever passed their cap, which evicts in-flight keys.
+  REXGPU_ERROR(
+      "Readback maps: resolve {} keys now, at most {}; memory export {} now, at most {} (cap {}); "
+      "{} buffer(s) evicted with a copy in flight, released when it was done",
+      readback_buffers_.size(), readback_buffers_high_water_, memexport_readback_buffers_.size(),
+      memexport_readback_buffers_high_water_, kMaxReadbackBuffers,
+      readback_buffers_evicted_in_flight_);
 
   Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
   if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
@@ -4975,6 +4985,15 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
   if (buffer_map.empty()) {
     return;
   }
+  // 1390 (FH1 #1093): keys only come between two frame openings, so this sees each map's most.
+  const bool resolve_map = &buffer_map == &readback_buffers_;
+  if (fh1_readback_lifetime::RaiseHighWater(
+          resolve_map ? readback_buffers_high_water_ : memexport_readback_buffers_high_water_,
+          buffer_map.size(), kMaxReadbackBuffers)) {
+    REXGPU_WARN("D3D12: the {} readback map holds {} keys, over its {}: the extra ones are evicted "
+                "whatever their age",
+                resolve_map ? "resolve" : "memory export", buffer_map.size(), kMaxReadbackBuffers);
+  }
   const uint64_t eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
                                             ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
                                             : 0;
@@ -4991,7 +5010,16 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
         if (readback.mapped_data[i]) {
           readback.buffers[i]->Unmap(0, nullptr);
         }
-        readback.buffers[i]->Release();
+        // 1390 (FH1 #1093): past kMaxReadbackBuffers keys a buffer goes whatever its age, and
+        // its copy may still be in flight: released when that submission is done.
+        const uint64_t release_after = fh1_readback_lifetime::ReleaseAfterSubmission(
+            readback.submission_written[i], submission_completed_);
+        if (release_after) {
+          ++readback_buffers_evicted_in_flight_;
+          resources_for_deletion_.emplace_back(release_after, readback.buffers[i]);
+        } else {
+          readback.buffers[i]->Release();
+        }
       }
       readback.buffers[i] = nullptr;
       readback.mapped_data[i] = nullptr;

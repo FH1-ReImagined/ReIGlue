@@ -1,0 +1,52 @@
+// FH1 (#1093, patch 1390): when a Direct3D 12 readback buffer that leaves its map may be
+// released (src/graphics/d3d12/fh1_readback_lifetime.h, header only, no GPU).
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "fh1_readback_lifetime.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+
+namespace t = rex::graphics::d3d12::fh1_readback_lifetime;
+
+int main() {
+  // Never written (a slot made, its resolve gone before the copy): released now.
+  static_assert(t::ReleaseAfterSubmission(0, 0) == 0);
+  assert(t::ReleaseAfterSubmission(0, 0) == 0);
+  assert(t::ReleaseAfterSubmission(0, 41) == 0);
+
+  // Written by a finished submission (an age eviction, 60 frames after the last copy): released
+  // now, as before.
+  assert(t::ReleaseAfterSubmission(40, 41) == 0);
+  // The newest finished one too: completed means done, not "about to".
+  assert(t::ReleaseAfterSubmission(41, 41) == 0);
+
+  // Written by a submitted one the GPU has not finished: kept until it is done.
+  assert(t::ReleaseAfterSubmission(42, 41) == 42);
+  assert(t::ReleaseAfterSubmission(45, 41) == 45);
+  // Written in the open submission (recorded, not handed to the queue yet; its index is past
+  // every finished one): kept until that one is done.
+  assert(t::ReleaseAfterSubmission(46, 41) == 46);
+  // Nothing finished yet (the first frames).
+  assert(t::ReleaseAfterSubmission(1, 0) == 1);
+
+  // The high-water mark: the most keys, never lowered.
+  size_t high = 0;
+  assert(!t::RaiseHighWater(high, 70, 256) && high == 70);
+  assert(!t::RaiseHighWater(high, 40, 256) && high == 70);
+  // At the cap is not past it.
+  assert(!t::RaiseHighWater(high, 256, 256) && high == 256);
+  // Past it: true once (the log line), not again while it stays past or comes back.
+  assert(t::RaiseHighWater(high, 257, 256) && high == 257);
+  assert(!t::RaiseHighWater(high, 300, 256) && high == 300);
+  assert(!t::RaiseHighWater(high, 100, 256) && high == 300);
+  assert(!t::RaiseHighWater(high, 260, 256) && high == 300);
+  // Straight from below to well past.
+  size_t high2 = 10;
+  assert(t::RaiseHighWater(high2, 1000, 256) && high2 == 1000);
+
+  std::printf("d3d12.readback_lifetime: ok\n");
+  return 0;
+}

@@ -646,6 +646,11 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint32_t readback_buffer_size_ = 0;
   std::unordered_map<uint64_t, ReadbackBuffer> readback_buffers_;
   std::unordered_map<uint64_t, ReadbackBuffer> memexport_readback_buffers_;
+  // 1390 (FH1 #1093): the most keys each map held when a frame opened, and the buffers evicted
+  // while a copy into them was still in flight (for the device-lost report).
+  size_t readback_buffers_high_water_ = 0;
+  size_t memexport_readback_buffers_high_water_ = 0;
+  uint64_t readback_buffers_evicted_in_flight_ = 0;
 
   static constexpr uint32_t kMaxOcclusionQueries = 8192;
   Microsoft::WRL::ComPtr<ID3D12QueryHeap> occlusion_query_heap_;
