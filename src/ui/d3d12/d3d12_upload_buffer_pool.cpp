@@ -72,6 +72,17 @@ uint8_t* D3D12UploadBufferPool::RequestPartial(uint64_t submission_index, size_t
   return reinterpret_cast<uint8_t*>(page->mapping_) + offset;
 }
 
+std::vector<D3D12_GPU_VIRTUAL_ADDRESS> D3D12UploadBufferPool::GetPageGpuAddresses() const {
+  std::vector<D3D12_GPU_VIRTUAL_ADDRESS> addresses;
+  for (const Page* list :
+       {static_cast<const Page*>(writable_first_), static_cast<const Page*>(submitted_first_)}) {
+    for (const Page* page = list; page; page = page->next_) {
+      addresses.push_back(static_cast<const D3D12Page*>(page)->gpu_address_);
+    }
+  }
+  return addresses;
+}
+
 GraphicsUploadBufferPool::Page* D3D12UploadBufferPool::CreatePageImplementation() {
   D3D12_RESOURCE_DESC buffer_desc;
   util::FillBufferResourceDesc(buffer_desc, page_size_, D3D12_RESOURCE_FLAG_NONE);
