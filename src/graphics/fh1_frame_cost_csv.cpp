@@ -99,11 +99,6 @@ void WriteCsvRow(std::FILE* csv, const Frame& frame, double t, uint64_t render_t
       frame.guest_wait_store_ms, frame.GuestWaitOtherMs(), frame.present_wait_ms);
 }
 
-bool MinuteLineLogged() {
-  const auto* logger = rex::GetLoggerRaw(rex::log::gpu());
-  return logger && logger->should_log(spdlog::level::info);
-}
-
 void EndCsvRow(std::FILE* csv, std::chrono::steady_clock::time_point now) {
   // One file at a time (one command processor), on the command processor thread.
   static std::chrono::steady_clock::time_point last_flush;

@@ -193,6 +193,16 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
 
 }  // namespace
 
+// FH1 (#607, patch 1460): the decoder's numbers and CPU clock (decoder thread only).
+struct CommandProcessor::Fh1DecoderTimers {
+  fh1_frame_cost::DecoderTimes times;  // since the last swap the decoder decoded
+#if REX_PLATFORM_WIN32
+  fh1_frame_cost::DecoderSwapClock clock{fh1_frame_cost::CpuClock::Precise::kChecked};
+#else
+  fh1_frame_cost::DecoderSwapClock clock{fh1_frame_cost::CpuClock::Precise::kDirect};
+#endif
+};
+
 CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
                                    system::KernelState* kernel_state)
     : memory_(graphics_system->memory()),
@@ -418,33 +428,12 @@ void CommandProcessor::WorkerThreadMain() {
 }
 
 void CommandProcessor::Fh1AddRingEmpty(std::chrono::steady_clock::duration empty) {
+  const double ms = std::chrono::duration<double, std::milli>(empty).count();
   if (record_split_) {
-    record_ring_empty_ns_.fetch_add(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(empty).count(),
-        std::memory_order_relaxed);
+    fh1_decoder_timers_->times.ring_empty_ms += ms;
   } else {
-    fh1_frame_cost::Current().ring_empty_ms +=
-        std::chrono::duration<double, std::milli>(empty).count();
+    fh1_frame_cost::Current().ring_empty_ms += ms;
   }
-}
-
-void CommandProcessor::Fh1DecoderCpuAtSwap() {
-  // The decoder thread only (one command processor). The same clocks as the frame's cpu_ms
-  // (fh1_frame_cost.h CpuClock): on Windows the thread cycles only once checked against
-  // GetThreadTimes, the coarse clock's steps before that. The first swap after the timers were
-  // off only takes the clocks' readings.
-#if REX_PLATFORM_WIN32
-  static fh1_frame_cost::CpuClock clock{fh1_frame_cost::CpuClock::Precise::kChecked};
-#else
-  static fh1_frame_cost::CpuClock clock{fh1_frame_cost::CpuClock::Precise::kDirect};
-#endif
-  static uint32_t last_timed_swap = UINT32_MAX;  // counter_ at the last timed swap
-  fh1_frame_cost::Frame frame;
-  clock.EndFrame(fh1_frame_cost::ThreadCpuPreciseMs(), fh1_frame_cost::ThreadCpuCoarseMs(), frame);
-  if (uint32_t(last_timed_swap + 1) == counter_) {
-    record_decoder_cpu_ns_.fetch_add(int64_t(frame.cpu_ms * 1e6), std::memory_order_relaxed);
-  }
-  last_timed_swap = counter_;
 }
 
 // FH1 (#474): the decode/record split. The idea, its ordering rules and the shadow register
@@ -478,6 +467,9 @@ void CommandProcessor::StartRecordThread() {
   std::memcpy(decode_register_file_->values, register_file_->values,
               sizeof(decode_register_file_->values));
   record_batch_ = std::make_unique<RecordBatch>();
+  if (!fh1_decoder_timers_) {
+    fh1_decoder_timers_ = std::make_unique<Fh1DecoderTimers>();  // FH1 (#607, 1460)
+  }
   record_elide_ = REXCVAR_GET(gpu_split_elide_unchanged_registers);
   record_stop_ = false;
   record_published_ = 0;
@@ -2334,26 +2326,39 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     // #474: the swap on the recorder, after the frame's draws, with its tag; the time the
     // decoder waited for the game in this frame goes into the frame's cost there. The frame
     // trace and the stereo replay are off while split.
-    // FH1 (#607, patch 1460): the decoder's thread timers go to the frame the same way.
+    // FH1 (#607, patch 1460): the decoder's numbers since its previous swap, by value: its CPU
+    // time (only while the thread timers run; the clock is told about every swap), its game
+    // waits and their store part together, the time with the ring empty.
+    Fh1DecoderTimers& fh1_dec = *fh1_decoder_timers_;
     if (fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {
-      Fh1DecoderCpuAtSwap();
-    }
-    RecordCall([this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag]() {
-      fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
-      cost.guest_wait_ms +=
-          double(record_guest_wait_ns_.exchange(0, std::memory_order_relaxed)) / 1e6;
-      if (fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {
-        cost.guest_wait_store_ms +=
-            double(record_guest_wait_store_ns_.exchange(0, std::memory_order_relaxed)) / 1e6;
-        cost.ring_empty_ms +=
-            double(record_ring_empty_ns_.exchange(0, std::memory_order_relaxed)) / 1e6;
-        cost.decoder_cpu_ms +=
-            double(record_decoder_cpu_ns_.exchange(0, std::memory_order_relaxed)) / 1e6;
+      const auto check = fh1_dec.clock.check().state();
+      fh1_dec.times.cpu_ms += fh1_dec.clock.Timed(fh1_frame_cost::ThreadCpuPreciseMs(),
+                                                  fh1_frame_cost::ThreadCpuCoarseMs());
+      if (fh1_dec.clock.check().state() != check) {
+        // Windows (#400): as the recorder's line in the frame end, for the decoder's clock.
+        if (fh1_dec.clock.check().state() == fh1_frame_cost::CpuTimeCheck::State::kAgrees) {
+          REXGPU_INFO(
+              "GPU decoder: CPU time from thread cycles is {:.0f}% of GetThreadTimes'; "
+              "timed per frame",
+              100.0 * fh1_dec.clock.check().ratio());
+        } else {
+          REXGPU_WARN(
+              "GPU decoder: CPU time from thread cycles is {:.0f}% of GetThreadTimes'; "
+              "not timed per frame from now on",
+              100.0 * fh1_dec.clock.check().ratio());
+        }
       }
-      rexui_SetNextGuestOutputTag(frame_tag);
-      IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-      rexui_SetNextGuestOutputTag(0);
-    });
+    } else {
+      fh1_dec.clock.Untimed();
+    }
+    const fh1_frame_cost::DecoderTimes fh1_times = fh1_dec.times.Take();
+    RecordCall(
+        [this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag, fh1_times]() {
+          fh1_times.AddTo(fh1_frame_cost::Current());
+          rexui_SetNextGuestOutputTag(frame_tag);
+          IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+          rexui_SetNextGuestOutputTag(0);
+        });
     if (fh1_ledger_dec_) [[unlikely]]
       Fh1LedgerAfterSwap();  // FH1 (0670): the swap's own work, a label of its own
     PublishRecordBatch();
@@ -2546,14 +2551,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     Fh1LedgerDecoderWaited(wait_start);  // FH1 (0670): not the class's time
   if (wait_start != std::chrono::steady_clock::time_point{}) {
     if (record_split_) {
-      record_guest_wait_ns_.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                               wait_start)
-              .count(),
-          std::memory_order_relaxed);
-      if (store_ns) {
-        record_guest_wait_store_ns_.fetch_add(store_ns, std::memory_order_relaxed);
-      }
+      fh1_frame_cost::DecoderTimes& times = fh1_decoder_timers_->times;
+      times.guest_wait_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start)
+              .count();
+      times.guest_wait_store_ms += double(store_ns) / 1e6;
     } else {
       fh1_frame_cost::Current().guest_wait_ms +=
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start)

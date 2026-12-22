@@ -55,16 +55,14 @@ inline bool& D3D12CountersOn() {
 }
 
 // FH1 (#607, patch 1460): whether the thread timers run (Frame's decoder_cpu_ms, ring_empty_ms,
-// guest_wait_store_ms, present_wait_ms): only while a frame's numbers are written somewhere.
-// Vulkan sets it at every frame end: the CSV is written or the GPU log writes its info lines
-// (the minute line, MinuteLineLogged). Direct3D 12 sets it where it opens the CSV (it has no
-// minute line). Off: no clock reads for them, one relaxed load and a branch per stall, wait,
-// swap and present wait. Read on the decoder and the recorder, a frame late at most.
+// guest_wait_store_ms, present_wait_ms): only while the frame cost CSV is written. Vulkan sets
+// it at every frame end, Direct3D 12 where it opens the CSV. Off: no clock read for them; one
+// relaxed load and a branch per stall, memory wait (split), swap and present wait that blocks.
+// Read on the decoder and the recorder, a frame late at most.
 inline std::atomic<bool>& ThreadTimersOn() {
   static std::atomic<bool> on{false};
   return on;
 }
-bool MinuteLineLogged();
 
 // A Timer (fh1_frame_cost.h) that runs only when on is true: no clock reads otherwise.
 class GatedTimer {

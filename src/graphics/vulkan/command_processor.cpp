@@ -1235,10 +1235,10 @@ void Fh1EndFrameCost(uint64_t render_target_bytes, uint32_t render_target_count,
                      FillSnapshot&& fill_snapshot, const Fh1SceneSurface* scene_surface = nullptr) {
   FrameCostState& state = GetFrameCostState();
   fh1_frame_cost::Frame& frame = fh1_frame_cost::Current();
-  // FH1 (#607, patch 1460): the thread timers run while this frame end writes them somewhere:
-  // the CSV, or the minute line (logged when the GPU log writes its info lines).
-  fh1_frame_cost::ThreadTimersOn().store(state.csv || fh1_frame_cost::MinuteLineLogged(),
-                                         std::memory_order_relaxed);
+  // FH1 (#607, patch 1460): the thread timers run only while the CSV is written (and the
+  // frames they timed show them in the minute line too).
+  fh1_frame_cost::ThreadTimersOn().store(state.csv != nullptr, std::memory_order_relaxed);
+  frame.thread_timed = state.csv != nullptr;
   const auto now = std::chrono::steady_clock::now();
   const double precise_cpu_ms = fh1_frame_cost::ThreadCpuPreciseMs();
   const double coarse_cpu_ms = fh1_frame_cost::ThreadCpuCoarseMs();

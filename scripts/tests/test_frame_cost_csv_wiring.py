@@ -259,45 +259,85 @@ def test_row_has_one_value_per_column():
 
 
 def test_thread_timers_gate():
-    # 1460 (FH1 #607): the thread timers run only while a frame's numbers go somewhere. Vulkan sets
-    # the gate at every frame end (the CSV, or the minute line's info level), Direct3D 12 where it
-    # opens the file; nothing else sets it.
+    # 1460 (FH1 #607): the thread timers run only while the frame cost CSV is written. Vulkan sets
+    # the gate at every frame end, Direct3D 12 where it opens the file; nothing else sets it.
     sets = [path for path in all_sources()
             if re.search(r"ThreadTimersOn\(\)\s*\.store\(", read(path))]
     assert sorted(sets) == sorted([VULKAN, D3D12]), sets
     frame_end = function_body(read(VULKAN), "void Fh1EndFrameCost(")
-    in_order(frame_end, "fh1_frame_cost::ThreadTimersOn().store(state.csv || "
-             "fh1_frame_cost::MinuteLineLogged(),", "if (!state.started) {")
+    in_order(frame_end, "fh1_frame_cost::ThreadTimersOn().store(state.csv != nullptr,",
+             "frame.thread_timed = state.csv != nullptr;", "if (!state.started) {")
     d3d12_end = function_body(read(D3D12), "void Fh1D3D12EndFrameCost(")
     in_order(d3d12_end, "fh1_frame_cost::OpenCsv(\"Direct3D 12\")",
              "fh1_frame_cost::ThreadTimersOn().store(state.csv != nullptr,", "if (!state.csv) {")
-    minute = function_body(read(SHARED), "bool MinuteLineLogged(")
-    assert squash("should_log(spdlog::level::info)") in squash(minute)
+    # The log level plays no part any more.
+    assert "MinuteLineLogged" not in read(SHARED) + read(SHARED_HEADER) + read(VULKAN)
+
+
+CLOCK_CALL = re.compile(r"steady_clock::now\(\)|ThreadCpu(?:Precise|Coarse)Ms\(\)|GatedTimer")
+
+
+def enclosing_condition(text: str, position: int) -> str:
+    """What gates `position`: its own statement when that is a `?:`, else the condition of the
+    innermost `if (...)` / `else if (...)` whose block holds it ("" when none)."""
+    statement_start = max(text.rfind(c, 0, position) for c in ";{}") + 1
+    statement = text[statement_start:position]
+    if "?" in statement:
+        return statement
+    depth = 0
+    for index in range(position - 1, -1, -1):
+        char = text[index]
+        if char == "}":
+            depth += 1
+        elif char == "{":
+            if depth == 0:
+                head = text[text.rfind(";", 0, index) + 1:index]
+                match = re.search(r"\bif\s*\((.*)\)\s*$", head, re.S)
+                return match.group(1) if match else ""
+            depth -= 1
+    return ""
+
+
+def clock_reads_gated(body: str, gate: str, allowed_ungated: int = 0) -> None:
+    """Every clock read in `body` sits under a test of `gate` (an `if` or a `?:`), except the
+    first `allowed_ungated` ones (reads that were there before 1460)."""
+    ungated = []
+    for match in CLOCK_CALL.finditer(body):
+        if gate not in enclosing_condition(body, match.start()):
+            ungated.append(body[max(0, match.start() - 60):match.end()])
+    assert len(ungated) == allowed_ungated, ungated
 
 
 def test_thread_timers_read_clocks_only_when_on():
     common = read(COMMON)
-    # The stall loop: a pair of clock reads per stall, with the gate.
+    # The stall loop: its two clock reads only with the gate.
     worker = function_body(common, "void CommandProcessor::WorkerThreadMain(")
     in_order(worker, "const bool fh1_timed = fh1_frame_cost::ThreadTimersOn().load(",
              "fh1_timed ? std::chrono::steady_clock::now() :", "do {", "} while (",
              "if (fh1_timed) {", "Fh1AddRingEmpty(std::chrono::steady_clock::now() - fh1_empty_start);",
              "ReturnFromWait();")
-    # The waits: the store part's clock reads only with the gate.
+    clock_reads_gated(worker, "fh1_timed")
+    # The waits: the store part's reads only with the gate. The two reads from before 1460 (the
+    # wait's start at the first miss, its end) stay as they were, ungated.
     wait = function_body(common, "bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(")
     in_order(wait, "const bool fh1_timed = record_split_ && is_memory &&",
              "fh1_frame_cost::ThreadTimersOn().load(",
              "if (fh1_timed && store_mark == std::chrono::steady_clock::time_point{}) {",
              "if (!RecordWaitStore(", "RecordWaitProgress();", "store_mark = {};",
-             "} else if (fh1_timed) {", "store_ns +=", "record_guest_wait_store_ns_.fetch_add(")
-    # The swap hands the decoder's numbers to the recorder's frame, with the game waits.
+             "} else if (fh1_timed) {", "store_ns +=",
+             "times.guest_wait_store_ms += double(store_ns) / 1e6;")
+    reads = [m.start() for m in CLOCK_CALL.finditer(wait)]
+    new_reads = [r for r in reads if "fh1_timed" in enclosing_condition(wait, r)]
+    assert len(new_reads) == 2 and len(reads) == 5, (len(new_reads), len(reads))
+    # The swap: the decoder's CPU clock only with the gate (told about untimed swaps too), and
+    # one hand-off by value of all the decoder's numbers.
     swap = function_body(common, "bool CommandProcessor::ExecutePacketType3_XE_SWAP(")
     in_order(swap, "if (fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {",
-             "Fh1DecoderCpuAtSwap();", "RecordCall([this,",
-             "record_guest_wait_ns_.exchange(0,",
-             "if (fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {",
-             "record_guest_wait_store_ns_.exchange(0,", "record_ring_empty_ns_.exchange(0,",
-             "record_decoder_cpu_ns_.exchange(0,", "IssueSwap(")
+             "fh1_dec.clock.Timed(fh1_frame_cost::ThreadCpuPreciseMs(),", "} else {",
+             "fh1_dec.clock.Untimed();", "fh1_dec.times.Take();", "RecordCall(",
+             "fh1_times]() {", "fh1_times.AddTo(fh1_frame_cost::Current());", "IssueSwap(")
+    clock_reads_gated(swap, "ThreadTimersOn")
+    assert "exchange(" not in swap
     # Vulkan's present wait: timed only past the fast path, with the gate.
     await_steps = function_body(read(VULKAN), "void VulkanCommandProcessor::AwaitPresentSteps(")
     in_order(await_steps, "== present_steps_queued_) {", "return;",

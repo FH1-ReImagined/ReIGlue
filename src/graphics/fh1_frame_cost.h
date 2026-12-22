@@ -104,6 +104,8 @@ struct Frame {
   double ring_empty_ms = 0;
   double guest_wait_store_ms = 0;
   double present_wait_ms = 0;
+  // The thread timers ran in this frame (the minute line shows their clause only then).
+  bool thread_timed = false;
 
   void Add(const Frame& o) {
     ms += o.ms;
@@ -157,6 +159,7 @@ struct Frame {
     ring_empty_ms += o.ring_empty_ms;
     guest_wait_store_ms += o.guest_wait_store_ms;
     present_wait_ms += o.present_wait_ms;
+    thread_timed = thread_timed || o.thread_timed;
   }
   // guest_wait_ms that was not waiting for the recorder's stores (the game, the vblank).
   double GuestWaitOtherMs() const { return std::max(0.0, guest_wait_ms - guest_wait_store_ms); }
@@ -323,6 +326,53 @@ class CpuClock {
   CpuTimeCheck check_;
   bool had_precise_ = false, had_coarse_ = false;  // the previous frame end's readings
   double last_precise_ms_ = 0, last_coarse_ms_ = 0;
+};
+
+// FH1 (#607, patch 1460): with the split, the decoder's numbers between two swaps it decodes.
+// The decoder keeps them in plain variables (its own thread) and hands them to the recorder's
+// frame by value, in the swap's recorded call: one hand-off, so a frame gets its game waits and
+// their store part together, and nothing is left over when the timers go off. guest_wait_ms is
+// kept always (as before 1460); the others only while the thread timers run.
+struct DecoderTimes {
+  double guest_wait_ms = 0;        // WAIT_REG_MEM, from the first miss
+  double guest_wait_store_ms = 0;  // of it, in RecordWaitStore
+  double ring_empty_ms = 0;        // the stall loop with the ring empty
+  double cpu_ms = 0;               // the decoder thread's CPU time (DecoderSwapClock)
+  // The numbers so far, and zero for the next swap.
+  DecoderTimes Take() {
+    const DecoderTimes taken = *this;
+    *this = DecoderTimes();
+    return taken;
+  }
+  void AddTo(Frame& frame) const {
+    frame.guest_wait_ms += guest_wait_ms;
+    frame.guest_wait_store_ms += guest_wait_store_ms;
+    frame.ring_empty_ms += ring_empty_ms;
+    frame.decoder_cpu_ms += cpu_ms;
+  }
+};
+
+// FH1 (#607, patch 1460): the decoder's CPU time between two swaps it decodes, from the frame's
+// clocks (CpuClock, the Windows check included). Told about every swap the decoder decodes:
+// Timed with the clocks' readings while the thread timers run, Untimed (no clock read) while
+// they are off. A step counts only between two timed swaps in a row: after untimed ones the
+// first timed swap only takes the readings.
+class DecoderSwapClock {
+ public:
+  explicit DecoderSwapClock(CpuClock::Precise precise) : clock_(precise) {}
+  void Untimed() { previous_timed_ = false; }
+  double Timed(double precise_ms, double coarse_ms) {
+    Frame frame;
+    clock_.EndFrame(precise_ms, coarse_ms, frame);
+    const bool counted = previous_timed_;
+    previous_timed_ = true;
+    return counted ? frame.cpu_ms : 0;
+  }
+  const CpuTimeCheck& check() const { return clock_.check(); }
+
+ private:
+  CpuClock clock_;
+  bool previous_timed_ = false;
 };
 
 // Adds the time of its scope to a counter (milliseconds).
@@ -670,10 +720,11 @@ class Summary {
         }
       }
     }
-    // FH1 (#607, patch 1460): which thread the frames waited for (Frame's thread timers; all 0
-    // while they were off). The decoder's CPU time only with the split (0 without it).
-    char threads[192];
-    {
+    // FH1 (#607, patch 1460): which thread the frames waited for (Frame's thread timers), only
+    // when they ran in this minute (so with the frame cost CSV): otherwise the line is as before.
+    // The decoder's CPU time only with the split (0 without it).
+    char threads[192] = "";
+    if (sum_.thread_timed) {
       int used = std::snprintf(
           threads, sizeof(threads),
           "; waits a frame: ring empty %.1f ms, recorder's stores %.1f ms (in the game waits), "
