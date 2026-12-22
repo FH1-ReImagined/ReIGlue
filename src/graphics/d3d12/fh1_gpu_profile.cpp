@@ -41,9 +41,8 @@ bool Fh1GpuProfile::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
   }
   ui::d3d12::util::SetObjectName(heap_, "FH1 GPU profile timestamps");
   ui::d3d12::util::SetObjectName(readback_, "FH1 GPU profile timestamp readback");
-  for (Slot& slot : slots_) {
-    slot.zones.resize(kQueriesPerSlot);
-    slot.tags.resize(kQueriesPerSlot);
+  for (Fh1GpuProfileSlot& slot : slots_) {
+    slot.Resize(kQueriesPerSlot);
   }
   StartReports(period_s, path);
   REXGPU_INFO(
@@ -60,7 +59,7 @@ void Fh1GpuProfile::Shutdown() {
   ui::d3d12::util::ReleaseAndNull(heap_);
   StopReports();
   current_ = nullptr;
-  for (Slot& slot : slots_) {
+  for (Fh1GpuProfileSlot& slot : slots_) {
     slot.pending = false;
   }
 }
@@ -70,16 +69,13 @@ void Fh1GpuProfile::BeginSubmission(DeferredCommandList& commands, uint64_t subm
   current_ = nullptr;
   if (!heap_) return;
   const uint32_t index = uint32_t(submission % kSlots);
-  Slot& slot = slots_[index];
+  Fh1GpuProfileSlot& slot = slots_[index];
   if (slot.pending) {
     // Its results were not read yet (more submissions in flight than slots): not measured.
-    ++skipped_;
+    NotMeasured(frame);
     return;
   }
-  slot.submission = submission;
-  slot.frame = frame;
-  slot.count = 0;
-  slot.full = false;
+  slot.Start(submission, frame);
   current_ = &slot;
   current_base_ = index * kQueriesPerSlot;
   // The first timestamp, in the zone (and with the tag) the previous submission ended in.
@@ -88,19 +84,17 @@ void Fh1GpuProfile::BeginSubmission(DeferredCommandList& commands, uint64_t subm
 
 void Fh1GpuProfile::EndSubmission(DeferredCommandList& commands) {
   if (!current_) return;
-  Slot& slot = *current_;
+  Fh1GpuProfileSlot& slot = *current_;
   const uint32_t base = current_base_;
   // From here on a mark writes no query; and none is pending (the zone change the next command
   // would have marked), so nothing comes between the last timestamp and the resolve.
   current_ = nullptr;
   commands.Fh1GpuZoneMarked(kOther);
   // The last timestamp (the query kept for it) ends the last zone; its own zone is not used. A
-  // full submission has none: the rest of it is not measured.
-  if (!slot.full) {
-    slot.zones[slot.count] = kOther;
-    slot.tags[slot.count] = 0;
-    commands.D3DEndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, base + slot.count);
-    ++slot.count;
+  // full submission has none: the rest of it is not measured (Fh1GpuProfileSlot).
+  uint32_t query;
+  if (slot.End(query)) {
+    commands.D3DEndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, base + query);
   }
   commands.D3DResolveQueryData(heap_, D3D12_QUERY_TYPE_TIMESTAMP, base, slot.count, readback_,
                                UINT64(base) * sizeof(uint64_t));
@@ -109,18 +103,16 @@ void Fh1GpuProfile::EndSubmission(DeferredCommandList& commands) {
 
 void Fh1GpuProfile::Mark(DeferredCommandList& commands, uint16_t zone) {
   commands.Fh1GpuZoneMarked(zone);
-  Slot* slot = current_;
-  if (!slot || slot->full) return;
-  // The last query of the slot is kept for the submission's end.
-  if (slot->count >= kQueriesPerSlot - 1) {
-    slot->full = true;
+  Fh1GpuProfileSlot* slot = current_;
+  if (!slot) return;
+  // The last query of the slot is kept for the submission's end (Fh1GpuProfileSlot).
+  uint32_t query;
+  bool became_full;
+  if (slot->Mark(zone, tag(), query, became_full)) {
+    commands.D3DEndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, current_base_ + query);
+  } else if (became_full) {
     ++overflowed_;
-    return;
   }
-  slot->zones[slot->count] = zone;
-  slot->tags[slot->count] = tag();
-  commands.D3DEndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, current_base_ + slot->count);
-  ++slot->count;
 }
 
 void Fh1GpuProfile::Completed(uint64_t completed) {
@@ -128,20 +120,20 @@ void Fh1GpuProfile::Completed(uint64_t completed) {
   BeginReading();
   while (true) {
     // In submission order, so that frames are counted once.
-    Slot* next = nullptr;
-    for (Slot& s : slots_) {
+    Fh1GpuProfileSlot* next = nullptr;
+    for (Fh1GpuProfileSlot& s : slots_) {
       if (s.pending && s.submission <= completed && (!next || s.submission < next->submission))
         next = &s;
     }
     if (!next) break;
-    Slot& slot = *next;
+    Fh1GpuProfileSlot& slot = *next;
     slot.pending = false;
     const size_t base = size_t(&slot - slots_) * kQueriesPerSlot;
     const D3D12_RANGE read_range = {base * sizeof(uint64_t),
                                     (base + slot.count) * sizeof(uint64_t)};
     void* mapping = nullptr;
     if (FAILED(readback_->Map(0, &read_range, &mapping)) || !mapping) {
-      ++skipped_;
+      NotMeasured(slot.frame);
       continue;
     }
     const uint64_t* ticks = reinterpret_cast<const uint64_t*>(mapping) + base;

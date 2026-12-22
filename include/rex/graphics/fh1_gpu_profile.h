@@ -133,9 +133,13 @@ class Fh1GpuProfileCore {
       std::fclose(file_);
   }
 
+  using Clock = std::chrono::steady_clock;
+
   // When the renderer can measure: a report every period_s (at least 1 s), also appended to the
-  // CSV at `path` when it is not empty (its header first). StopReports closes the CSV.
-  void StartReports(double period_s, const std::string& path);
+  // CSV at `path` when it is not empty (its header first). StopReports closes the CSV. `start`
+  // (the reports' t_s 0) and EndReading's `now` are parameters for tests/fh1_gpu_profile_test.cpp.
+  void StartReports(double period_s, const std::string& path,
+                    Clock::time_point start = Clock::now());
   void StopReports();
   double report_period_s() const { return period_s_; }
   bool csv_open() const { return file_ != nullptr; }
@@ -150,11 +154,13 @@ class Fh1GpuProfileCore {
   void AddSubmission(uint64_t frame, const uint64_t* ticks, const uint16_t* zones,
                      const uint32_t* tags, uint32_t count, uint64_t tick_mask,
                      double ms_per_tick);
-  void EndReading();
+  void EndReading(Clock::time_point now = Clock::now());
 
-  // The renderer's counts for the log line: submissions not measured, submissions whose
-  // timestamps ran out.
-  uint64_t skipped_ = 0;
+  // 1440: a submission of `frame` that is not measured (its slot not read yet, or its results not
+  // readable). The log line counts them and the frames they belong to: such a frame's other
+  // submissions still count, so its ms a frame is low by what was not measured.
+  void NotMeasured(uint64_t frame);
+  // Submissions whose timestamps ran out (Fh1GpuProfileSlot::Mark), once each.
   uint64_t overflowed_ = 0;
 
  private:
@@ -163,7 +169,7 @@ class Fh1GpuProfileCore {
     uint64_t intervals = 0;
   };
 
-  void Report();
+  void Report(Clock::time_point now);
   const char* LookupZoneName(uint16_t zone) const;
   void AddTagged(uint32_t tag, uint16_t kind, double ms);
 
@@ -174,6 +180,7 @@ class Fh1GpuProfileCore {
   std::vector<ZoneSum> sums_;
   double busy_ms_ = 0.0;
   uint64_t submissions_ = 0, frames_ = 0, last_frame_ = 0;
+  uint64_t skipped_ = 0, skipped_frames_ = 0, last_skipped_frame_ = ~uint64_t(0);
   uint32_t window_ = 0;
   std::unordered_map<uint64_t, uint16_t> draw_zones_;
   std::vector<std::string> draw_names_;
@@ -191,6 +198,89 @@ class Fh1GpuProfileCore {
     double ms;
   };
   std::vector<PendingTag> pending_tags_;
+};
+
+// 1440: one submission's timestamps, the same rule on both renderers (Vulkan's macOS pools keep
+// their own overflow zone). Query i starts the interval of zones[i] and tags[i]; the last query
+// of the slot is kept for the submission's end. A submission that reaches it takes no more marks
+// ("full", counted once) and gets no end timestamp: its intervals up to the last mark are kept,
+// the rest is not measured, and no interval spans several zones or passes.
+struct Fh1GpuProfileSlot {
+  uint64_t submission = 0;
+  uint64_t frame = 0;
+  uint32_t count = 0;
+  bool pending = false;  // ended, its results not read yet
+  bool full = false;
+  std::vector<uint16_t> zones;
+  std::vector<uint32_t> tags;
+
+  void Resize(uint32_t capacity) {
+    zones.resize(capacity);
+    tags.resize(capacity);
+  }
+  uint32_t capacity() const { return uint32_t(zones.size()); }
+  void Start(uint64_t submission_index, uint64_t frame_index) {
+    submission = submission_index;
+    frame = frame_index;
+    count = 0;
+    full = false;
+  }
+  // A mark: true and the query to write, or false when full (became_full the first time).
+  bool Mark(uint16_t zone, uint32_t tag, uint32_t& query, bool& became_full) {
+    became_full = false;
+    if (full)
+      return false;
+    if (count + 1 >= capacity()) {
+      full = true;
+      became_full = true;
+      return false;
+    }
+    zones[count] = zone;
+    tags[count] = tag;
+    query = count++;
+    return true;
+  }
+  // The end: true and the query to write (its own zone is not used), or false when full.
+  bool End(uint32_t& query) {
+    if (full || count >= capacity())
+      return false;
+    zones[count] = 0;
+    tags[count] = 0;
+    query = count++;
+    return true;
+  }
+};
+
+// 1440: the zone a command list records in and the one its last timestamp started, for both
+// renderers' command lists. `pending` is the command list's flag: the next command written gets a
+// timestamp first.
+class Fh1GpuZoneTracker {
+ public:
+  // Returns the previous zone. A zone left without commands of its own back to the marked one
+  // needs no timestamp.
+  uint16_t Set(uint16_t zone, bool profiling, bool& pending) {
+    const uint16_t previous = zone_;
+    zone_ = zone;
+    pending = profiling && zone != marked_;
+    return previous;
+  }
+  // A timestamp starting `zone` was written.
+  void Marked(uint16_t zone, bool& pending) {
+    marked_ = zone;
+    pending = false;
+  }
+  // The pass ledger's tag changed: the next command gets a timestamp even in the zone that was
+  // marked, whatever zone scopes open and close (without commands) before it. No zone is
+  // Fh1GpuProfileCore::kNoZone (AddZone, DrawZone and SurfaceDrawZone stop below it).
+  void Force(bool profiling, bool& pending) {
+    marked_ = Fh1GpuProfileCore::kNoZone;
+    pending = profiling;
+  }
+  uint16_t zone() const { return zone_; }
+
+ private:
+  uint16_t zone_ = 0;
+  uint16_t marked_ = 0;
 };
 
 // The zone of the commands recorded in a scope, for a renderer's command list (Vulkan's

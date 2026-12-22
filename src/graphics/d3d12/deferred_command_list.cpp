@@ -280,7 +280,7 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
 
 void DeferredCommandList::Fh1GpuZoneMark() {
   fh1_gpu_zone_pending_ = false;
-  fh1_gpu_profile_->Mark(*this, fh1_gpu_zone_);
+  fh1_gpu_profile_->Mark(*this, fh1_gpu_zones_.zone());
 }
 
 void* DeferredCommandList::WriteCommand(Command command, size_t arguments_size_bytes) {

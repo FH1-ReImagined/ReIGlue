@@ -15,10 +15,21 @@
 // submission's fence has passed (CheckSubmissionFence): no wait for the GPU.
 //
 // A submission whose slot was not read yet (more submissions in flight than slots) is not
-// measured (counted, "not measured" in the log). A submission that reaches kQueriesPerSlot - 1
-// marks takes no more: its intervals up to the last mark are kept, the rest of it is not measured
-// and no end timestamp is written, so no interval spans several zones or passes (counted, "full"
-// in the log), as on Vulkan.
+// measured: the log line counts them and the frames they belong to ("N not measured in M
+// frames"); those frames' other submissions still count, so their ms a frame is low. A submission
+// that reaches kQueriesPerSlot - 1 marks takes no more: its intervals up to the last mark are
+// kept, the rest of it is not measured and no end timestamp is written, so no interval spans
+// several zones or passes (counted once, "full" in the log), as on Vulkan (Fh1GpuProfileSlot).
+//
+// How many submissions are in flight: a frame has one submission per guest command buffer the
+// game kicks off (d3d12_submit_on_primary_buffer_end, on by default, ends one at each
+// OnPrimaryBufferEnd unless pipelines are still being created), one more every 1,000 draws on an
+// integrated GPU (d3d12_submission_draw_limit), one at each wait for the GPU (resolve and
+// memexport readbacks, occlusion query results), and the swap's. Opening frame N waits for frame
+// N - 3 to complete (kQueueFrames), so at most three frames' submissions are in flight, and a
+// wait for the GPU frees every slot up to the submission it waited for. 32 slots hold three
+// frames of up to 10 submissions each; how many guest command buffers a frame kicks off is the
+// game's, so the "submissions a frame" and "not measured" numbers of a run say whether it holds.
 
 #include <cstdint>
 #include <string>
@@ -56,28 +67,18 @@ class Fh1GpuProfile : public Fh1GpuProfileCore {
   // every period.
   void Completed(uint64_t completed);
 
-  // The same numbers as Vulkan's (rex/graphics/vulkan/fh1_gpu_profile.h), so that both renderers
+  // kQueriesPerSlot is Vulkan's (rex/graphics/vulkan/fh1_gpu_profile.h), so that both renderers
   // drop marks at the same count; kSlots is twice Vulkan's, as a Direct3D 12 frame may be split
-  // into more submissions (readbacks, the integrated GPUs' draw limit) with three frames queued.
+  // into more submissions (see above).
   static constexpr uint32_t kSlots = 32;
   static constexpr uint32_t kQueriesPerSlot = 8192;
 
  private:
-  struct Slot {
-    uint64_t submission = 0;
-    uint64_t frame = 0;
-    uint32_t count = 0;
-    bool pending = false;
-    bool full = false;
-    std::vector<uint16_t> zones;
-    std::vector<uint32_t> tags;
-  };
-
   ID3D12QueryHeap* heap_ = nullptr;
   ID3D12Resource* readback_ = nullptr;
   double ms_per_tick_ = 0.0;
-  Slot slots_[kSlots];
-  Slot* current_ = nullptr;  // the open submission's slot, null when not measured
+  Fh1GpuProfileSlot slots_[kSlots];
+  Fh1GpuProfileSlot* current_ = nullptr;  // the open submission's slot, null when not measured
   uint32_t current_base_ = 0;  // its first query
 };
 

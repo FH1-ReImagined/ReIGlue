@@ -60,7 +60,8 @@ const char* const kFixedNames[Fh1GpuProfileCore::kFixedCount] = {
 };
 }  // namespace
 
-void Fh1GpuProfileCore::StartReports(double period_s, const std::string& path) {
+void Fh1GpuProfileCore::StartReports(double period_s, const std::string& path,
+                                     Clock::time_point start) {
   period_s_ = std::max(period_s, 1.0);
   sums_.resize(kFirstDrawZone);
   if (!path.empty() && !file_) {
@@ -70,7 +71,7 @@ void Fh1GpuProfileCore::StartReports(double period_s, const std::string& path) {
       std::fputc('\n', file_);
     }
   }
-  start_ = window_start_ = std::chrono::steady_clock::now();
+  start_ = window_start_ = start;
 }
 
 void Fh1GpuProfileCore::StopReports() {
@@ -123,11 +124,18 @@ void Fh1GpuProfileCore::AddSubmission(uint64_t frame, const uint64_t* ticks,
   }
 }
 
-void Fh1GpuProfileCore::EndReading() {
-  const auto now = std::chrono::steady_clock::now();
+void Fh1GpuProfileCore::EndReading(Clock::time_point now) {
   if (std::chrono::duration<double>(now - window_start_).count() >= period_s_) {
-    Report();
+    Report(now);
     window_start_ = now;
+  }
+}
+
+void Fh1GpuProfileCore::NotMeasured(uint64_t frame) {
+  ++skipped_;
+  if (frame != last_skipped_frame_) {
+    last_skipped_frame_ = frame;
+    ++skipped_frames_;
   }
 }
 
@@ -138,7 +146,7 @@ const char* Fh1GpuProfileCore::LookupZoneName(uint16_t zone) const {
   return "?";
 }
 
-void Fh1GpuProfileCore::Report() {
+void Fh1GpuProfileCore::Report(Clock::time_point now) {
   if (frames_) {
     const double frames = double(frames_);
     std::vector<uint16_t> order;
@@ -166,11 +174,12 @@ void Fh1GpuProfileCore::Report() {
     }
     REXGPU_INFO(
         "FH1 GPU profile: {} frames, {:.2f} ms a frame in the command processor's submissions "
-        "({:.1f} submissions a frame, {} not measured, {} full): {}",
-        frames_, busy_ms_ / frames, double(submissions_) / frames, skipped_, overflowed_, kinds);
+        "({:.1f} submissions a frame, {} not measured in {} frames, {} full): {}",
+        frames_, busy_ms_ / frames, double(submissions_) / frames, skipped_, skipped_frames_,
+        overflowed_, kinds);
     REXGPU_INFO("FH1 GPU profile: costliest render passes, ms a frame (intervals): {}", top);
     if (file_) {
-      const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
+      const double t = std::chrono::duration<double>(now - start_).count();
       for (uint16_t z : order) {
         std::string name = LookupZoneName(z);
         std::replace(name.begin(), name.end(), ',', ' ');
@@ -208,7 +217,8 @@ void Fh1GpuProfileCore::Report() {
   ++window_;
   for (ZoneSum& sum : sums_) sum = ZoneSum();
   busy_ms_ = 0.0;
-  submissions_ = skipped_ = overflowed_ = frames_ = 0;
+  submissions_ = skipped_ = skipped_frames_ = overflowed_ = frames_ = 0;
+  last_skipped_frame_ = ~uint64_t(0);
 }
 
 uint16_t Fh1GpuProfileCore::AddZone(uint64_t key, std::string name) {

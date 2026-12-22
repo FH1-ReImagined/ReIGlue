@@ -117,7 +117,7 @@ def test_csv_header_and_rows_are_written_by_the_shared_part_only():
     start_reports = function_body(shared, "void Fh1GpuProfileCore::StartReports")
     in_order(start_reports, 'std::fopen(path.c_str(), "a")', "std::fputs(fh1_gpu_profile::kCsvColumns",
              "std::fputc('\\n', file_)")
-    report = function_body(shared, "void Fh1GpuProfileCore::Report()")
+    report = function_body(shared, "void Fh1GpuProfileCore::Report(Clock::time_point now)")
     # The zone rows, then the pass rows "pass|<label>|<class>|<layer>|<kind>".
     assert squash(report).count(squash(ROW_FORMAT)) == 2
     in_order(report, "LookupZoneName(z)", ROW_FORMAT, '"pass|" + name_of_key_(key) + "|" + kind_name',
@@ -176,10 +176,19 @@ def test_vulkan_zone_names_are_the_shared_ones():
 
 def test_d3d12_command_list_marks_zones_before_commands_and_only_with_a_profile():
     header = read(D3D12_LIST_HEADER)
-    set_zone = function_body(header, "uint16_t SetFh1GpuZone(uint16_t zone)")
-    assert squash("fh1_gpu_zone_pending_ = fh1_gpu_profile_ != nullptr &&") in squash(set_zone)
-    force = squash(function_body(header, "void Fh1ForceGpuZoneMark()"))
-    assert force == "fh1_gpu_zone_pending_=fh1_gpu_profile_!=nullptr;"
+    # Both command lists keep their zones in the shared tracker: a forced mark (the pass ledger's
+    # tag) survives zone scopes without commands (1440; tests/fh1_gpu_profile_test.cpp runs it).
+    for path in (D3D12_LIST_HEADER, VULKAN_COMMANDS):
+        text = read(path)
+        assert "Fh1GpuZoneTracker fh1_gpu_zones_;" in text, path
+        set_zone = squash(function_body(text, "uint16_t SetFh1GpuZone(uint16_t zone)"))
+        assert set_zone.startswith("returnfh1_gpu_zones_.Set(zone,fh1_gpu_profile_!=nullptr,"), path
+        force = squash(function_body(text, "void Fh1ForceGpuZoneMark()"))
+        assert force.startswith("fh1_gpu_zones_.Force(fh1_gpu_profile_!=nullptr,"), path
+        assert "fh1_gpu_zone_marked_" not in text, path
+    shared_header = read(SHARED_HEADER)
+    force = function_body(shared_header, "void Force(bool profiling, bool& pending)")
+    in_order(force, "marked_ = Fh1GpuProfileCore::kNoZone;", "pending = profiling;")
     assert "using Fh1GpuZoneScope = Fh1GpuZoneScopeOf<DeferredCommandList>;" in header
     source = read(D3D12_LIST)
     write = function_body(source, "void* DeferredCommandList::WriteCommand")
@@ -187,7 +196,7 @@ def test_d3d12_command_list_marks_zones_before_commands_and_only_with_a_profile(
     in_order(write, "if (fh1_gpu_zone_pending_) [[unlikely]] {", "Fh1GpuZoneMark();", "}",
              "command_stream_.resize(")
     mark = function_body(source, "void DeferredCommandList::Fh1GpuZoneMark()")
-    in_order(mark, "fh1_gpu_zone_pending_ = false;", "fh1_gpu_profile_->Mark(*this, fh1_gpu_zone_);")
+    in_order(mark, "fh1_gpu_zone_pending_ = false;", "fh1_gpu_profile_->Mark(*this, fh1_gpu_zones_.zone());")
     # The scope does nothing without a profile.
     shared_header = read(SHARED_HEADER)
     in_order(shared_header, "class Fh1GpuZoneScopeOf {",
@@ -204,15 +213,15 @@ def test_d3d12_profile_queries_resolve_and_read_without_waiting():
              "device->CreateQueryHeap(", "kHeapPropertiesReadback",
              "D3D12_RESOURCE_STATE_COPY_DEST")
     begin = function_body(text, "void Fh1GpuProfile::BeginSubmission")
-    in_order(begin, "if (slot.pending) {", "++skipped_;", "return;",
+    in_order(begin, "if (slot.pending) {", "NotMeasured(frame);", "return;", "slot.Start(submission, frame);",
              "current_base_ = index * kQueriesPerSlot;", "Mark(commands, commands.fh1_gpu_zone());")
     mark = function_body(text, "void Fh1GpuProfile::Mark")
-    in_order(mark, "commands.Fh1GpuZoneMarked(zone);", "if (slot->count >= kQueriesPerSlot - 1) {",
-             "slot->full = true;", "++overflowed_;", "return;", "slot->tags[slot->count] = tag();",
-             "commands.D3DEndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, current_base_ + slot->count);")
+    in_order(mark, "commands.Fh1GpuZoneMarked(zone);", "if (slot->Mark(zone, tag(), query, became_full)) {",
+             "commands.D3DEndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, current_base_ + query);",
+             "} else if (became_full) {", "++overflowed_;")
     end = function_body(text, "void Fh1GpuProfile::EndSubmission")
-    in_order(end, "current_ = nullptr;", "commands.Fh1GpuZoneMarked(kOther);", "if (!slot.full) {",
-             "commands.D3DEndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, base + slot.count);",
+    in_order(end, "current_ = nullptr;", "commands.Fh1GpuZoneMarked(kOther);", "if (slot.End(query)) {",
+             "commands.D3DEndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, base + query);",
              "commands.D3DResolveQueryData(heap_, D3D12_QUERY_TYPE_TIMESTAMP, base, slot.count,",
              "slot.pending = slot.count >= 2;")
     completed = function_body(text, "void Fh1GpuProfile::Completed(uint64_t completed)")
@@ -253,10 +262,11 @@ def test_d3d12_command_processor_wiring():
              "if (submission_completed_ <= submission_completed_before) {",
              "fh1_d3d12_gpu_profile.Completed(submission_completed_);")
     draw = function_body(text, "bool D3D12CommandProcessor::IssueDraw(")
-    in_order(draw, "Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kTransfer);",
-             "render_target_cache_->Update(", "if (deferred_command_list_.fh1_gpu_profiling()) {",
+    # The draw's zone is set before Update; the transfers are timed inside it (1440).
+    in_order(draw, "if (deferred_command_list_.fh1_gpu_profiling()) {",
              "deferred_command_list_.SetFh1GpuZone(", "Fh1D3D12DrawGpuZone(regs,",
-             "pipeline_cache_->ConfigurePipeline(")
+             "render_target_cache_->Update(", "pipeline_cache_->ConfigurePipeline(")
+    assert "Fh1GpuProfile::kTransfer" not in draw
     swap = function_body(text, "void D3D12CommandProcessor::IssueSwap")
     in_order(swap, "BeginSubmission(true)", "Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kSwap);")
     copy = function_body(text, "bool D3D12CommandProcessor::IssueCopy()")
@@ -281,6 +291,13 @@ def test_d3d12_render_target_cache_and_uploads_name_their_zones():
              "Fh1GpuProfile::kResolveDump);", "DumpRenderTargets(",
              "Fh1GpuProfile::kResolveClear);", "case Path::kHostRenderTargets:",
              "case Path::kPixelShaderInterlock:")
+    update = function_body(rt, "bool D3D12RenderTargetCache::Update(")
+    # Host render targets: the transfers in kTransfer, the binding after the scope (its draw's
+    # zone); rasterizer-ordered views write no command here (their barriers go with the draw).
+    in_order(update, "case Path::kHostRenderTargets: {", "{", "Fh1GpuProfile::kTransfer);",
+             "PerformTransfersAndResolveClears(", "}", "SetCommandListRenderTargets(",
+             "case Path::kPixelShaderInterlock: {")
+    assert update.count("Fh1GpuZoneScope") == 1
     transfers = function_body(rt, "void D3D12RenderTargetCache::PerformTransfersAndResolveClears(")
     in_order(transfers, "// Perform the transfers and clears.", "std::optional<Fh1GpuZoneScope> gpu_zone;",
              "profile->TransferZone(dest_rt_key,", "D3DOMSetRenderTargets")
@@ -305,3 +322,7 @@ def test_both_new_sources_are_built():
     assert re.search(r"\n\s+fh1_gpu_profile\.cpp\n", cmake)
     assert re.search(r"\n\s+d3d12/fh1_gpu_profile\.cpp\n", cmake)
     assert re.search(r"\n\s+vulkan/fh1_gpu_profile\.cpp\n", cmake)
+    tests = read(REPO_ROOT / "tests/CMakeLists.txt")
+    in_order(tests, "add_executable(fh1_gpu_profile_test fh1_gpu_profile_test.cpp",
+             "${PROJECT_SOURCE_DIR}/src/graphics/fh1_gpu_profile.cpp)",
+             "add_test(NAME fh1.gpu_profile COMMAND fh1_gpu_profile_test)")

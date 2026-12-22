@@ -54,14 +54,9 @@ class Fh1GpuProfile : public Fh1GpuProfileCore {
 #else
   static constexpr uint32_t kQueriesPerSlot = 8192;
 #endif
-  struct Slot {
+  // 1440: the shared slot (its mark and end rule) and the pool.
+  struct Slot : Fh1GpuProfileSlot {
     VkQueryPool pool = VK_NULL_HANDLE;
-    uint64_t submission = 0;
-    uint64_t frame = 0;
-    uint32_t count = 0;
-    bool pending = false;
-    std::vector<uint16_t> zones;
-    std::vector<uint32_t> tags;  // FH1 (0670)
   };
 
   const ui::vulkan::VulkanDevice* device_ = nullptr;

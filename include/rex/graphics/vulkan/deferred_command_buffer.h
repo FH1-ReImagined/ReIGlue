@@ -131,23 +131,21 @@ class DeferredCommandBuffer {
     fh1_write_hooks_.zone_pending = false;
   }
   uint16_t SetFh1GpuZone(uint16_t zone) {
-    const uint16_t previous = fh1_gpu_zone_;
-    fh1_gpu_zone_ = zone;
-    // A zone left without commands of its own back to the marked one needs no timestamp.
-    fh1_write_hooks_.zone_pending = fh1_gpu_profile_ != nullptr && zone != fh1_gpu_zone_marked_;
-    return previous;
+    return fh1_gpu_zones_.Set(zone, fh1_gpu_profile_ != nullptr, fh1_write_hooks_.zone_pending);
   }
   // The profile wrote a timestamp starting `zone`.
   void Fh1GpuZoneMarked(uint16_t zone) {
-    fh1_gpu_zone_marked_ = zone;
-    fh1_write_hooks_.zone_pending = false;
+    fh1_gpu_zones_.Marked(zone, fh1_write_hooks_.zone_pending);
   }
-  uint16_t fh1_gpu_zone() const { return fh1_gpu_zone_; }
+  uint16_t fh1_gpu_zone() const { return fh1_gpu_zones_.zone(); }
   Fh1GpuProfile* fh1_gpu_profile() const { return fh1_gpu_profile_; }
   bool fh1_gpu_profiling() const { return fh1_gpu_profile_ != nullptr; }
   // FH1 (0670): a timestamp before the next command even in the same zone (the pass ledger's
-  // tag changed), and the words recorded so far (both streams).
-  void Fh1ForceGpuZoneMark() { fh1_write_hooks_.zone_pending = fh1_gpu_profile_ != nullptr; }
+  // tag changed; 1440: kept through zone scopes that open and close before it,
+  // Fh1GpuZoneTracker::Force), and the words recorded so far (both streams).
+  void Fh1ForceGpuZoneMark() {
+    fh1_gpu_zones_.Force(fh1_gpu_profile_ != nullptr, fh1_write_hooks_.zone_pending);
+  }
   size_t Fh1RecordedWords() const { return command_stream_.size() + hoisted_stream_.size(); }
   // FH1 (#640): the stencil bit masks of render target transfers (render_target_cache.cpp).
   void CmdFh1FillBuffer(PFN_vkCmdFillBuffer fill, VkBuffer buffer, VkDeviceSize offset,
@@ -867,8 +865,7 @@ class DeferredCommandBuffer {
   const Fh1Breadcrumbs* fh1_breadcrumbs_ = nullptr;
   Fh1Work fh1_work_;
   Fh1GpuProfile* fh1_gpu_profile_ = nullptr;
-  uint16_t fh1_gpu_zone_ = 0;
-  uint16_t fh1_gpu_zone_marked_ = 0;
+  Fh1GpuZoneTracker fh1_gpu_zones_;
   Fh1WriteHooks fh1_write_hooks_;
 };
 

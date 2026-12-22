@@ -47,22 +47,18 @@ class DeferredCommandList {
     fh1_gpu_zone_pending_ = false;
   }
   uint16_t SetFh1GpuZone(uint16_t zone) {
-    const uint16_t previous = fh1_gpu_zone_;
-    fh1_gpu_zone_ = zone;
-    // A zone left without commands of its own back to the marked one needs no timestamp.
-    fh1_gpu_zone_pending_ = fh1_gpu_profile_ != nullptr && zone != fh1_gpu_zone_marked_;
-    return previous;
+    return fh1_gpu_zones_.Set(zone, fh1_gpu_profile_ != nullptr, fh1_gpu_zone_pending_);
   }
   // The profile wrote a timestamp starting `zone`.
-  void Fh1GpuZoneMarked(uint16_t zone) {
-    fh1_gpu_zone_marked_ = zone;
-    fh1_gpu_zone_pending_ = false;
-  }
-  uint16_t fh1_gpu_zone() const { return fh1_gpu_zone_; }
+  void Fh1GpuZoneMarked(uint16_t zone) { fh1_gpu_zones_.Marked(zone, fh1_gpu_zone_pending_); }
+  uint16_t fh1_gpu_zone() const { return fh1_gpu_zones_.zone(); }
   Fh1GpuProfile* fh1_gpu_profile() const { return fh1_gpu_profile_; }
   bool fh1_gpu_profiling() const { return fh1_gpu_profile_ != nullptr; }
-  // A timestamp before the next command even in the same zone (the pass ledger's tag changed).
-  void Fh1ForceGpuZoneMark() { fh1_gpu_zone_pending_ = fh1_gpu_profile_ != nullptr; }
+  // A timestamp before the next command even in the same zone (the pass ledger's tag changed),
+  // kept through zone scopes that open and close before it (Fh1GpuZoneTracker::Force).
+  void Fh1ForceGpuZoneMark() {
+    fh1_gpu_zones_.Force(fh1_gpu_profile_ != nullptr, fh1_gpu_zone_pending_);
+  }
 
   D3D12_RECT* ClearDepthStencilViewAllocatedRects(D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
                                                   D3D12_CLEAR_FLAGS clear_flags, FLOAT depth,
@@ -678,8 +674,7 @@ class DeferredCommandList {
 
   // FH1 (#1085): fh1_gpu_profile.
   Fh1GpuProfile* fh1_gpu_profile_ = nullptr;
-  uint16_t fh1_gpu_zone_ = 0;
-  uint16_t fh1_gpu_zone_marked_ = 0;
+  Fh1GpuZoneTracker fh1_gpu_zones_;
   bool fh1_gpu_zone_pending_ = false;
 };
 

@@ -45,8 +45,7 @@ bool Fh1GpuProfile::Initialize(const ui::vulkan::VulkanDevice* device, double pe
       Shutdown();
       return false;
     }
-    slot.zones.resize(kQueriesPerSlot);
-    slot.tags.resize(kQueriesPerSlot);
+    slot.Resize(kQueriesPerSlot);
   }
   results_.resize(kQueriesPerSlot);
   StartReports(period_s, path);
@@ -84,12 +83,10 @@ void Fh1GpuProfile::BeginSubmission(DeferredCommandBuffer& commands, uint64_t su
   Slot& slot = slots_[submission % kSlots];
   if (slot.pending) {
     // Its results were not read yet (more submissions in flight than slots): not measured.
-    ++skipped_;
+    NotMeasured(frame);
     return;
   }
-  slot.submission = submission;
-  slot.frame = frame;
-  slot.count = 0;
+  slot.Start(submission, frame);
   // With current_ null, a zone change pending from before puts no timestamp before the reset.
   commands.CmdVkResetQueryPool(slot.pool, 0, kQueriesPerSlot);
   current_ = &slot;
@@ -104,9 +101,12 @@ void Fh1GpuProfile::EndSubmission(DeferredCommandBuffer& commands) {
   commands.CmdFh1Timestamp(write_timestamp_, current_->pool, current_->count++);
   current_->pending = true;
 #else
-  // The last timestamp ends the last zone; its own zone is not used.
-  if (current_->count < kQueriesPerSlot) {
-    Mark(commands, kOther);
+  // 1440: the last timestamp (the query Mark keeps for it) ends the last zone; its own zone is
+  // not used. A full submission has none: the rest of it is not measured (Fh1GpuProfileSlot).
+  commands.Fh1GpuZoneMarked(kOther);
+  uint32_t query;
+  if (current_->End(query)) {
+    commands.CmdFh1Timestamp(write_timestamp_, current_->pool, query);
   }
   current_->pending = current_->count >= 2;
 #endif
@@ -117,24 +117,32 @@ void Fh1GpuProfile::Mark(DeferredCommandBuffer& commands, uint16_t zone) {
   commands.Fh1GpuZoneMarked(zone);
   Slot* slot = current_;
   if (!slot) return;
+#if REX_PLATFORM_MAC
   // Keep the last query for the end of the submission.
   if (slot->count >= kQueriesPerSlot - 1) {
-#if REX_PLATFORM_MAC
     // The last measured interval now spans several zones. Keep its elapsed time
     // in a separate bucket and count the full submission only once.
     if (slot->zones[slot->count - 1] != kQueryOverflow) {
       slot->zones[slot->count - 1] = kQueryOverflow;
       ++overflowed_;
     }
-#else
-    if (slot->count == kQueriesPerSlot - 1) ++overflowed_;
-#endif
     return;
   }
   slot->zones[slot->count] = zone;
   slot->tags[slot->count] = tag();
   commands.CmdFh1Timestamp(write_timestamp_, slot->pool, slot->count);
   ++slot->count;
+#else
+  // 1440: the last query is kept for the end; a full submission takes no more marks and counts
+  // once in "full" (Fh1GpuProfileSlot, the same rule as Direct3D 12).
+  uint32_t query;
+  bool became_full;
+  if (slot->Mark(zone, tag(), query, became_full)) {
+    commands.CmdFh1Timestamp(write_timestamp_, slot->pool, query);
+  } else if (became_full) {
+    ++overflowed_;
+  }
+#endif
 }
 
 void Fh1GpuProfile::Completed(uint64_t completed) {
@@ -155,7 +163,7 @@ void Fh1GpuProfile::Completed(uint64_t completed) {
         get_results_(device, slot.pool, 0, slot.count, sizeof(uint64_t) * slot.count,
                      results_.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
     if (result != VK_SUCCESS) {
-      ++skipped_;
+      NotMeasured(slot.frame);
       continue;
     }
     AddSubmission(slot.frame, results_.data(), slot.zones.data(), slot.tags.data(), slot.count,

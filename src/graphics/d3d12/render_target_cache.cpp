@@ -1072,8 +1072,15 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
     case Path::kHostRenderTargets: {
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
-      PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
-                                       depth_and_color_render_targets, last_update_transfers());
+      {
+        // FH1 (#1085): fh1_gpu_profile: the ownership transfers (each destination's named inside)
+        // and their barriers and host depth stores, not the binding after them (OMSetRenderTargets
+        // is state, no GPU work of its own: it goes with the draw's zone).
+        Fh1GpuZoneScope gpu_zone(command_processor_.GetDeferredCommandList(),
+                                 Fh1GpuProfile::kTransfer);
+        PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+                                         depth_and_color_render_targets, last_update_transfers());
+      }
       SetCommandListRenderTargets(depth_and_color_render_targets);
     } break;
     case Path::kPixelShaderInterlock: {

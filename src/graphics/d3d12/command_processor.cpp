@@ -2615,20 +2615,17 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t normalized_color_mask =
       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
                    : 0;
-  {
-    // FH1 (#1085): fh1_gpu_profile: the render target cache's work for the draw (the ownership
-    // transfers, named by their targets inside, as on Vulkan) ...
-    Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kTransfer);
-    if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
-                                      normalized_color_mask, *vertex_shader)) {
-      return false;
-    }
-  }
-  // ... and the draw's own commands in its render pass's zone.
+  // FH1 (#1085): fh1_gpu_profile: the draw's render pass zone from here on, its binding included;
+  // the ownership transfers Update makes are in their own zone inside it (kTransfer, named by
+  // their targets), so a pass change with transfers costs one timestamp more, not two.
   if (deferred_command_list_.fh1_gpu_profiling()) {
     deferred_command_list_.SetFh1GpuZone(
         Fh1D3D12DrawGpuZone(regs, normalized_depth_control, normalized_color_mask,
                             pixel_shader ? pixel_shader->ucode_data_hash() : 0));
+  }
+  if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                    normalized_color_mask, *vertex_shader)) {
+    return false;
   }
 
   // Create the pipeline (for this, need the actually used render target formats
