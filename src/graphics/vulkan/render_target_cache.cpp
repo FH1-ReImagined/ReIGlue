@@ -5496,18 +5496,11 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       const RenderTarget* source = current_transfers.empty() ? nullptr : current_transfers[0].source;
       const RenderTarget* depth_source =
           current_transfers.empty() ? nullptr : current_transfers[0].host_depth_source;
-      const uint64_t key = (uint64_t(0x7E) << 56) ^ (uint64_t(dest_rt_key.key) << 24) ^
-                           (source ? uint64_t(source->key().key) * 0x9E3779B1ull : 0) ^
-                           (depth_source ? 0x5555 : 0) ^ (current_transfers.size() << 50);
-      uint16_t zone = profile->FindZone(key);
-      if (zone == Fh1GpuProfile::kNoZone) {
-        zone = profile->AddZone(
-            key, fmt::format("~xfer {} <- {}{} ({} transfers{})", dest_rt_key.GetDebugName(),
-                             source ? source->key().GetDebugName() : std::string("none"),
-                             depth_source ? " +host depth" : "", current_transfers.size(),
-                             resolve_clear_needed ? ", clear" : ""));
-      }
-      gpu_zone.emplace(command_buffer, zone);
+      const RenderTargetKey source_key = source ? source->key() : RenderTargetKey();
+      gpu_zone.emplace(command_buffer,
+                       profile->TransferZone(dest_rt_key, source ? &source_key : nullptr,
+                                             depth_source != nullptr, current_transfers.size(),
+                                             resolve_clear_needed));
     }
 
     // Late barriers in case there was cross-copying that prevented merging of

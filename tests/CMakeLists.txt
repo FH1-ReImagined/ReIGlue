@@ -27,6 +27,17 @@ add_executable(fh1_frame_cost_test fh1_frame_cost_test.cpp)
 target_include_directories(fh1_frame_cost_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.frame_cost COMMAND fh1_frame_cost_test)
 
+# FH1 (1440, #1085): the GPU profile's shared part (both renderers' sums, pass rows and CSV) on
+# synthetic timestamps; it builds src/graphics/fh1_gpu_profile.cpp (its switches and log lines
+# need the runtime).
+add_executable(fh1_gpu_profile_test fh1_gpu_profile_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/fh1_gpu_profile.cpp)
+target_include_directories(fh1_gpu_profile_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(fh1_gpu_profile_test PRIVATE rexruntime)
+set_target_properties(fh1_gpu_profile_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME fh1.gpu_profile COMMAND fh1_gpu_profile_test)
+
 # FH1 (0681): the picture-test aids' parts without the GPU, header only.
 add_executable(fh1_test_aids_test fh1_test_aids_test.cpp)
 target_include_directories(fh1_test_aids_test PRIVATE ${PROJECT_SOURCE_DIR}/include)

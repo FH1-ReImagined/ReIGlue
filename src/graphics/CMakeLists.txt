@@ -20,6 +20,7 @@ set(REXGPU_XENOS_SOURCES
     command_processor.cpp
     fh1_native_shadow.cpp
     fh1_native_list.cpp
+    fh1_gpu_profile.cpp
     fh1_pass_ledger.cpp
     fh1_scene_marks.cpp
     fh1_frame_cost_csv.cpp
@@ -98,6 +99,7 @@ if(REXGLUE_USE_D3D12)
         d3d12/shared_memory.cpp
         d3d12/texture_cache.cpp
         d3d12/deferred_command_list.cpp
+        d3d12/fh1_gpu_profile.cpp
         d3d12/pipeline_cache.cpp
     )
 endif()
