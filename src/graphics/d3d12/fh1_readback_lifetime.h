@@ -32,4 +32,17 @@ constexpr bool RaiseHighWater(size_t& high_water, size_t size, size_t cap) {
   return first_past_cap;
 }
 
+// ReIGlue 1450 (FH1 #1093), d3d12_readback_release=late: the submission whose completion the
+// destruction of a buffer released while `current_submission` is open waits for. The open
+// submission is at or past the buffer's last copy, so that copy is done by then.
+constexpr uint64_t LateDestroySubmission(uint64_t current_submission, uint64_t delay) {
+  return current_submission + delay;
+}
+
+// ReIGlue 1450: whether a running count (1, 2, 3, ...) is one to log: 1 and each power of two,
+// so a test switch at work shows in the log a few times a run, not once a buffer.
+constexpr bool IsLogStep(uint64_t count) {
+  return count && !(count & (count - 1));
+}
+
 }  // namespace rex::graphics::d3d12::fh1_readback_lifetime

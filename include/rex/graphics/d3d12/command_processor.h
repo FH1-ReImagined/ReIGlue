@@ -382,6 +382,21 @@ class D3D12CommandProcessor : public CommandProcessor {
     uint64_t last_used_frame = 0;
   };
   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
+  // 1450 (FH1 #1093): d3d12_readback_release, a test switch for what happens to a readback
+  // buffer that leaves its map or its slot. kNormal: released once its last copy is done (1390).
+  // kKeep: never destroyed while the device lives; handed out again for the same size. kLate:
+  // destroyed d3d12_readback_release_delay submissions later.
+  enum class ReadbackReleaseMode : uint8_t { kNormal, kKeep, kLate };
+  // Every readback buffer that leaves a map or a slot comes here, unmapped. `size` is its
+  // aligned size; `last_written_submission` the submission of its last copy (0: none, or every
+  // use was awaited). True when that copy was still in flight.
+  bool ReleaseReadbackBuffer(ID3D12Resource* buffer, uint32_t size,
+                             uint64_t last_written_submission);
+  // With kKeep, a kept buffer of exactly `size` whose copies are done, else nullptr (then the
+  // caller creates one, as in the other modes).
+  ID3D12Resource* TakeKeptReadbackBuffer(uint32_t size);
+  // The kept and delayed buffers, for the "Readback maps:" line; empty with kNormal.
+  std::string ReadbackReleaseReport() const;
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
@@ -651,6 +666,30 @@ class D3D12CommandProcessor : public CommandProcessor {
   size_t readback_buffers_high_water_ = 0;
   size_t memexport_readback_buffers_high_water_ = 0;
   uint64_t readback_buffers_evicted_in_flight_ = 0;
+  // 1450 (FH1 #1093): d3d12_readback_release and its delay, read once in SetupContext.
+  ReadbackReleaseMode readback_release_mode_ = ReadbackReleaseMode::kNormal;
+  uint64_t readback_release_delay_ = 0;
+  struct KeptReadbackBuffer {
+    ID3D12Resource* buffer;
+    uint32_t size;
+    uint64_t last_written_submission;
+  };
+  // kKeep: the released buffers, destroyed in ShutdownContext only.
+  std::vector<KeptReadbackBuffer> readback_buffers_kept_;
+  uint64_t readback_buffers_kept_bytes_ = 0;
+  uint64_t readback_buffers_kept_bytes_most_ = 0;
+  uint64_t readback_buffers_kept_total_ = 0;
+  uint64_t readback_buffers_kept_reused_ = 0;
+  struct LateReadbackBuffer {
+    uint64_t destroy_after_submission;
+    ID3D12Resource* buffer;
+    uint32_t size;
+  };
+  // kLate: the released buffers, in submission order (destroyed in CheckSubmissionFence).
+  std::deque<LateReadbackBuffer> readback_buffers_late_;
+  uint64_t readback_buffers_late_bytes_ = 0;
+  uint64_t readback_buffers_late_bytes_most_ = 0;
+  uint64_t readback_buffers_late_destroyed_ = 0;
 
   static constexpr uint32_t kMaxOcclusionQueries = 8192;
   Microsoft::WRL::ComPtr<ID3D12QueryHeap> occlusion_query_heap_;

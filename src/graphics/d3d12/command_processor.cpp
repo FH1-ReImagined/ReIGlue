@@ -67,6 +67,25 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_box_filter, true, "GPU/D3D12",
                     "comparisons; vulkan_readback_box_filter on Vulkan")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// 1450 (FH1 #1093): a test switch. On an Intel UHD with Intel's 2020 driver the device was lost
+// with a page fault where only resolve readback buffers had been freed.
+REXCVAR_DEFINE_STRING(d3d12_readback_release, "normal", "GPU/D3D12",
+                      "Test switch: what happens to a resolve or memory export readback buffer "
+                      "that is no longer needed.\n"
+                      " normal: released once the GPU is done with it (default)\n"
+                      " keep: never destroyed until shutdown; reused for a buffer of the same "
+                      "size\n"
+                      " late: destroyed d3d12_readback_release_delay submissions later")
+    .allowed({"normal", "keep", "late"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
+REXCVAR_DEFINE_UINT32(d3d12_readback_release_delay, 600, "GPU/D3D12",
+                      "With d3d12_readback_release=late: how many GPU submissions after its "
+                      "release a readback buffer is destroyed")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
 REXCVAR_DEFINE_INT32(d3d12_submission_draw_limit, -1, "GPU/D3D12",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into Windows' 2 s GPU timeout): "
@@ -997,6 +1016,27 @@ bool D3D12CommandProcessor::SetupContext() {
   InvalidateAllVertexBufferResidency();
   UpdateDebugMarkersEnabled();
 
+  // 1450 (FH1 #1093): the readback release test switch, read once; normal logs nothing.
+  {
+    const std::string& release_mode = REXCVAR_GET(d3d12_readback_release);
+    readback_release_mode_ = release_mode == "keep"   ? ReadbackReleaseMode::kKeep
+                             : release_mode == "late" ? ReadbackReleaseMode::kLate
+                                                      : ReadbackReleaseMode::kNormal;
+    readback_release_delay_ = REXCVAR_GET(d3d12_readback_release_delay);
+    if (readback_release_mode_ == ReadbackReleaseMode::kKeep) {
+      REXGPU_WARN(
+          "Readback buffers: release mode keep (d3d12_readback_release, a test switch): a resolve "
+          "or memory export readback buffer that is no longer needed is kept until shutdown and "
+          "reused for one of the same size");
+    } else if (readback_release_mode_ == ReadbackReleaseMode::kLate) {
+      REXGPU_WARN(
+          "Readback buffers: release mode late (d3d12_readback_release, a test switch): a resolve "
+          "or memory export readback buffer that is no longer needed is destroyed {} submissions "
+          "later (d3d12_readback_release_delay)",
+          readback_release_delay_);
+    }
+  }
+
   const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
   ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
@@ -1815,6 +1855,18 @@ void D3D12CommandProcessor::ShutdownContext() {
     }
   }
   memexport_readback_buffers_.clear();
+  // 1450 (FH1 #1093): the kept and delayed readback buffers (unmapped when released; every
+  // submission was awaited above).
+  for (const KeptReadbackBuffer& kept : readback_buffers_kept_) {
+    kept.buffer->Release();
+  }
+  readback_buffers_kept_.clear();
+  readback_buffers_kept_bytes_ = 0;
+  for (const LateReadbackBuffer& late : readback_buffers_late_) {
+    late.buffer->Release();
+  }
+  readback_buffers_late_.clear();
+  readback_buffers_late_bytes_ = 0;
 
   ui::d3d12::util::ReleaseAndNull(scratch_buffer_);
   scratch_buffer_size_ = 0;
@@ -3016,8 +3068,10 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
     ID3D12Device* device = provider.GetDevice();
     D3D12_RESOURCE_DESC buffer_desc;
     ui::d3d12::util::FillBufferResourceDesc(buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
-    ID3D12Resource* buffer = nullptr;
-    if (FAILED(device->CreateCommittedResource(
+    // 1450 (FH1 #1093): with d3d12_readback_release=keep, a kept one of this size if there is one.
+    ID3D12Resource* buffer = TakeKeptReadbackBuffer(size);
+    if (!buffer &&
+        FAILED(device->CreateCommittedResource(
             &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
       return false;
@@ -3042,7 +3096,8 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
       if (readback.mapped_data[index]) {
         readback.buffers[index]->Unmap(0, nullptr);
       }
-      readback.buffers[index]->Release();
+      // 1450 (FH1 #1093): every use was awaited just above, so released now in normal mode.
+      ReleaseReadbackBuffer(readback.buffers[index], readback.sizes[index], 0);
     }
 
     readback.buffers[index] = buffer;
@@ -3139,8 +3194,10 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     ID3D12Device* device = provider.GetDevice();
     D3D12_RESOURCE_DESC buffer_desc;
     ui::d3d12::util::FillBufferResourceDesc(buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
-    ID3D12Resource* buffer = nullptr;
-    if (FAILED(device->CreateCommittedResource(
+    // 1450 (FH1 #1093): with d3d12_readback_release=keep, a kept one of this size if there is one.
+    ID3D12Resource* buffer = TakeKeptReadbackBuffer(size);
+    if (!buffer &&
+        FAILED(device->CreateCommittedResource(
             &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
       REXGPU_ERROR("Failed to create a {} MB readback buffer", size >> 20);
@@ -3155,13 +3212,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
         rb.mapped_data[write_index] = nullptr;
       }
       // 1390 (FH1 #1093): only after a key collision; an earlier copy may still be in flight.
-      const uint64_t release_after = fh1_readback_lifetime::ReleaseAfterSubmission(
-          rb.submission_written[write_index], submission_completed_);
-      if (release_after) {
-        resources_for_deletion_.emplace_back(release_after, rb.buffers[write_index]);
-      } else {
-        rb.buffers[write_index]->Release();
-      }
+      ReleaseReadbackBuffer(rb.buffers[write_index], rb.sizes[write_index],
+                            rb.submission_written[write_index]);
     }
     rb.buffers[write_index] = buffer;
     rb.sizes[write_index] = size;
@@ -3467,6 +3519,19 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     resources_for_deletion_.front().second->Release();
     resources_for_deletion_.pop_front();
   }
+  // 1450 (FH1 #1093): d3d12_readback_release=late (always empty otherwise).
+  while (!readback_buffers_late_.empty() &&
+         readback_buffers_late_.front().destroy_after_submission <= submission_completed_) {
+    const LateReadbackBuffer& late = readback_buffers_late_.front();
+    late.buffer->Release();
+    readback_buffers_late_bytes_ -= late.size;
+    readback_buffers_late_.pop_front();
+    if (fh1_readback_lifetime::IsLogStep(++readback_buffers_late_destroyed_)) {
+      REXGPU_INFO("Readback buffers destroyed late: {} so far; {} waiting ({} MB, at most {} MB)",
+                  readback_buffers_late_destroyed_, readback_buffers_late_.size(),
+                  readback_buffers_late_bytes_ >> 20, readback_buffers_late_bytes_most_ >> 20);
+    }
+  }
 
   shared_memory_->CompletedSubmissionUpdated();
 
@@ -3503,10 +3568,10 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
   // 1390 (FH1 #1093): whether the readback maps ever passed their cap, which evicts in-flight keys.
   REXGPU_ERROR(
       "Readback maps: resolve {} keys now, at most {}; memory export {} now, at most {} (cap {}); "
-      "{} buffer(s) evicted with a copy in flight, released when it was done",
+      "{} buffer(s) evicted with a copy in flight, released when it was done{}",
       readback_buffers_.size(), readback_buffers_high_water_, memexport_readback_buffers_.size(),
       memexport_readback_buffers_high_water_, kMaxReadbackBuffers,
-      readback_buffers_evicted_in_flight_);
+      readback_buffers_evicted_in_flight_, ReadbackReleaseReport());
 
   Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
   if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
@@ -5162,13 +5227,9 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
         }
         // 1390 (FH1 #1093): past kMaxReadbackBuffers keys a buffer goes whatever its age, and
         // its copy may still be in flight: released when that submission is done.
-        const uint64_t release_after = fh1_readback_lifetime::ReleaseAfterSubmission(
-            readback.submission_written[i], submission_completed_);
-        if (release_after) {
+        if (ReleaseReadbackBuffer(readback.buffers[i], readback.sizes[i],
+                                  readback.submission_written[i])) {
           ++readback_buffers_evicted_in_flight_;
-          resources_for_deletion_.emplace_back(release_after, readback.buffers[i]);
-        } else {
-          readback.buffers[i]->Release();
         }
       }
       readback.buffers[i] = nullptr;
@@ -5191,8 +5252,10 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
     ID3D12Device* device = provider.GetDevice();
     D3D12_RESOURCE_DESC buffer_desc;
     ui::d3d12::util::FillBufferResourceDesc(buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
-    ID3D12Resource* buffer;
-    if (FAILED(device->CreateCommittedResource(
+    // 1450 (FH1 #1093): with d3d12_readback_release=keep, a kept one of this size if there is one.
+    ID3D12Resource* buffer = TakeKeptReadbackBuffer(size);
+    if (!buffer &&
+        FAILED(device->CreateCommittedResource(
             &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
       REXGPU_ERROR("Failed to create a {} MB readback buffer", size >> 20);
@@ -5200,12 +5263,91 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
     }
     ui::d3d12::util::SetObjectNameF(buffer, "readback %uK", unsigned(size >> 10));
     if (readback_buffer_ != nullptr) {
-      readback_buffer_->Release();
+      // 1450: every use of it was awaited (the full path waits for its copies), so released now
+      // in normal mode.
+      ReleaseReadbackBuffer(readback_buffer_, readback_buffer_size_, 0);
     }
     readback_buffer_ = buffer;
     readback_buffer_size_ = size;
   }
   return readback_buffer_;
+}
+
+bool D3D12CommandProcessor::ReleaseReadbackBuffer(ID3D12Resource* buffer, uint32_t size,
+                                                  uint64_t last_written_submission) {
+  const uint64_t release_after =
+      fh1_readback_lifetime::ReleaseAfterSubmission(last_written_submission, submission_completed_);
+  switch (readback_release_mode_) {
+    case ReadbackReleaseMode::kKeep:
+      // Never destroyed while the device lives (ShutdownContext does it).
+      readback_buffers_kept_.push_back({buffer, size, last_written_submission});
+      readback_buffers_kept_bytes_ += size;
+      readback_buffers_kept_bytes_most_ =
+          std::max(readback_buffers_kept_bytes_most_, readback_buffers_kept_bytes_);
+      if (fh1_readback_lifetime::IsLogStep(++readback_buffers_kept_total_)) {
+        REXGPU_INFO(
+            "Readback buffers kept: {} in all; {} kept now ({} MB, at most {} MB), {} reused",
+            readback_buffers_kept_total_, readback_buffers_kept_.size(),
+            readback_buffers_kept_bytes_ >> 20, readback_buffers_kept_bytes_most_ >> 20,
+            readback_buffers_kept_reused_);
+      }
+      break;
+    case ReadbackReleaseMode::kLate:
+      readback_buffers_late_.push_back({fh1_readback_lifetime::LateDestroySubmission(
+                                            submission_current_, readback_release_delay_),
+                                        buffer, size});
+      readback_buffers_late_bytes_ += size;
+      readback_buffers_late_bytes_most_ =
+          std::max(readback_buffers_late_bytes_most_, readback_buffers_late_bytes_);
+      break;
+    default:
+      // 1390: the normal release.
+      if (release_after) {
+        resources_for_deletion_.emplace_back(release_after, buffer);
+      } else {
+        buffer->Release();
+      }
+      break;
+  }
+  return release_after != 0;
+}
+
+ID3D12Resource* D3D12CommandProcessor::TakeKeptReadbackBuffer(uint32_t size) {
+  if (readback_release_mode_ != ReadbackReleaseMode::kKeep) {
+    return nullptr;
+  }
+  // The newest kept first; only one whose copies are done, so no two copies into it overlap.
+  for (size_t i = readback_buffers_kept_.size(); i-- > 0;) {
+    const KeptReadbackBuffer kept = readback_buffers_kept_[i];
+    if (kept.size != size || kept.last_written_submission > submission_completed_) {
+      continue;
+    }
+    readback_buffers_kept_[i] = readback_buffers_kept_.back();
+    readback_buffers_kept_.pop_back();
+    readback_buffers_kept_bytes_ -= kept.size;
+    ++readback_buffers_kept_reused_;
+    return kept.buffer;
+  }
+  return nullptr;
+}
+
+std::string D3D12CommandProcessor::ReadbackReleaseReport() const {
+  switch (readback_release_mode_) {
+    case ReadbackReleaseMode::kKeep:
+      return fmt::format(
+          "; release mode keep: {} kept now ({} MB, at most {} MB), {} kept in all, {} reused",
+          readback_buffers_kept_.size(), readback_buffers_kept_bytes_ >> 20,
+          readback_buffers_kept_bytes_most_ >> 20, readback_buffers_kept_total_,
+          readback_buffers_kept_reused_);
+    case ReadbackReleaseMode::kLate:
+      return fmt::format(
+          "; release mode late ({} submissions): {} waiting ({} MB, at most {} MB), {} destroyed",
+          readback_release_delay_, readback_buffers_late_.size(),
+          readback_buffers_late_bytes_ >> 20, readback_buffers_late_bytes_most_ >> 20,
+          readback_buffers_late_destroyed_);
+    default:
+      return std::string();
+  }
 }
 
 bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
