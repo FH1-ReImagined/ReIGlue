@@ -63,6 +63,7 @@
 #include <unistd.h>
 #endif
 #include "fh1_readback_history.h"
+#include "../fh1_readback_release.h"
 REXCVAR_DECLARE(bool, vulkan_render_target_update_reuse_verify);
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
 REXCVAR_DECLARE(int32_t, forza_native_width);
@@ -8222,11 +8223,16 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
   PushBufferMemoryBarrier(readback_buffer, 0, total_size, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_ACCESS_HOST_READ_BIT);
+  const uint64_t copy_submission = GetCurrentSubmission();
 
   if (!AwaitAllQueueOperationsCompletion()) {
     REXGPU_ERROR("Failed to await completion of Vulkan memexport readback");
-    dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
-    dfn.vkFreeMemory(device, readback_memory, nullptr);
+    // 1500 (FH1 #1182): its copy may still be recorded or in flight.
+    ReadbackBuffer unfinished;
+    unfinished.buffers[0] = readback_buffer;
+    unfinished.memories[0] = readback_memory;
+    unfinished.submission_written[0] = copy_submission;
+    Fh1DestroyReadback(unfinished, 0);
     return true;
   }
 
@@ -9266,9 +9272,6 @@ bool VulkanCommandProcessor::Fh1TakeSpareReadback(ReadbackBuffer& readback, uint
 void VulkanCommandProcessor::Fh1GiveBackReadback(ReadbackBuffer& readback, uint32_t index,
                                                  uint64_t submission) {
   if (readback.memories[index] == VK_NULL_HANDLE) return;
-  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
   if (readback.buffers[index] != VK_NULL_HANDLE && readback.mapped_data[index] &&
       fh1_spare_readback_bytes_ + readback.sizes[index] <= kSpareReadbackMaxBytes) {
     Fh1SpareReadback& spare = fh1_spare_readbacks_.emplace_back();
@@ -9276,18 +9279,57 @@ void VulkanCommandProcessor::Fh1GiveBackReadback(ReadbackBuffer& readback, uint3
     spare.memory = readback.memories[index];
     spare.mapping = readback.mapped_data[index];
     spare.size = readback.sizes[index];
-    spare.submission = submission;
+    // The slot may have a newer copy than the landing that gives it back ("some" set to "fast").
+    spare.submission = std::max(submission, readback.submission_written[index]);
     spare.frame = frame_current_;
     fh1_spare_readback_bytes_ += spare.size;
   } else {
+    Fh1DestroyReadback(readback, index);
+    return;
+  }
+  readback.buffers[index] = VK_NULL_HANDLE;
+  readback.memories[index] = VK_NULL_HANDLE;
+  readback.mapped_data[index] = nullptr;
+  readback.sizes[index] = 0;
+  readback.submission_written[index] = 0;
+  readback.written_size[index] = 0;
+}
+
+void VulkanCommandProcessor::Fh1DestroyReadback(ReadbackBuffer& readback, uint32_t index) {
+  if (readback.buffers[index] != VK_NULL_HANDLE || readback.memories[index] != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+    const VkDevice device = vulkan_device->device();
     fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
     fh1_frame_cost::Timer cost_timer(cost.readback_free_ms);
-    ++cost.readback_buffers_freed;
-    if (readback.mapped_data[index]) dfn.vkUnmapMemory(device, readback.memories[index]);
-    if (readback.buffers[index] != VK_NULL_HANDLE) {
-      dfn.vkDestroyBuffer(device, readback.buffers[index], nullptr);
+    if (readback.memories[index] != VK_NULL_HANDLE) ++cost.readback_buffers_freed;
+    if (readback.mapped_data[index] && readback.memories[index] != VK_NULL_HANDLE) {
+      dfn.vkUnmapMemory(device, readback.memories[index]);
     }
-    dfn.vkFreeMemory(device, readback.memories[index], nullptr);
+    // 1500 (FH1 #1182): past kMaxReadbackBuffers keys a buffer goes whatever its age, and its copy
+    // may still be in flight: destroyed when that submission is done.
+    const uint64_t destroy_after = fh1_readback_release::ReleaseAfterSubmission(
+        readback.submission_written[index], submission_completed_);
+    if (destroy_after) {
+      if (!readback_buffers_destroyed_late_++) {
+        REXGPU_INFO("Vulkan: a readback buffer let go with its copy in flight is destroyed after "
+                    "submission {} ({} done)",
+                    destroy_after, submission_completed_);
+      }
+      if (readback.buffers[index] != VK_NULL_HANDLE) {
+        destroy_buffers_.emplace_back(destroy_after, readback.buffers[index]);
+      }
+      if (readback.memories[index] != VK_NULL_HANDLE) {
+        destroy_memory_.emplace_back(destroy_after, readback.memories[index]);
+      }
+    } else {
+      if (readback.buffers[index] != VK_NULL_HANDLE) {
+        dfn.vkDestroyBuffer(device, readback.buffers[index], nullptr);
+      }
+      if (readback.memories[index] != VK_NULL_HANDLE) {
+        dfn.vkFreeMemory(device, readback.memories[index], nullptr);
+      }
+    }
   }
   readback.buffers[index] = VK_NULL_HANDLE;
   readback.memories[index] = VK_NULL_HANDLE;
@@ -9818,6 +9860,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   PushBufferMemoryBarrier(readback.buffers[write_index], 0, written_length,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+  readback.submission_written[write_index] = GetCurrentSubmission();
 
   bool use_delayed_sync =
       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
@@ -9915,10 +9958,6 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
   const uint64_t eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
                                             ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
                                             : 0;
-  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
-  fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
   for (auto it = buffer_map.begin(); it != buffer_map.end();) {
     ReadbackBuffer& readback = it->second;
     bool evict =
@@ -9933,25 +9972,7 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
       // current submission ("fast" copies every resolve, up to the last frame).
       for (uint32_t i = 0; i < 2; ++i) Fh1GiveBackReadback(readback, i, GetCurrentSubmission());
     }
-    fh1_frame_cost::Timer cost_timer(cost.readback_free_ms);
-    for (uint32_t i = 0; i < 2; ++i) {
-      if (readback.memories[i] != VK_NULL_HANDLE) ++cost.readback_buffers_freed;
-      if (readback.mapped_data[i] && readback.memories[i] != VK_NULL_HANDLE) {
-        dfn.vkUnmapMemory(device, readback.memories[i]);
-      }
-      if (readback.buffers[i] != VK_NULL_HANDLE) {
-        dfn.vkDestroyBuffer(device, readback.buffers[i], nullptr);
-      }
-      if (readback.memories[i] != VK_NULL_HANDLE) {
-        dfn.vkFreeMemory(device, readback.memories[i], nullptr);
-      }
-      readback.buffers[i] = VK_NULL_HANDLE;
-      readback.memories[i] = VK_NULL_HANDLE;
-      readback.mapped_data[i] = nullptr;
-      readback.sizes[i] = 0;
-      readback.submission_written[i] = 0;
-      readback.written_size[i] = 0;
-    }
+    for (uint32_t i = 0; i < 2; ++i) Fh1DestroyReadback(readback, i);
     it = buffer_map.erase(it);
   }
 }
