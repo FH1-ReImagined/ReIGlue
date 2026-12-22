@@ -31,11 +31,13 @@ class D3D12UploadBufferPool : public GraphicsUploadBufferPool {
                           ID3D12Resource** buffer_out, size_t* offset_out, size_t* size_out,
                           D3D12_GPU_VIRTUAL_ADDRESS* gpu_address_out);
 
-  // FH1 (#1093, ReIGlue 1450): the GPU address of every page the pool holds (the one being
-  // filled first, then the others), each page_size() bytes, for a device-lost report.
+  // FH1 (#1093, ReIGlue 1450): the GPU address of every page the pool holds, each page_size()
+  // bytes, for a device-lost report. With has_current_page(), the first one is the page being
+  // filled; without (a page filled up and no new one could be made), all are earlier pages.
   std::vector<D3D12_GPU_VIRTUAL_ADDRESS> GetPageGpuAddresses() const;
   size_t page_size() const { return page_size_; }
-  // Bytes used in the page being filled (the first one GetPageGpuAddresses gives).
+  bool has_current_page() const { return writable_first_ != nullptr; }
+  // Bytes used in the page being filled; meaningful only with has_current_page().
   size_t current_page_used() const { return current_page_used_; }
 
  protected:

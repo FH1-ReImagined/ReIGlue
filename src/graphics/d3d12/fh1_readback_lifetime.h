@@ -67,11 +67,11 @@ constexpr const char* AddressEventName(AddressEventKind kind) {
     case AddressEventKind::kReleased:
       return "destroyed";
     case AddressEventKind::kReleaseDeferred:
-      return "released, destroyed after submission";
+      return "released";
     case AddressEventKind::kKept:
       return "kept";
     case AddressEventKind::kLateQueued:
-      return "released, destroyed late after submission";
+      return "released (late)";
     case AddressEventKind::kLateDestroyed:
       return "destroyed late";
   }
@@ -98,11 +98,27 @@ class AddressRing {
   size_t size() const { return pushed_ < N ? size_t(pushed_) : N; }
   // 0 is the newest.
   const AddressEvent& Newest(size_t i) const { return events_[(pushed_ - 1 - i) % N]; }
+  // The oldest one still kept (the ring must not be empty).
+  const AddressEvent& Oldest() const { return Newest(size() - 1); }
 
  private:
   AddressEvent events_[N] = {};
   uint64_t pushed_ = 0;
 };
+
+// Whether an event's `until` applies: the submission a deferred free waits for (kReleaseDeferred,
+// kLateQueued), 0 for every other kind.
+constexpr bool HasUntil(AddressEventKind kind) {
+  return kind == AddressEventKind::kReleaseDeferred || kind == AddressEventKind::kLateQueued;
+}
+
+// The newest completed submission a live device reported: `completed` when it is below the open
+// submission `current` (a live fence never reaches it), else `last_live` (after a removal the
+// fence reads UINT64_MAX).
+constexpr uint64_t LiveCompletedSubmission(uint64_t completed, uint64_t current,
+                                           uint64_t last_live) {
+  return completed < current ? completed : last_live;
+}
 
 // How far `address` is from the range [start, start + size): 0 inside it.
 constexpr uint64_t RangeDistance(uint64_t start, uint64_t size, uint64_t address) {

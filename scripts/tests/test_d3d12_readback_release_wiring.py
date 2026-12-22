@@ -44,6 +44,37 @@ def function_body(source, name):
     raise AssertionError(name)
 
 
+GUARD = "if(readback_address_log_){"
+
+
+def inside_guard(flat, at):
+    """Whether position `at` of squashed source is inside the braces of the nearest
+    `if (readback_address_log_) {` before it (not after that block closed)."""
+    guard = flat.rfind(GUARD, 0, at)
+    if guard == -1:
+        return False
+    depth = 0
+    for char in flat[guard + len(GUARD) - 1 : at]:
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return False
+    return depth > 0
+
+
+def test_inside_guard_tells_a_closed_block():
+    assert inside_guard("if(readback_address_log_){x();Push(", len("if(readback_address_log_){x();"))
+    assert inside_guard(
+        "if(readback_address_log_){if(a){b();}Push(", len("if(readback_address_log_){if(a){b();}")
+    )
+    # A record right after a guarded block is outside it.
+    closed = "if(readback_address_log_){x();}Push("
+    assert not inside_guard(closed, len(closed) - len("Push("))
+    assert not inside_guard("Push(", 0)
+
+
 def all_sources():
     for path in list(SRC.rglob("*.cpp")) + list(SRC.rglob("*.h")):
         yield path, read(path)
@@ -242,12 +273,12 @@ def test_address_log_is_off_by_default_and_gated():
     ]
     assert [(path, count) for path, count in reads if count] == [(D3D12, 1)]
     assert "REXCVAR_GET(d3d12_readback_address_log)" in function_body(source, "SetupContext")
-    flat = squash(source)
+    # Without string literals, whose braces ("{}") are not blocks.
+    flat = squash(re.sub(r'"(?:\\.|[^"\\])*"', '""', source))
     pushes = [m.start() for m in re.finditer(r"ReadbackAddressRing\(\)\.Push\(", flat)]
     assert len(pushes) == 3, "the late destroy, the release, the creation"
     for at in pushes:
-        guard = flat.rfind("if(readback_address_log_){", 0, at)
-        assert guard != -1 and at - guard < 700, "every record behind the switch"
+        assert inside_guard(flat, at), "every record inside an if (readback_address_log_) block"
     lost = squash(function_body(source, "LogDeviceRemovalDiagnostics"))
     assert "if(readback_address_log_){LogReadbackAddressesNear(page_fault.PageFaultVA);}" in lost
     assert 'if(readback_address_log_){std::stringafter;' in lost

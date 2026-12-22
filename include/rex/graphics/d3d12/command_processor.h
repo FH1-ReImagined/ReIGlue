@@ -685,6 +685,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t readback_buffers_created_bytes_ = 0;
   // The buffer TakeKeptReadbackBuffer handed out last, to tell a reused one from a new one.
   ID3D12Resource* readback_buffer_last_taken_ = nullptr;
+  // d3d12_readback_address_log: the newest completed submission the live device reported (after a
+  // removal the fence reads UINT64_MAX), to date a deferred free against the fault.
+  uint64_t readback_last_live_completed_ = 0;
   struct KeptReadbackBuffer {
     ID3D12Resource* buffer;
     uint32_t size;

@@ -3506,6 +3506,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
   if (submission_completed_ < await_submission) {
     REXGPU_ERROR("Failed to await a submission completion Direct3D 12 fence");
   }
+  // 1450 (FH1 #1093), d3d12_readback_address_log: the last value a live device gave.
+  if (readback_address_log_) {
+    readback_last_live_completed_ = fh1_readback_lifetime::LiveCompletedSubmission(
+        submission_completed_, submission_current_, readback_last_live_completed_);
+  }
   if (submission_completed_ <= submission_completed_before) {
     // Not updated - no need to reclaim or download things.
     return;
@@ -5338,10 +5343,12 @@ bool D3D12CommandProcessor::ReleaseReadbackBuffer(ID3D12Resource* buffer, uint32
         : readback_release_mode_ == ReadbackReleaseMode::kLate ? AddressEventKind::kLateQueued
         : release_after                                        ? AddressEventKind::kReleaseDeferred
                                                                : AddressEventKind::kReleased;
+    // Only the two deferred frees wait for a submission.
     const uint64_t until = kind == AddressEventKind::kLateQueued
                                ? fh1_readback_lifetime::LateDestroySubmission(
                                      submission_current_, readback_release_delay_)
-                               : release_after;
+                           : kind == AddressEventKind::kReleaseDeferred ? release_after
+                                                                        : 0;
     ReadbackAddressRing().Push(
         {buffer->GetGPUVirtualAddress(), submission_current_, until, size, kind});
   }
@@ -5466,21 +5473,33 @@ void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address) con
       ++near_count;
     }
   }
+  // The fence may read UINT64_MAX by now: date the frees against the last value a live device gave.
+  const uint64_t last_done = readback_last_live_completed_;
   REXGPU_ERROR(
-      "Readback address log: {} events in all, the last {} kept, {} within 4 MB of the fault "
-      "(the open submission is {})",
-      ring.pushed(), ring.size(), near_count, submission_current_);
+      "Readback address log: {} events in all, the last {} kept (the oldest from submission {}), "
+      "{} within 4 MB of the fault; the open submission is {}, the last one the device reported "
+      "done is {}",
+      ring.pushed(), ring.size(), ring.size() ? ring.Oldest().submission : uint64_t(0), near_count,
+      submission_current_, last_done);
   for (size_t i = 0, shown = 0; i < ring.size() && shown < kMaxEvents; ++i) {
     const fh1_readback_lifetime::AddressEvent& event = ring.Newest(i);
     if (fh1_readback_lifetime::RangeDistance(event.address, event.size, fault_address) > kNear) {
       continue;
     }
     ++shown;
-    REXGPU_ERROR("Readback address log: 0x{:016X} {}K {} {}at submission {} ({} before now); {}",
-                 event.address, event.size >> 10,
-                 fh1_readback_lifetime::AddressEventName(event.kind),
-                 event.until ? fmt::format("{} ", event.until) : std::string(), event.submission,
-                 submission_current_ - event.submission, where(event.address, event.size));
+    // A deferred free: whether its submission was done by the last fence read of the live device
+    // (then it was freed at that read or later, the queue frees in order) or not (still
+    // allocated then).
+    std::string until;
+    if (fh1_readback_lifetime::HasUntil(event.kind)) {
+      until = fmt::format(", destroyed once submission {} is done ({} by submission {})",
+                          event.until, event.until <= last_done ? "done" : "not done", last_done);
+    }
+    REXGPU_ERROR(
+        "Readback address log: 0x{:016X} {}K {} at submission {} ({} before the open one){}; {}",
+        event.address, event.size >> 10, fh1_readback_lifetime::AddressEventName(event.kind),
+        event.submission, submission_current_ - event.submission, until,
+        where(event.address, event.size));
   }
   // The constants upload pages (root constant buffer views, no size limit): the nearest 6.
   if (constant_buffer_pool_) {
@@ -5495,11 +5514,16 @@ void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address) con
       return fh1_readback_lifetime::RangeDistance(pages[a], page_size, fault_address) <
              fh1_readback_lifetime::RangeDistance(pages[b], page_size, fault_address);
     });
-    REXGPU_ERROR("Constants upload pages: {} of {}K; the one being filled has {} bytes used",
-                 pages.size(), page_size >> 10, constant_buffer_pool_->current_page_used());
+    // The first page listed is the one being filled only while the pool has one (after a page
+    // fills up and a new one cannot be made, it has none).
+    const bool has_current_page = constant_buffer_pool_->has_current_page();
+    REXGPU_ERROR("Constants upload pages: {} of {}K; {}", pages.size(), page_size >> 10,
+                 has_current_page ? fmt::format("the one being filled has {} bytes used",
+                                                constant_buffer_pool_->current_page_used())
+                                  : std::string("none being filled"));
     for (size_t i = 0; i < std::min(order.size(), size_t(6)); ++i) {
       REXGPU_ERROR("Constants upload page{}: 0x{:016X} to 0x{:016X}; {}",
-                   order[i] == 0 ? " (being filled)" : "", pages[order[i]],
+                   has_current_page && order[i] == 0 ? " (being filled)" : "", pages[order[i]],
                    pages[order[i]] + page_size, where(pages[order[i]], page_size));
     }
   }

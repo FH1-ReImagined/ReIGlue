@@ -82,6 +82,25 @@ int main() {
   short_ring.Push({0x10000, 7, 9, 1024, t::AddressEventKind::kReleaseDeferred});
   assert(short_ring.size() == 1 && short_ring.Newest(0).until == 9);
   assert(t::AddressEventName(t::AddressEventKind::kKept)[0] == 'k');
+  // The oldest kept: the first pushed until the ring wraps, then the oldest not overwritten.
+  assert(short_ring.Oldest().submission == 7);
+  assert(ring.Oldest().submission == 3);
+
+  // Only the two deferred frees carry the submission they wait for.
+  static_assert(t::HasUntil(t::AddressEventKind::kReleaseDeferred));
+  assert(t::HasUntil(t::AddressEventKind::kLateQueued));
+  assert(!t::HasUntil(t::AddressEventKind::kKept) && !t::HasUntil(t::AddressEventKind::kCreated));
+  assert(!t::HasUntil(t::AddressEventKind::kReused) &&
+         !t::HasUntil(t::AddressEventKind::kReleased));
+  assert(!t::HasUntil(t::AddressEventKind::kLateDestroyed));
+
+  // The last completed submission a live device gave: a live fence stays below the open one;
+  // after a removal it reads UINT64_MAX and the earlier value stays.
+  static_assert(t::LiveCompletedSubmission(41, 46, 40) == 41);
+  assert(t::LiveCompletedSubmission(45, 46, 41) == 45);
+  assert(t::LiveCompletedSubmission(UINT64_MAX, 46, 45) == 45);
+  assert(t::LiveCompletedSubmission(46, 46, 45) == 45);
+  assert(t::LiveCompletedSubmission(0, 1, 0) == 0);
 
   std::printf("d3d12.readback_lifetime: ok\n");
   return 0;
