@@ -88,8 +88,8 @@ struct Frame {
   uint32_t cpu_invalidations = 0;
   double cpu_invalidation_ms = 0;  // SharedMemory's invalidation callback for them
   // FH1 (#607, patch 1460): which thread a frame waits for. Kept only while
-  // fh1_frame_cost::ThreadTimersOn() (fh1_frame_cost_csv.h: the CSV is written, or the minute
-  // line is logged); 0 otherwise and where a renderer cannot measure them.
+  // fh1_frame_cost::ThreadTimersOn() (fh1_frame_cost_csv.h: while the frame cost CSV is
+  // written); 0 otherwise and where a renderer cannot measure them.
   // - decoder_cpu_ms: with gpu_split_command_processor, the decoder thread's ("GPU Commands")
   //   CPU time between the swaps it decodes, from the same clocks as cpu_ms (which is then the
   //   recorder's). 0 without the split: the decode is part of cpu_ms.

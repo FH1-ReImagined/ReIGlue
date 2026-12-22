@@ -338,6 +338,13 @@ def test_thread_timers_read_clocks_only_when_on():
              "fh1_times]() {", "fh1_times.AddTo(fh1_frame_cost::Current());", "IssueSwap(")
     clock_reads_gated(swap, "ThreadTimersOn")
     assert "exchange(" not in swap
+    # Without the timers the recorded call carries the game waits only, and its size is checked
+    # against std::function's inline storage (MSVC STL); the four numbers only with the timers.
+    in_order(swap, "if (!fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {",
+             "const double guest_wait_ms = fh1_times.guest_wait_ms;",
+             "frame_tag, guest_wait_ms]() {",
+             "static_assert(sizeof(swap) <= 6 * sizeof(void*),", "RecordCall(std::move(swap));",
+             "} else {", "frame_tag, fh1_times]() {")
     # Vulkan's present wait: timed only past the fast path, with the gate.
     await_steps = function_body(read(VULKAN), "void VulkanCommandProcessor::AwaitPresentSteps(")
     in_order(await_steps, "== present_steps_queued_) {", "return;",

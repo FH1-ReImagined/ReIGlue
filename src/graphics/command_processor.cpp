@@ -2352,13 +2352,35 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
       fh1_dec.clock.Untimed();
     }
     const fh1_frame_cost::DecoderTimes fh1_times = fh1_dec.times.Take();
-    RecordCall(
-        [this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag, fh1_times]() {
-          fh1_times.AddTo(fh1_frame_cost::Current());
-          rexui_SetNextGuestOutputTag(frame_tag);
-          IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-          rexui_SetNextGuestOutputTag(0);
-        });
+    // The recorded call stays small for players: std::function keeps a callable inline only up
+    // to a few pointers (MSVC's STL: 7 pointers of space less 1 for its vtable pointer, so 48
+    // bytes on 64-bit; libstdc++ only 2 pointers), and a bigger one is a heap allocation per
+    // swap. Without the timers (no CSV) only the game waits go (32 bytes, under MSVC's bound,
+    // as before 1460's 24); with them all four numbers (56 bytes, an allocation per swap only
+    // while the CSV is written). Without the timers the store part and the time with the ring
+    // empty are 0 (not kept), or the rest of a minute the gate went off in (dropped).
+    if (!fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {
+      const double guest_wait_ms = fh1_times.guest_wait_ms;
+      auto swap = [this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag,
+                   guest_wait_ms]() {
+        fh1_frame_cost::Current().guest_wait_ms += guest_wait_ms;
+        rexui_SetNextGuestOutputTag(frame_tag);
+        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        rexui_SetNextGuestOutputTag(0);
+      };
+      static_assert(sizeof(swap) <= 6 * sizeof(void*),
+                    "the players' swap call must fit std::function's inline storage (MSVC STL: "
+                    "6 pointers for the callable)");
+      RecordCall(std::move(swap));
+    } else {
+      RecordCall(
+          [this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag, fh1_times]() {
+            fh1_times.AddTo(fh1_frame_cost::Current());
+            rexui_SetNextGuestOutputTag(frame_tag);
+            IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+            rexui_SetNextGuestOutputTag(0);
+          });
+    }
     if (fh1_ledger_dec_) [[unlikely]]
       Fh1LedgerAfterSwap();  // FH1 (0670): the swap's own work, a label of its own
     PublishRecordBatch();
