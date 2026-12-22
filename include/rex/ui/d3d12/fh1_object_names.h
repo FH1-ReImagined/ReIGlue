@@ -4,17 +4,22 @@
 // On an Intel UHD laptop with Intel's 2020 driver the Direct3D 12 renderer lost the device with a
 // GPU page fault, and DRED (Device Removed Extended Data, on by default through
 // gpu_device_lost_breadcrumbs) said what was at the fault address only as
-// "freed there lately: unnamed (type 34)": a resource, but which one could not be told, because
-// the renderer's objects had no names. Every object that can be in DRED's page fault lists (the
-// resources, heaps, descriptor heaps, pipeline states, command queue, allocators and lists,
-// fences and query heaps) now gets a short ASCII name when it is created: the kind of object,
-// what it is for and the facts that tell two of them apart (for a texture its guest address,
-// size, format and mips; for a render target its size, format, samples and key; for a pooled page
-// its pool and index). The names are set only while DRED or the debug layer is on
-// (rex::ui::d3d12::util::AreObjectNamesEnabled), the only times the runtime reports them.
+// "freed there lately: unnamed (type 34)": a resource, but which one could not be told. Most
+// resources (textures, buffers, pool pages, heaps) had no name, and the report read only the
+// narrow name (ObjectNameA), while the objects that did have one (render targets, the EDRAM
+// buffer, the pipelines) had a wide one, set with SetName: so "unnamed" did not rule those out
+// either. Every object that can be in DRED's page fault lists (the resources, heaps, descriptor
+// heaps, pipeline states, command queue, allocators and lists, fences and query heaps) now gets a
+// short ASCII name when it is created: the kind of object, what it is for and the facts that tell
+// two of them apart (for a texture its guest address, size, format and mips; for a render target
+// its size, format, samples and key; for a pooled page its pool and index), and the report reads
+// the wide name when there is no narrow one (NodeName). The names are set only while DRED or the
+// debug layer is on and d3d12_object_names (default on) is on (NamesWanted,
+// rex::ui::d3d12::util::AreObjectNamesEnabled); render targets are named always, as before.
 //
-// Formatting is std::vsnprintf into a fixed buffer on the stack (Name): no heap allocation, a
-// fraction of a microsecond against the tens of microseconds of a CreateCommittedResource.
+// Formatting is std::vsnprintf into a fixed buffer on the stack (Name), no heap allocation. The
+// time spent naming is counted, and logged when the count of names reaches 1024, 2048, 4096 and
+// so on (ShouldLogNameStats), at shutdown and in the device-lost report.
 //
 // DescribeAllocations puts one of DRED's page fault lists in words for the log: one line per
 // distinct name and type (with a count when the same one is listed more than once), in DRED's
@@ -165,6 +170,17 @@ inline Name PoolPageName(const char* pool, uint32_t index, uint64_t bytes) {
 inline Name DescriptorPageName(const char* pool, uint32_t index, uint32_t descriptors) {
   return Format("%s page %u %u", pool ? pool : "descriptors", unsigned(index),
                 unsigned(descriptors));
+}
+
+// Whether objects get names: only where something reports them (DRED, or the debug layer's
+// messages), and not when the d3d12_object_names setting turns them off.
+constexpr bool NamesWanted(bool names_setting, bool debug_layer, bool dred_enabled) {
+  return names_setting && (debug_layer || dred_enabled);
+}
+
+// The counts of names at which the naming time is logged: 1024 and every power of two after.
+constexpr bool ShouldLogNameStats(uint64_t names_set) {
+  return names_set >= 1024 && !(names_set & (names_set - 1));
 }
 
 // D3D12_DRED_ALLOCATION_TYPE in words.

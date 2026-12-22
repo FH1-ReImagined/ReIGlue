@@ -33,6 +33,14 @@ REXCVAR_DEFINE_BOOL(d3d12_break_on_warning, false, "UI/D3D12",
 
 REXCVAR_DECLARE(std::string, gpu_vendor);
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
+// FH1 (#1093): with DRED on (gpu_device_lost_breadcrumbs), the Direct3D 12 objects get names for
+// its page fault report. This turns the names off alone, DRED staying on: to measure their cost,
+// or as a way out should they ever slow a PC down. Render targets keep the name they always had.
+REXCVAR_DEFINE_BOOL(d3d12_object_names, true, "GPU",
+                    "With DRED on (gpu_device_lost_breadcrumbs) or the debug layer, name the "
+                    "Direct3D 12 objects so that a device-lost report says what was at a page "
+                    "fault's address")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_INT32(d3d12_adapter, -1, "UI/D3D12",
                      "Index of the DXGI adapter to use (-1 for the gpu_vendor one, else the one with "
@@ -254,7 +262,12 @@ bool D3D12Provider::Initialize() {
   }
   // FH1 (#1093): the objects get names (rex/ui/d3d12/fh1_object_names.h) only where something
   // reports them: DRED's page fault lists, or the debug layer's messages.
-  util::SetObjectNamesEnabled(debug || dred_enabled);
+  const bool names_wanted =
+      object_names::NamesWanted(REXCVAR_GET(d3d12_object_names), debug, dred_enabled);
+  util::SetObjectNamesEnabled(names_wanted);
+  if (dred_enabled && !names_wanted) {
+    REXLOG_INFO("Direct3D 12 object names off (d3d12_object_names=false), DRED stays on");
+  }
   // Create the DXGI factory.
   IDXGIFactory2* dxgi_factory;
   if (FAILED(pfn_create_dxgi_factory2_(debug ? DXGI_CREATE_FACTORY_DEBUG : 0,

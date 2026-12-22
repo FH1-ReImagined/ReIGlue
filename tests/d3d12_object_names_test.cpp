@@ -154,6 +154,28 @@ void TestTypeNames() {
   assert(std::string(n::DeviceStateName(1)) == "unknown");
 }
 
+void TestNamesWanted() {
+  // Names only where something reports them (DRED or the debug layer), and never with the
+  // d3d12_object_names setting off, even with DRED on.
+  assert(n::NamesWanted(true, false, true));
+  assert(n::NamesWanted(true, true, false));
+  assert(!n::NamesWanted(true, false, false));
+  assert(!n::NamesWanted(false, false, true));
+  assert(!n::NamesWanted(false, true, true));
+}
+
+void TestNameStatsLines() {
+  // The naming time is logged at 1024 names and every power of two after: a few lines a session.
+  assert(!n::ShouldLogNameStats(0) && !n::ShouldLogNameStats(1) && !n::ShouldLogNameStats(512));
+  assert(n::ShouldLogNameStats(1024) && n::ShouldLogNameStats(2048) &&
+         n::ShouldLogNameStats(uint64_t(1) << 20));
+  assert(!n::ShouldLogNameStats(1025) && !n::ShouldLogNameStats(3072));
+  int lines = 0;
+  for (uint64_t i = 1; i <= 100000; ++i)
+    lines += n::ShouldLogNameStats(i) ? 1 : 0;
+  assert(lines == 7);  // 1024 to 65536
+}
+
 void TestDescribeNone() {
   const std::vector<std::string> lines =
       n::DescribeAllocations<Node>(nullptr, "DRED page fault: ", "freed");
@@ -263,6 +285,8 @@ int main() {
   TestPoolNames();
   TestNodeName();
   TestTypeNames();
+  TestNamesWanted();
+  TestNameStatsLines();
   TestDescribeNone();
   TestDescribeGroups();
   TestDescribeOrder();

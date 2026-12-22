@@ -1702,6 +1702,8 @@ bool D3D12CommandProcessor::SetupContext() {
 }
 
 void D3D12CommandProcessor::ShutdownContext() {
+  // FH1 (#1093): how many objects got names and the time it took, for the cost on weak GPUs.
+  ui::d3d12::util::LogObjectNameStats("at shutdown");
   AwaitAllQueueOperationsCompletion();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
@@ -3509,6 +3511,7 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
       REXGPU_ERROR("DRED: no page fault");
     }
   }
+  ui::d3d12::util::LogObjectNameStats("at the device loss");
 }
 
 bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {

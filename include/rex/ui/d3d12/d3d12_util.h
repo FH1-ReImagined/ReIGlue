@@ -45,8 +45,8 @@ ID3D12PipelineState* CreateComputePipeline(ID3D12Device* device, const void* sha
                                            const char* name = nullptr);
 
 // FH1 (#1093): object names for DRED's page fault lists (rex/ui/d3d12/fh1_object_names.h). On
-// only while DRED or the debug layer is on (the provider sets it when it creates the device), so
-// that nothing is formatted otherwise.
+// only while DRED or the debug layer is on and d3d12_object_names is on (the provider sets it when
+// it creates the device, object_names::NamesWanted), so that nothing is formatted otherwise.
 void SetObjectNamesEnabled(bool enabled);
 bool AreObjectNamesEnabled();
 // Names the object with ASCII text (cut at object_names::kMaxLength); nothing when names are off
@@ -54,6 +54,13 @@ bool AreObjectNamesEnabled();
 void SetObjectName(ID3D12Object* object, const char* name);
 // printf-style; formats only when names are on.
 void SetObjectNameF(ID3D12Object* object, const char* format, ...) FH1_OBJECT_NAMES_PRINTF(2, 3);
+// Names the object even with names off (render targets, which were always named for graphics
+// captures); counted and timed only while names are on.
+void SetObjectNameAlways(ID3D12Object* object, const char* name);
+// The names set while names are on and the time spent setting them (formatting included), and a
+// log line with both ("when" says at which point).
+void GetObjectNameStats(uint64_t& names_set, uint64_t& nanoseconds);
+void LogObjectNameStats(const char* when);
 
 constexpr DXGI_FORMAT GetUintPow2DXGIFormat(uint32_t element_size_bytes_log2) {
   switch (element_size_bytes_log2) {

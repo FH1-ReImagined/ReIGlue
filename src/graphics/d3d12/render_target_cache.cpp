@@ -1619,9 +1619,9 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
     return nullptr;
   }
   // FH1 (#1093): "rt color 1280x720 s1 k_8_8_8_8 key 0x0028A000 base 0t pitch 80t", the host
-  // size and samples and the guest key, for DRED's page fault lists (was key.GetDebugName(), two
-  // allocations a render target, even with names unused).
-  if (ui::d3d12::util::AreObjectNamesEnabled()) {
+  // size and samples and the guest key, for DRED's page fault lists. Named always, as with
+  // key.GetDebugName() before (for graphics captures without DRED), now without heap allocations.
+  {
     ui::d3d12::object_names::RenderTargetFacts facts;
     facts.depth = key.is_depth;
     facts.width = uint32_t(resource_desc.Width);
@@ -1631,8 +1631,8 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
     facts.key = key.key;
     facts.base_tiles = key.base_tiles;
     facts.pitch_tiles = key.GetPitchTiles();
-    ui::d3d12::util::SetObjectName(resource.Get(),
-                                   ui::d3d12::object_names::RenderTargetName(facts).c_str());
+    ui::d3d12::util::SetObjectNameAlways(resource.Get(),
+                                         ui::d3d12::object_names::RenderTargetName(facts).c_str());
   }
 
   ui::d3d12::D3D12CpuDescriptorPool& descriptor_pool =
