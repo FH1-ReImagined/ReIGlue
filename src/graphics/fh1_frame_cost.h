@@ -18,6 +18,12 @@
 #include <string>
 #include <vector>
 
+namespace rex::runtime {
+// FH1 (#1176): declared in rex/system/mmio_handler.h, defined in the runtime; repeated here so this
+// header needs no runtime header. Only Background::Take() calls it.
+void TakeWriteFaultStats(uint64_t* count, uint64_t* ns);
+}  // namespace rex::runtime
+
 namespace rex::graphics::fh1_frame_cost {
 
 struct Frame {
@@ -63,8 +69,11 @@ struct Frame {
   uint32_t bg_pipelines = 0;     // real pipelines built on any thread (placeholders not counted)
   double bg_pipeline_ms = 0;     // their driver time, summed
   double bg_pipeline_max_ms = 0; // the longest one
-  uint32_t cpu_write_faults = 0;  // faults of guest writes to watched guest memory (any thread)
-  double cpu_write_fault_ms = 0;  // SharedMemory's invalidation callback for them
+  uint32_t cpu_write_faults = 0;  // guest write faults the access violation handler resolved
+  // (any thread; mostly watched guest memory). Their handling, summed over threads (#1176): the
+  // lock wait, the protection lookup, the callbacks and the unprotect
+  // (rex::runtime::TakeWriteFaultStats), not the OS's delivery.
+  double cpu_write_fault_ms = 0;
   uint32_t held = 0;           // not presented: draws were skipped for pipelines not ready
   uint32_t skipped_draws = 0;  // draws skipped for them
   uint32_t queued_ahead = 0;   // pipelines the lookahead started
@@ -136,10 +145,8 @@ struct Background {
   std::atomic<uint64_t> pipelines{0};
   std::atomic<uint64_t> pipeline_us{0};
   std::atomic<uint64_t> pipeline_max_us{0};
-  std::atomic<uint64_t> cpu_write_faults{0};
-  std::atomic<uint64_t> cpu_write_fault_us{0};
   std::atomic<uint64_t> cpu_invalidations{0};
-  std::atomic<uint64_t> cpu_invalidation_us{0};
+  std::atomic<uint64_t> cpu_invalidation_ns{0};
 
   void AddPipeline(uint64_t us) {
     pipelines.fetch_add(1, std::memory_order_relaxed);
@@ -148,23 +155,21 @@ struct Background {
     while (us > max && !pipeline_max_us.compare_exchange_weak(max, us, std::memory_order_relaxed)) {
     }
   }
-  void AddCpuWriteFault(uint64_t us) {
-    cpu_write_faults.fetch_add(1, std::memory_order_relaxed);
-    cpu_write_fault_us.fetch_add(us, std::memory_order_relaxed);
-  }
-  void AddCpuInvalidation(uint64_t us) {
+  void AddCpuInvalidation(uint64_t ns) {
     cpu_invalidations.fetch_add(1, std::memory_order_relaxed);
-    cpu_invalidation_us.fetch_add(us, std::memory_order_relaxed);
+    cpu_invalidation_ns.fetch_add(ns, std::memory_order_relaxed);
   }
   void Take(Frame& f) {
     f.bg_pipelines = uint32_t(pipelines.exchange(0, std::memory_order_relaxed));
     f.bg_pipeline_ms = double(pipeline_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
     f.bg_pipeline_max_ms = double(pipeline_max_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
-    f.cpu_write_faults = uint32_t(cpu_write_faults.exchange(0, std::memory_order_relaxed));
-    f.cpu_write_fault_ms = double(cpu_write_fault_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
+    uint64_t write_faults = 0, write_fault_ns = 0;
+    rex::runtime::TakeWriteFaultStats(&write_faults, &write_fault_ns);
+    f.cpu_write_faults = uint32_t(write_faults);
+    f.cpu_write_fault_ms = double(write_fault_ns) / 1e6;
     f.cpu_invalidations = uint32_t(cpu_invalidations.exchange(0, std::memory_order_relaxed));
     f.cpu_invalidation_ms =
-        double(cpu_invalidation_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
+        double(cpu_invalidation_ns.exchange(0, std::memory_order_relaxed)) / 1e6;
   }
 };
 
