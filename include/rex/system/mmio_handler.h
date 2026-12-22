@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -28,6 +30,17 @@ namespace rex::runtime {
 typedef uint32_t (*MMIOReadCallback)(void* ppc_context, void* callback_context, uint32_t addr);
 typedef void (*MMIOWriteCallback)(void* ppc_context, void* callback_context, uint32_t addr,
                                   uint32_t value);
+
+// FH1 (#1176): the write-watch faults the access violation handler resolved (a guest write to a
+// page watched for the GPU's copy, on any thread) and their time from the handler's start to its
+// end: the wait for the global critical region, the protection lookup, the invalidation callbacks
+// and the unprotect. The operating system's own delivery of the fault (the signal or exception and
+// the return to the guest) is not in it. Read and reset by the frame cost CSV (fh1_frame_cost.h).
+struct WriteWatchFaultStats {
+  std::atomic<uint64_t> count{0};
+  std::atomic<uint64_t> ns{0};
+};
+WriteWatchFaultStats& write_watch_fault_stats();
 
 struct MMIORange {
   uint32_t address;
