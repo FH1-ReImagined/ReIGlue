@@ -71,6 +71,12 @@ target_include_directories(d3d12_object_names_test PRIVATE ${PROJECT_SOURCE_DIR}
 add_test(NAME d3d12.object_names COMMAND d3d12_object_names_test)
 set_tests_properties(d3d12.object_names PROPERTIES TIMEOUT 60)
 
+# FH1 (1510, #1221): Direct3D's clear view on its 1x owner, the classifier's registers and
+# vertices, header only.
+add_executable(fh1_clear_view_test fh1_clear_view_test.cpp)
+target_include_directories(fh1_clear_view_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.clear_view COMMAND fh1_clear_view_test)
+
 # FH1 (0690): the scene surface's scope, routing rule, resolve bands and switches, header only.
 add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
 target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
