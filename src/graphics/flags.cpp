@@ -62,6 +62,16 @@ REXCVAR_DEFINE_INT32(forza_native_height, 0, "GPU",
     .range(0, 5040)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+// FH1 (#607, patch 1470): a measuring switch, to be removed once the saving is measured. The
+// deferred command streams (Vulkan, Direct3D 12) grow without zeroing the new words; on, every
+// new word is zeroed again as before, so the two can be alternated inside one run. Read at
+// each submission's start.
+REXCVAR_DEFINE_BOOL(fh1_deferred_stream_zero_fill, false, "GPU",
+                    "Testing: zero every new word of the deferred command streams as they grow, "
+                    "as before patch 1470 (a measuring switch: what is drawn does not change)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload)
+    .debug_only();
+
 // FH1 (#164): seam-safe sampling of the car paint's dirt map (SpirvShaderTranslator::
 // Fh1DirtSeamInterpolator), idea from ReGPU's Forza Motorsport 2 port (MIT).
 REXCVAR_DEFINE_BOOL(fh1_dirt_seam_fix, true, "GPU",

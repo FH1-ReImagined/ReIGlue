@@ -111,4 +111,7 @@ REXCVAR_DECLARE(bool, d3d12_readback_memexport);
 REXCVAR_DECLARE(bool, d3d12_readback_resolve);
 #endif  // REX_HAS_D3D12
 
+// FH1 (#607, patch 1470): testing, the deferred command streams' old zero-filling growth.
+REXCVAR_DECLARE(bool, fh1_deferred_stream_zero_fill);
+
 #define XE_GPU_FINE_GRAINED_DRAW_SCOPES 1

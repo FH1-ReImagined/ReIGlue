@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/graphics/uninitialized_allocator.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/api.h>
 #include <rex/graphics/vulkan/fh1_dlss.h>
@@ -37,6 +38,12 @@ class DeferredCommandBuffer {
  public:
   DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
                         size_t initial_size_bytes = 1024 * 1024);
+
+  // FH1 (#607, patch 1470): a command stream. It grows without zeroing the new words: every
+  // command writes the fields its replay reads (WriteCommand's caller); the padding between and
+  // after them is never read. uintmax_t to ensure uint64_t and pointer alignment of all
+  // structures.
+  using Stream = std::vector<uintmax_t, UninitializedAllocator<uintmax_t>>;
 
   void Reset();
   void CmdFh1Dlss(Fh1Dlss* effect, VkImage src, VkImage dst) {
@@ -182,8 +189,8 @@ class DeferredCommandBuffer {
 
   // The recorded commands, taken out for another thread to execute (threaded submission).
   struct Streams {
-    std::vector<uintmax_t> main;
-    std::vector<uintmax_t> hoisted;
+    Stream main;
+    Stream hoisted;
     bool native_upscale = false;
   };
   // Swaps the recorded commands with `streams` (normally empty ones, whose allocations are
@@ -858,10 +865,12 @@ class DeferredCommandBuffer {
 
   const VulkanCommandProcessor& command_processor_;
 
-  // uintmax_t to ensure uint64_t and pointer alignment of all structures.
-  std::vector<uintmax_t> command_stream_;
-  std::vector<uintmax_t> hoisted_stream_;
-  std::vector<uintmax_t>* write_stream_ = &command_stream_;
+  Stream command_stream_;
+  Stream hoisted_stream_;
+  Stream* write_stream_ = &command_stream_;
+  // FH1 (#607, patch 1470): fh1_deferred_stream_zero_fill, read at each Reset (a measuring
+  // switch: the old growth, which zeroed every new word).
+  bool fh1_zero_fill_ = false;
   bool native_upscale_ = false;
   const Fh1Breadcrumbs* fh1_breadcrumbs_ = nullptr;
   Fh1Work fh1_work_;

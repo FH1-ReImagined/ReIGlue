@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/graphics/uninitialized_allocator.h>
 #include <rex/literals.h>
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_api.h>
@@ -642,8 +643,12 @@ class DeferredCommandList {
 
   const D3D12CommandProcessor& command_processor_;
 
-  // uintmax_t to ensure uint64_t and pointer alignment of all structures.
-  std::vector<uintmax_t> command_stream_;
+  // uintmax_t to ensure uint64_t and pointer alignment of all structures. FH1 (#607, patch
+  // 1470): it grows without zeroing the new words; every command writes the fields Execute
+  // reads, and the padding between and after them is never read.
+  std::vector<uintmax_t, UninitializedAllocator<uintmax_t>> command_stream_;
+  // fh1_deferred_stream_zero_fill, read at each Reset (a measuring switch: the old growth).
+  bool fh1_zero_fill_ = false;
 };
 
 }  // namespace rex::graphics::d3d12
