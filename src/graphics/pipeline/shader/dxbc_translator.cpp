@@ -15,18 +15,30 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/graphics/pipeline/shader/dxbc.h>
 #include <rex/graphics/pipeline/shader/dxbc_translator.h>
+#include <rex/graphics/pipeline/shader/fh1_float_constant_index.h>
 #include <rex/graphics/xenos.h>
+#include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/graphics_provider.h>
 
 REXCVAR_DEFINE_BOOL(dxbc_switch, true, "GPU/Shader", "Use switch statements in DXBC");
 
 REXCVAR_DEFINE_BOOL(dxbc_source_map, false, "GPU/Shader", "Generate source maps for DXBC");
+
+// FH1 (1480, #1093): a test switch, to alternate the clamp with the old read on one build; it goes
+// away later. Read once per translator (the translators are made at startup).
+REXCVAR_DEFINE_BOOL(d3d12_float_constant_index_clamp, true, "GPU/D3D12",
+                    "Test switch: keep a0- and aL-relative float constant reads inside the 256 "
+                    "uploaded constants (Direct3D 12 does not bound them). false: the read of "
+                    "before, unclamped")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
 
 namespace rex::graphics {
 using namespace ucode;
@@ -73,6 +85,16 @@ DxbcShaderTranslator::DxbcShaderTranslator(ui::GraphicsProvider::GpuVendorID ven
       emit_source_map_(force_emit_source_map || REXCVAR_GET(dxbc_source_map)) {
   assert_not_zero(draw_resolution_scale_x);
   assert_not_zero(draw_resolution_scale_y);
+  float_constant_index_clamp_ = REXCVAR_GET(d3d12_float_constant_index_clamp);
+  static std::once_flag float_constant_index_logged;
+  std::call_once(float_constant_index_logged, [this]() {
+    REXGPU_INFO(
+        "Float constants: a0- and aL-relative reads {} (d3d12_float_constant_index_clamp={}, a "
+        "test switch)",
+        float_constant_index_clamp_ ? "clamped to the 256 uploaded constants"
+                                    : "unclamped, as before",
+        float_constant_index_clamp_);
+  });
   // Don't allocate again and again for the first shader.
   shader_code_.reserve(8192);
   shader_object_.reserve(16384);
@@ -1346,6 +1368,29 @@ dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
         index.index_ = float_constant_index;
       } else {
         assert_true(constant_register_map.float_dynamic_addressing);
+        if (float_constant_index_clamp_) {
+          // FH1 (1480, #1093): the float constants are a root constant buffer view, which
+          // Direct3D 12 does not bound, so the index is kept inside the float_count uploaded
+          // constants: the address register (a0 or aL) is clamped so that it plus the constant
+          // number, the index's immediate part, is in 0..float_count - 1. The temp is released
+          // by the caller after the read, as for a relatively addressed register above.
+          uint32_t constant_number = operand.storage_index;
+          uint32_t constant_count = constant_register_map.float_count;
+          assert_true(constant_number < constant_count);
+          uint32_t index_temp = PushSystemTemp();
+          temp_pushed_out = true;
+          dxbc::Src address_register =
+              operand.storage_addressing_mode ==
+                      InstructionStorageAddressingMode::kAddressRegisterRelative
+                  ? dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kWWWW)
+                  : dxbc::Src::R(system_temp_aL_, dxbc::Src::kXXXX);
+          a_.OpIMax(dxbc::Dest::R(index_temp, 0b0001), address_register,
+                    dxbc::Src::LI(fh1_float_constant_index::ClampLow(constant_number)));
+          a_.OpIMin(
+              dxbc::Dest::R(index_temp, 0b0001), dxbc::Src::R(index_temp, dxbc::Src::kXXXX),
+              dxbc::Src::LI(fh1_float_constant_index::ClampHigh(constant_number, constant_count)));
+          index = dxbc::Index(index_temp, 0, constant_number);
+        }
       }
       src = dxbc::Src::CB(cbuffer_index_float_constants_,
                           uint32_t(CbufferRegister::kFloatConstants), index);

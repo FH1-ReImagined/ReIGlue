@@ -916,6 +916,10 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // output.
   bool emit_source_map_;
 
+  // FH1 (1480, #1093): whether relative float constant reads are clamped to the uploaded constants
+  // (d3d12_float_constant_index_clamp, read in the constructor).
+  bool float_constant_index_clamp_ = true;
+
   // Vendor ID of the GPU manufacturer, for toggling unsupported features.
   ui::GraphicsProvider::GpuVendorID vendor_id_;
 

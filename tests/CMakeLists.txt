@@ -38,6 +38,12 @@ add_executable(d3d12_readback_lifetime_test d3d12_readback_lifetime_test.cpp)
 target_include_directories(d3d12_readback_lifetime_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/d3d12)
 add_test(NAME d3d12.readback_lifetime COMMAND d3d12_readback_lifetime_test)
 
+# FH1 (1480, #1093): the index of a relative float constant read and the bytes it reaches, header
+# only.
+add_executable(fh1_float_constant_index_test fh1_float_constant_index_test.cpp)
+target_include_directories(fh1_float_constant_index_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME gpu.float_constant_index COMMAND fh1_float_constant_index_test)
+
 # FH1 (1350, #1131): the device-lost report's draws after the unfinished one and the driver's
 # fault report in words, and taking VK_EXT_device_fault back out of the device creation, header
 # only.
@@ -288,3 +294,33 @@ if(REXGLUE_USE_VULKAN)
         RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
     add_test(NAME gpu.shader_switches COMMAND shader_switches_test)
 endif()
+
+# FH1 (1480, #1093): the DXBC translator clamps relative float constant reads to the uploaded
+# constants (d3d12_float_constant_index_clamp), on hand-written Xenos microcode; shaders without
+# them are the same DXBC with the switch on and off. Built from the plugin's translator sources (the
+# Direct3D 12 plugin exports none of them, and the other platforms build no DXBC); no GPU.
+add_executable(dxbc_float_constant_clamp_test dxbc_float_constant_clamp_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/util/draw.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator_alu.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator_fetch.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator_memexport.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator_om.cpp
+    ${PROJECT_SOURCE_DIR}/thirdparty/dxbc/DXBCChecksum.cpp)
+target_include_directories(dxbc_float_constant_clamp_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR} $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+target_compile_definitions(dxbc_float_constant_clamp_test PRIVATE
+    $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS> REX_INLINE_BIT_SCANS=1)
+target_compile_options(dxbc_float_constant_clamp_test PRIVATE -Wno-unused-variable)
+target_link_libraries(dxbc_float_constant_clamp_test PRIVATE rexruntime xxHash::xxhash)
+set_target_properties(dxbc_float_constant_clamp_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME gpu.dxbc_float_constant_clamp COMMAND dxbc_float_constant_clamp_test)
