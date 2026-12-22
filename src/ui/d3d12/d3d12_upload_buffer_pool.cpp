@@ -84,9 +84,9 @@ GraphicsUploadBufferPool::Page* D3D12UploadBufferPool::CreatePageImplementation(
   }
   // FH1 (#1093): "constants upload page 3 1024K".
   const uint32_t page_index = pages_created_++;
-  if (util::AreObjectNamesEnabled()) {
-    util::SetObjectName(buffer.Get(),
-                        object_names::PoolPageName(name_, page_index, page_size_).c_str());
+  const util::ObjectNameScope scope;
+  if (scope.on()) {
+    scope.Set(buffer.Get(), object_names::PoolPageName(name_, page_index, page_size_).c_str());
   }
   D3D12_RANGE read_range;
   read_range.Begin = 0;

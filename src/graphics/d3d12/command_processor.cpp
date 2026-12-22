@@ -3407,6 +3407,8 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
   }
   REXGPU_ERROR("D3D12 device removed: HRESULT 0x{:08X} - {}", static_cast<unsigned>(reason),
                reason_str);
+  // FH1 (#1093): before the DRED query, which can fail with names on (through the debug layer).
+  ui::d3d12::util::LogObjectNameStats("at the device loss");
 
   Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
   if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
@@ -3511,7 +3513,6 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
       REXGPU_ERROR("DRED: no page fault");
     }
   }
-  ui::d3d12::util::LogObjectNameStats("at the device loss");
 }
 
 bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {

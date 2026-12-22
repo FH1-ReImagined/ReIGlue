@@ -131,9 +131,10 @@ uint64_t D3D12DescriptorHeapPool::Request(uint64_t submission_index, uint64_t pr
     }
     // FH1 (#1093): "view heap page 2 32768", the page size in descriptors.
     const uint32_t page_index = pages_created_++;
-    if (util::AreObjectNamesEnabled()) {
-      util::SetObjectName(new_heap.Get(),
-                          object_names::DescriptorPageName(name_, page_index, page_size_).c_str());
+    const util::ObjectNameScope scope;
+    if (scope.on()) {
+      scope.Set(new_heap.Get(),
+                object_names::DescriptorPageName(name_, page_index, page_size_).c_str());
     }
     writable_first_ = new Page;
     writable_first_->heap = new_heap;

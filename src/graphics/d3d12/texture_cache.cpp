@@ -86,7 +86,9 @@ namespace {
 template <typename TextureKey>
 void NameTexture(ID3D12Resource* resource, const TextureKey& key, const D3D12_RESOURCE_DESC& desc,
                  bool as_2d) {
-  if (!ui::d3d12::util::AreObjectNamesEnabled()) {
+  // Made first, so that the time counted includes building the name.
+  const ui::d3d12::util::ObjectNameScope scope;
+  if (!scope.on()) {
     return;
   }
   ui::d3d12::object_names::TextureFacts facts;
@@ -105,7 +107,7 @@ void NameTexture(ID3D12Resource* resource, const TextureKey& key, const D3D12_RE
   facts.host_width = uint32_t(desc.Width);
   facts.host_height = desc.Height;
   facts.as_2d = as_2d;
-  ui::d3d12::util::SetObjectName(resource, ui::d3d12::object_names::TextureName(facts).c_str());
+  scope.Set(resource, ui::d3d12::object_names::TextureName(facts).c_str());
 }
 }  // namespace
 
@@ -594,8 +596,7 @@ bool D3D12TextureCache::Initialize() {
     }
     *(load_pipelines_[i].ReleaseAndGetAddressOf()) = ui::d3d12::util::CreateComputePipeline(
         device, current_load_shader_code.pShaderBytecode, current_load_shader_code.BytecodeLength,
-        load_root_signature_.Get(),
-        ui::d3d12::object_names::Format("texture load %u", unsigned(i)).c_str());
+        load_root_signature_.Get());
     if (!load_pipelines_[i]) {
       REXGPU_ERROR(
           "D3D12TextureCache: Failed to create the texture loading pipeline "
@@ -603,14 +604,14 @@ bool D3D12TextureCache::Initialize() {
           i);
       return false;
     }
+    ui::d3d12::util::SetObjectNameF(load_pipelines_[i].Get(), "texture load %u", unsigned(i));
     if (IsDrawResolutionScaled()) {
       const D3D12_SHADER_BYTECODE& current_load_shader_code_scaled = load_shader_code_scaled[i];
       if (current_load_shader_code_scaled.pShaderBytecode) {
         *(load_pipelines_scaled_[i].ReleaseAndGetAddressOf()) =
             ui::d3d12::util::CreateComputePipeline(
                 device, current_load_shader_code_scaled.pShaderBytecode,
-                current_load_shader_code_scaled.BytecodeLength, load_root_signature_.Get(),
-                ui::d3d12::object_names::Format("texture load %u scaled", unsigned(i)).c_str());
+                current_load_shader_code_scaled.BytecodeLength, load_root_signature_.Get());
         if (!load_pipelines_scaled_[i]) {
           REXGPU_ERROR(
               "D3D12TextureCache: Failed to create the resolution-scaled "
@@ -618,6 +619,8 @@ bool D3D12TextureCache::Initialize() {
               i);
           return false;
         }
+        ui::d3d12::util::SetObjectNameF(load_pipelines_scaled_[i].Get(), "texture load %u scaled",
+                                        unsigned(i));
       }
     }
   }

@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <utility>
 
 #include <rex/ui/d3d12/d3d12_provider.h>
@@ -46,19 +48,51 @@ ID3D12PipelineState* CreateComputePipeline(ID3D12Device* device, const void* sha
 
 // FH1 (#1093): object names for DRED's page fault lists (rex/ui/d3d12/fh1_object_names.h). On
 // only while DRED or the debug layer is on and d3d12_object_names is on (the provider sets it when
-// it creates the device, object_names::NamesWanted), so that nothing is formatted otherwise.
+// it creates the device, object_names::NamesWanted). With names off, every naming call below is
+// one load and a return and formats nothing, except render targets (ObjectNameScope::SetAlways),
+// which build their name always, as they did before.
 void SetObjectNamesEnabled(bool enabled);
 bool AreObjectNamesEnabled();
 // Names the object with ASCII text (cut at object_names::kMaxLength); nothing when names are off
-// or the object is null.
+// or the object is null. For fixed names: the time counted starts here.
 void SetObjectName(ID3D12Object* object, const char* name);
-// printf-style; formats only when names are on.
+// printf-style; formats only when names are on, and the time counted includes the formatting.
 void SetObjectNameF(ID3D12Object* object, const char* format, ...) FH1_OBJECT_NAMES_PRINTF(2, 3);
-// Names the object even with names off (render targets, which were always named for graphics
-// captures); counted and timed only while names are on.
-void SetObjectNameAlways(ID3D12Object* object, const char* name);
-// The names set while names are on and the time spent setting them (formatting included), and a
-// log line with both ("when" says at which point).
+// Names the object and counts the time since start (taken before the name was built). The object
+// is named whether names are on or not; ObjectNameScope calls it only as it should.
+void SetObjectNameSince(ID3D12Object* object, const char* name,
+                        std::chrono::steady_clock::time_point start, bool counted);
+
+// For a name built by the caller (a texture, a render target, a pool page): made before the name
+// is built, so that the time counted includes building it. With names off it reads the flag once
+// and holds no time.
+class ObjectNameScope {
+ public:
+  ObjectNameScope() : on_(AreObjectNamesEnabled()) {
+    if (on_) {
+      start_ = std::chrono::steady_clock::now();
+    }
+  }
+  bool on() const { return on_; }
+  // Names the object only while names are on.
+  void Set(ID3D12Object* object, const char* name) const {
+    if (on_) {
+      SetObjectNameSince(object, name, start_, true);
+    }
+  }
+  // Names the object even with names off (render targets, always named for graphics captures);
+  // counted only while names are on.
+  void SetAlways(ID3D12Object* object, const char* name) const {
+    SetObjectNameSince(object, name, start_, on_);
+  }
+
+ private:
+  bool on_;
+  std::chrono::steady_clock::time_point start_{};
+};
+
+// The names set while names are on and the time spent building and setting them, and a log line
+// with both ("when" says at which point).
 void GetObjectNameStats(uint64_t& names_set, uint64_t& nanoseconds);
 void LogObjectNameStats(const char* when);
 

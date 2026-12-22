@@ -1622,6 +1622,7 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
   // size and samples and the guest key, for DRED's page fault lists. Named always, as with
   // key.GetDebugName() before (for graphics captures without DRED), now without heap allocations.
   {
+    const ui::d3d12::util::ObjectNameScope scope;
     ui::d3d12::object_names::RenderTargetFacts facts;
     facts.depth = key.is_depth;
     facts.width = uint32_t(resource_desc.Width);
@@ -1631,8 +1632,7 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
     facts.key = key.key;
     facts.base_tiles = key.base_tiles;
     facts.pitch_tiles = key.GetPitchTiles();
-    ui::d3d12::util::SetObjectNameAlways(resource.Get(),
-                                         ui::d3d12::object_names::RenderTargetName(facts).c_str());
+    scope.SetAlways(resource.Get(), ui::d3d12::object_names::RenderTargetName(facts).c_str());
   }
 
   ui::d3d12::D3D12CpuDescriptorPool& descriptor_pool =

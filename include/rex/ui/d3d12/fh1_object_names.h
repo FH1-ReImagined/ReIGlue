@@ -15,11 +15,14 @@
 // its size, format, samples and key; for a pooled page its pool and index), and the report reads
 // the wide name when there is no narrow one (NodeName). The names are set only while DRED or the
 // debug layer is on and d3d12_object_names (default on) is on (NamesWanted,
-// rex::ui::d3d12::util::AreObjectNamesEnabled); render targets are named always, as before.
+// rex::ui::d3d12::util::AreObjectNamesEnabled). Render targets and the objects that already had
+// names (the EDRAM buffer, the guest and render target cache pipelines) are named always, as
+// before.
 //
-// Formatting is std::vsnprintf into a fixed buffer on the stack (Name), no heap allocation. The
-// time spent naming is counted, and logged when the count of names reaches 1024, 2048, 4096 and
-// so on (ShouldLogNameStats), at shutdown and in the device-lost report.
+// Formatting is std::vsnprintf into a fixed buffer on the stack (Name), no heap allocation. While
+// names are on, the time spent building and setting them is counted (util::ObjectNameScope,
+// SetObjectNameF), and logged when the count of names reaches 1024, 2048, 4096 and so on
+// (ShouldLogNameStats), at shutdown and in the device-lost report.
 //
 // DescribeAllocations puts one of DRED's page fault lists in words for the log: one line per
 // distinct name and type (with a count when the same one is listed more than once), in DRED's

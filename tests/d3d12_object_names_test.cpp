@@ -124,6 +124,9 @@ void TestPoolNames() {
   assert(std::string(n::PoolPageName("ui vertex upload", 0, 1000).c_str()) ==
          "ui vertex upload page 0 1000");
   assert(std::string(n::PoolPageName(nullptr, 1, 4096).c_str()) == "pool page 1 4K");
+  // Kilobytes only when whole: 1500 and 1536 bytes stay bytes.
+  assert(std::string(n::PoolPageName("p", 0, 1500).c_str()) == "p page 0 1500");
+  assert(std::string(n::PoolPageName("p", 0, 1536).c_str()) == "p page 0 1536");
   // Descriptor pages count descriptors, not bytes.
   assert(std::string(n::DescriptorPageName("view heap", 2, 32768).c_str()) ==
          "view heap page 2 32768");
@@ -141,6 +144,11 @@ void TestNodeName() {
                      L"a\x00F1"
                      L"b") == "a?b");
   assert(n::NodeName("a\nb", nullptr) == "a?b");
+  // At most 256 characters from either name (a broken name cannot flood the log).
+  const std::string long_a(300, 'n');
+  const std::wstring long_w(300, L'w');
+  assert(n::NodeName(long_a.c_str(), nullptr) == std::string(256, 'n'));
+  assert(n::NodeName(nullptr, long_w.c_str()) == std::string(256, 'w'));
 }
 
 void TestTypeNames() {

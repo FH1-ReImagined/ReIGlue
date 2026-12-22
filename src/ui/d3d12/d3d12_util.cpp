@@ -117,17 +117,15 @@ void SetObjectNameF(ID3D12Object* object, const char* format, ...) {
   CountName(start);
 }
 
-void SetObjectNameAlways(ID3D12Object* object, const char* name) {
+void SetObjectNameSince(ID3D12Object* object, const char* name,
+                        std::chrono::steady_clock::time_point start, bool counted) {
   if (!object || !name) {
     return;
   }
-  if (!AreObjectNamesEnabled()) {
-    SetNameNow(object, name);
-    return;
-  }
-  const auto start = std::chrono::steady_clock::now();
   SetNameNow(object, name);
-  CountName(start);
+  if (counted) {
+    CountName(start);
+  }
 }
 
 void GetObjectNameStats(uint64_t& names_set, uint64_t& nanoseconds) {

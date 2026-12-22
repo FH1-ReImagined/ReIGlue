@@ -34,12 +34,14 @@ REXCVAR_DEFINE_BOOL(d3d12_break_on_warning, false, "UI/D3D12",
 REXCVAR_DECLARE(std::string, gpu_vendor);
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
 // FH1 (#1093): with DRED on (gpu_device_lost_breadcrumbs), the Direct3D 12 objects get names for
-// its page fault report. This turns the names off alone, DRED staying on: to measure their cost,
-// or as a way out should they ever slow a PC down. Render targets keep the name they always had.
-REXCVAR_DEFINE_BOOL(d3d12_object_names, true, "GPU",
+// its page fault report. This turns the new names off alone, DRED staying on: to measure their
+// cost, or as a way out should they ever slow a PC down. Render targets and the objects that
+// already had names (the EDRAM buffer, the guest and render target cache pipelines) keep them.
+REXCVAR_DEFINE_BOOL(d3d12_object_names, true, "UI/D3D12",
                     "With DRED on (gpu_device_lost_breadcrumbs) or the debug layer, name the "
                     "Direct3D 12 objects so that a device-lost report says what was at a page "
-                    "fault's address")
+                    "fault's address (render targets and the objects that already had names keep "
+                    "them when off)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_INT32(d3d12_adapter, -1, "UI/D3D12",

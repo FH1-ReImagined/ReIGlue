@@ -43,10 +43,10 @@ D3D12CpuDescriptorPool::Descriptor D3D12CpuDescriptorPool::AllocateDescriptor() 
     return Descriptor();
   }
   // FH1 (#1093): "rt rtv heap page 0 2048", the page size in descriptors.
-  if (util::AreObjectNamesEnabled()) {
-    util::SetObjectName(
-        descriptor_heap,
-        object_names::DescriptorPageName(name_, uint32_t(heaps_.size()), heap_size).c_str());
+  const util::ObjectNameScope scope;
+  if (scope.on()) {
+    scope.Set(descriptor_heap,
+              object_names::DescriptorPageName(name_, uint32_t(heaps_.size()), heap_size).c_str());
   }
   heaps_.push_back(descriptor_heap);
   last_heap_allocated_ = 1;
