@@ -47,6 +47,61 @@ int main() {
   size_t high2 = 10;
   assert(t::RaiseHighWater(high2, 1000, 256) && high2 == 1000);
 
+  // 1450, late: destroyed `delay` submissions after the open one; with no delay, once the open
+  // one (at or past the last copy) is done.
+  static_assert(t::LateDestroySubmission(46, 600) == 646);
+  assert(t::LateDestroySubmission(46, 600) == 646);
+  assert(t::LateDestroySubmission(46, 0) == 46);
+  assert(t::LateDestroySubmission(1, 0) == 1);
+
+  // 1450, the log steps: 1 and each power of two, never 0.
+  static_assert(!t::IsLogStep(0));
+  assert(!t::IsLogStep(0));
+  assert(t::IsLogStep(1) && t::IsLogStep(2) && t::IsLogStep(4) && t::IsLogStep(1024));
+  assert(!t::IsLogStep(3) && !t::IsLogStep(5) && !t::IsLogStep(6) && !t::IsLogStep(1023));
+  assert(t::IsLogStep(uint64_t(1) << 63));
+
+  // 1450, the address log's distance: 0 inside, else bytes to the range (1 for the byte just
+  // past its end).
+  static_assert(t::RangeDistance(0x10000, 0x10000, 0x10000) == 0);
+  assert(t::RangeDistance(0x10000, 0x10000, 0x1FFFF) == 0);
+  assert(t::RangeDistance(0x10000, 0x10000, 0x20000) == 1);
+  assert(t::RangeDistance(0x10000, 0x10000, 0x20010) == 0x11);
+  assert(t::RangeDistance(0x10000, 0x10000, 0xFFF0) == 0x10);
+  assert(t::RangeDistance(0x10000, 0, 0x10000) == 1);
+
+  // 1450, the ring: newest first, the oldest overwritten past its size.
+  t::AddressRing<4> ring;
+  assert(ring.size() == 0 && ring.pushed() == 0);
+  for (uint64_t i = 1; i <= 6; ++i) {
+    ring.Push({i << 16, i, 0, 256 << 10, t::AddressEventKind::kCreated});
+  }
+  assert(ring.pushed() == 6 && ring.size() == 4);
+  assert(ring.Newest(0).submission == 6 && ring.Newest(3).submission == 3);
+  t::AddressRing<4> short_ring;
+  short_ring.Push({0x10000, 7, 9, 1024, t::AddressEventKind::kReleaseDeferred});
+  assert(short_ring.size() == 1 && short_ring.Newest(0).until == 9);
+  assert(t::AddressEventName(t::AddressEventKind::kKept)[0] == 'k');
+  // The oldest kept: the first pushed until the ring wraps, then the oldest not overwritten.
+  assert(short_ring.Oldest().submission == 7);
+  assert(ring.Oldest().submission == 3);
+
+  // Only the two deferred frees carry the submission they wait for.
+  static_assert(t::HasUntil(t::AddressEventKind::kReleaseDeferred));
+  assert(t::HasUntil(t::AddressEventKind::kLateQueued));
+  assert(!t::HasUntil(t::AddressEventKind::kKept) && !t::HasUntil(t::AddressEventKind::kCreated));
+  assert(!t::HasUntil(t::AddressEventKind::kReused) &&
+         !t::HasUntil(t::AddressEventKind::kReleased));
+  assert(!t::HasUntil(t::AddressEventKind::kLateDestroyed));
+
+  // The last completed submission a live device gave: a live fence stays below the open one;
+  // after a removal it reads UINT64_MAX and the earlier value stays.
+  static_assert(t::LiveCompletedSubmission(41, 46, 40) == 41);
+  assert(t::LiveCompletedSubmission(45, 46, 41) == 45);
+  assert(t::LiveCompletedSubmission(UINT64_MAX, 46, 45) == 45);
+  assert(t::LiveCompletedSubmission(46, 46, 45) == 45);
+  assert(t::LiveCompletedSubmission(0, 1, 0) == 0);
+
   std::printf("d3d12.readback_lifetime: ok\n");
   return 0;
 }
