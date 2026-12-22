@@ -88,11 +88,13 @@ void Line() {
   std::string line = MinuteLine(f);
   CHECK(Has(line, "GPU minute 1: 20.0 fps"));
   // The parts before it, as they were (the game's tools/test_frame_cost.cpp reads them).
-  CHECK(Has(line, "command processor 8.0 ms CPU (2.00 us a draw), 1.0 ms GPU waits, 5.0 ms game "
-                  "waits, 4000 draws"));
-  CHECK(Has(line, "memory watch nodes checked (0.0 writes); waits a frame: ring empty 3.0 ms, "
-                  "recorder's stores 2.0 ms (in the game waits), present steps 0.5 ms; decoder "
-                  "4.0 ms CPU (1.00 us a draw); a second: "));
+  CHECK(Has(line,
+            "command processor 8.0 ms CPU (2.00 us a draw), 1.0 ms GPU waits, 5.0 ms game "
+            "waits, 4000 draws"));
+  CHECK(Has(line,
+            "memory watch nodes checked (0.0 writes); waits a frame: ring empty 3.0 ms, "
+            "recorder's stores 2.0 ms (in the game waits), present steps 0.5 ms; decoder "
+            "4.0 ms CPU (1.00 us a draw); a second: "));
   // Words the game's test looks for elsewhere in the line are not in the clause.
   CHECK(!Has(line, "GPU memory") && !Has(line, "resident") && !Has(line, "clocks"));
   CHECK(!Has(line, " C ") && !Has(line, " W"));
@@ -100,12 +102,14 @@ void Line() {
   f.decoder_cpu_ms = 0;
   f.guest_wait_store_ms = 0;
   line = MinuteLine(f);
-  CHECK(Has(line, "(0.0 writes); waits a frame: ring empty 3.0 ms, recorder's stores 0.0 ms (in "
-                  "the game waits), present steps 0.5 ms; a second: "));
+  CHECK(Has(line,
+            "(0.0 writes); waits a frame: ring empty 3.0 ms, recorder's stores 0.0 ms (in "
+            "the game waits), present steps 0.5 ms; a second: "));
   CHECK(!Has(line, "decoder"));
   line = MinuteLine(Typical(50));
-  CHECK(Has(line, "; waits a frame: ring empty 0.0 ms, recorder's stores 0.0 ms (in the game "
-                  "waits), present steps 0.0 ms; a second: "));
+  CHECK(Has(line,
+            "; waits a frame: ring empty 0.0 ms, recorder's stores 0.0 ms (in the game "
+            "waits), present steps 0.0 ms; a second: "));
 }
 
 }  // namespace
