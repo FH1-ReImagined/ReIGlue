@@ -45,4 +45,74 @@ constexpr bool IsLogStep(uint64_t count) {
   return count && !(count & (count - 1));
 }
 
+// ReIGlue 1450, d3d12_readback_address_log: what happened to a readback buffer's address range,
+// kept in a small ring so a device-lost report can say what was at or next to the fault address
+// and how long ago.
+enum class AddressEventKind : uint8_t {
+  kCreated,          // a new buffer
+  kReused,           // a kept buffer handed out again (keep)
+  kReleased,         // destroyed at once (normal)
+  kReleaseDeferred,  // destroyed once submission `until` is done (normal)
+  kKept,             // put in the kept list (keep)
+  kLateQueued,       // destroyed once submission `until` is done (late)
+  kLateDestroyed,    // destroyed now (late)
+};
+
+constexpr const char* AddressEventName(AddressEventKind kind) {
+  switch (kind) {
+    case AddressEventKind::kCreated:
+      return "created";
+    case AddressEventKind::kReused:
+      return "reused from the kept list";
+    case AddressEventKind::kReleased:
+      return "destroyed";
+    case AddressEventKind::kReleaseDeferred:
+      return "released, destroyed after submission";
+    case AddressEventKind::kKept:
+      return "kept";
+    case AddressEventKind::kLateQueued:
+      return "released, destroyed late after submission";
+    case AddressEventKind::kLateDestroyed:
+      return "destroyed late";
+  }
+  return "?";
+}
+
+struct AddressEvent {
+  uint64_t address = 0;
+  uint64_t submission = 0;  // the open submission when it happened
+  uint64_t until = 0;       // kReleaseDeferred, kLateQueued: destroyed once this one is done
+  uint32_t size = 0;
+  AddressEventKind kind = AddressEventKind::kCreated;
+};
+
+// The last `N` events, the oldest overwritten.
+template <size_t N>
+class AddressRing {
+ public:
+  void Push(const AddressEvent& event) {
+    events_[pushed_ % N] = event;
+    ++pushed_;
+  }
+  uint64_t pushed() const { return pushed_; }
+  size_t size() const { return pushed_ < N ? size_t(pushed_) : N; }
+  // 0 is the newest.
+  const AddressEvent& Newest(size_t i) const { return events_[(pushed_ - 1 - i) % N]; }
+
+ private:
+  AddressEvent events_[N] = {};
+  uint64_t pushed_ = 0;
+};
+
+// How far `address` is from the range [start, start + size): 0 inside it.
+constexpr uint64_t RangeDistance(uint64_t start, uint64_t size, uint64_t address) {
+  if (address < start) {
+    return start - address;
+  }
+  if (address - start < size) {
+    return 0;
+  }
+  return address - (start + size) + 1;
+}
+
 }  // namespace rex::graphics::d3d12::fh1_readback_lifetime

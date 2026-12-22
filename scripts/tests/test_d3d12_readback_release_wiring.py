@@ -152,9 +152,14 @@ def test_every_readback_release_site_consults_the_switch():
         "ReleaseReadbackBuffer(rb.buffers[write_index],rb.sizes[write_index],"
         "rb.submission_written[write_index]);"
     ) in resolve
+    # A buffer the memory export fast path made or took goes back the same way when Map or the
+    # wait fails: nothing there releases a readback buffer past the switch.
+    memexport = squash(function_body(source, "IssueDraw_MemexportReadbackFastPath"))
+    assert "->Release()" not in memexport
+    assert memexport.count("ReleaseReadbackBuffer(buffer,size,0);") == 2
     # Outside these and ShutdownContext nothing touches a map's buffers' lifetime.
     calls = len(re.findall(r"\bReleaseReadbackBuffer\(", source))
-    assert calls == 1 + 4, "the definition and the four release sites"
+    assert calls == 1 + 4 + 2, "the definition, the four release sites, the two failure paths"
 
 
 def test_every_readback_creation_asks_for_a_kept_buffer_first():
@@ -169,6 +174,12 @@ def test_every_readback_creation_asks_for_a_kept_buffer_first():
             "ID3D12Resource*buffer=TakeKeptReadbackBuffer(size);if(!buffer&&FAILED("
             "device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,"
         ) in flat, name
+        assert "NoteReadbackBufferObtained(buffer,size);" in flat, name
+    note = squash(function_body(source, "NoteReadbackBufferObtained"))
+    # Nothing to do in normal mode without the address log.
+    assert note.startswith(
+        "{if(readback_release_mode_==ReadbackReleaseMode::kNormal&&!readback_address_log_){return;}"
+    )
     take = squash(function_body(source, "TakeKeptReadbackBuffer"))
     # With normal (and late) nothing is ever handed out: the creation is the one of before.
     assert take.startswith(
@@ -189,10 +200,7 @@ def test_log_lines_and_shutdown_know_the_kept_and_delayed_buffers():
     assert "released when it was done{}" in lost
     assert "readback_buffers_evicted_in_flight_, ReadbackReleaseReport());" in lost
     fence = squash(function_body(source, "CheckSubmissionFence"))
-    assert (
-        "while(!readback_buffers_late_.empty()&&readback_buffers_late_.front()."
-        "destroy_after_submission<=submission_completed_)"
-    ) in fence
+    assert "readback_buffers_late_.front().destroy_after_submission<=submission_completed_" in fence
     shutdown = squash(function_body(source, "ShutdownContext"))
     assert shutdown.startswith("{AwaitAllQueueOperationsCompletion();")
     assert "for(constKeptReadbackBuffer&kept:readback_buffers_kept_){kept.buffer->Release();}" in shutdown
@@ -200,3 +208,48 @@ def test_log_lines_and_shutdown_know_the_kept_and_delayed_buffers():
     lifetime = read(LIFETIME)
     assert "constexpr uint64_t LateDestroySubmission(" in lifetime
     assert "constexpr bool IsLogStep(" in lifetime
+
+
+def test_late_list_is_not_drained_after_a_device_removal():
+    fence = squash(function_body(read(D3D12), "CheckSubmissionFence"))
+    # The fence reads UINT64_MAX after a removal; a live device never completes the open one.
+    assert (
+        "while(!readback_buffers_late_.empty()&&submission_completed_<submission_current_&&"
+        "readback_buffers_late_.front().destroy_after_submission<=submission_completed_)"
+    ) in fence
+
+
+def test_kept_and_late_buffers_are_renamed():
+    body = squash(function_body(read(D3D12), "ReleaseReadbackBuffer"))
+    keep = body[body.index("caseReadbackReleaseMode::kKeep:") : body.index("caseReadbackReleaseMode::kLate:")]
+    late = body[body.index("caseReadbackReleaseMode::kLate:") : body.index("default:")]
+    assert 'SetObjectNameF(buffer,"keptreadback%uK",unsigned(size>>10));' in keep
+    assert 'SetObjectNameF(buffer,"latereadback%uK",unsigned(size>>10));' in late
+
+
+def test_address_log_is_off_by_default_and_gated():
+    source = read(D3D12)
+    definition = re.search(
+        r"REXCVAR_DEFINE_BOOL\(\s*d3d12_readback_address_log,\s*false,\s*\"GPU/D3D12\","
+        r"(.*?\.debug_only\(\);)",
+        source,
+        re.S,
+    )
+    assert definition and "REXCVAR_DEFINE" not in definition.group(1)
+    reads = [
+        (path, len(re.findall(r"REXCVAR_GET\(d3d12_readback_address_log\)", text)))
+        for path, text in all_sources()
+    ]
+    assert [(path, count) for path, count in reads if count] == [(D3D12, 1)]
+    assert "REXCVAR_GET(d3d12_readback_address_log)" in function_body(source, "SetupContext")
+    flat = squash(source)
+    pushes = [m.start() for m in re.finditer(r"ReadbackAddressRing\(\)\.Push\(", flat)]
+    assert len(pushes) == 3, "the late destroy, the release, the creation"
+    for at in pushes:
+        guard = flat.rfind("if(readback_address_log_){", 0, at)
+        assert guard != -1 and at - guard < 700, "every record behind the switch"
+    lost = squash(function_body(source, "LogDeviceRemovalDiagnostics"))
+    assert "if(readback_address_log_){LogReadbackAddressesNear(page_fault.PageFaultVA);}" in lost
+    assert 'if(readback_address_log_){std::stringafter;' in lost
+    assert lost.count("LogReadbackAddressesNear(") == 1
+    assert flat.count("LogReadbackAddressesNear(") == 2, "the definition and the one call"

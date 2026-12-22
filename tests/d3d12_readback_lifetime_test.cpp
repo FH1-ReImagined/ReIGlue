@@ -47,6 +47,42 @@ int main() {
   size_t high2 = 10;
   assert(t::RaiseHighWater(high2, 1000, 256) && high2 == 1000);
 
+  // 1450, late: destroyed `delay` submissions after the open one; with no delay, once the open
+  // one (at or past the last copy) is done.
+  static_assert(t::LateDestroySubmission(46, 600) == 646);
+  assert(t::LateDestroySubmission(46, 600) == 646);
+  assert(t::LateDestroySubmission(46, 0) == 46);
+  assert(t::LateDestroySubmission(1, 0) == 1);
+
+  // 1450, the log steps: 1 and each power of two, never 0.
+  static_assert(!t::IsLogStep(0));
+  assert(!t::IsLogStep(0));
+  assert(t::IsLogStep(1) && t::IsLogStep(2) && t::IsLogStep(4) && t::IsLogStep(1024));
+  assert(!t::IsLogStep(3) && !t::IsLogStep(5) && !t::IsLogStep(6) && !t::IsLogStep(1023));
+  assert(t::IsLogStep(uint64_t(1) << 63));
+
+  // 1450, the address log's distance: 0 inside, else bytes to the range (1 for the byte just
+  // past its end).
+  static_assert(t::RangeDistance(0x10000, 0x10000, 0x10000) == 0);
+  assert(t::RangeDistance(0x10000, 0x10000, 0x1FFFF) == 0);
+  assert(t::RangeDistance(0x10000, 0x10000, 0x20000) == 1);
+  assert(t::RangeDistance(0x10000, 0x10000, 0x20010) == 0x11);
+  assert(t::RangeDistance(0x10000, 0x10000, 0xFFF0) == 0x10);
+  assert(t::RangeDistance(0x10000, 0, 0x10000) == 1);
+
+  // 1450, the ring: newest first, the oldest overwritten past its size.
+  t::AddressRing<4> ring;
+  assert(ring.size() == 0 && ring.pushed() == 0);
+  for (uint64_t i = 1; i <= 6; ++i) {
+    ring.Push({i << 16, i, 0, 256 << 10, t::AddressEventKind::kCreated});
+  }
+  assert(ring.pushed() == 6 && ring.size() == 4);
+  assert(ring.Newest(0).submission == 6 && ring.Newest(3).submission == 3);
+  t::AddressRing<4> short_ring;
+  short_ring.Push({0x10000, 7, 9, 1024, t::AddressEventKind::kReleaseDeferred});
+  assert(short_ring.size() == 1 && short_ring.Newest(0).until == 9);
+  assert(t::AddressEventName(t::AddressEventKind::kKept)[0] == 'k');
+
   std::printf("d3d12.readback_lifetime: ok\n");
   return 0;
 }

@@ -400,6 +400,12 @@ class D3D12CommandProcessor : public CommandProcessor {
   // The bytes of the readback buffers in use (both maps' slots and the single buffer), so the
   // test's log lines give what keep or late cost on top.
   uint64_t ReadbackBytesInUse() const;
+  // At each creation site, once the buffer is there (new or taken from the kept list): counts
+  // what keep holds and, with d3d12_readback_address_log, records the address. Nothing in normal
+  // mode without the log.
+  void NoteReadbackBufferObtained(ID3D12Resource* buffer, uint32_t size);
+  // d3d12_readback_address_log: the readback events and constants upload pages near the fault.
+  void LogReadbackAddressesNear(uint64_t fault_address) const;
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
@@ -672,6 +678,13 @@ class D3D12CommandProcessor : public CommandProcessor {
   // 1450 (FH1 #1093): d3d12_readback_release and its delay, read once in SetupContext.
   ReadbackReleaseMode readback_release_mode_ = ReadbackReleaseMode::kNormal;
   uint64_t readback_release_delay_ = 0;
+  // d3d12_readback_address_log, read once in SetupContext.
+  bool readback_address_log_ = false;
+  // keep: the bytes of every readback buffer made, so of all kept and in use together (keep
+  // destroys none before shutdown).
+  uint64_t readback_buffers_created_bytes_ = 0;
+  // The buffer TakeKeptReadbackBuffer handed out last, to tell a reused one from a new one.
+  ID3D12Resource* readback_buffer_last_taken_ = nullptr;
   struct KeptReadbackBuffer {
     ID3D12Resource* buffer;
     uint32_t size;

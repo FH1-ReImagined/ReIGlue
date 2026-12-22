@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <rex/ui/d3d12/d3d12_provider.h>
 #include <rex/ui/graphics_upload_buffer_pool.h>
 
@@ -28,6 +30,13 @@ class D3D12UploadBufferPool : public GraphicsUploadBufferPool {
   uint8_t* RequestPartial(uint64_t submission_index, size_t size, size_t alignment,
                           ID3D12Resource** buffer_out, size_t* offset_out, size_t* size_out,
                           D3D12_GPU_VIRTUAL_ADDRESS* gpu_address_out);
+
+  // FH1 (#1093, ReIGlue 1450): the GPU address of every page the pool holds (the one being
+  // filled first, then the others), each page_size() bytes, for a device-lost report.
+  std::vector<D3D12_GPU_VIRTUAL_ADDRESS> GetPageGpuAddresses() const;
+  size_t page_size() const { return page_size_; }
+  // Bytes used in the page being filled (the first one GetPageGpuAddresses gives).
+  size_t current_page_used() const { return current_page_used_; }
 
  protected:
   Page* CreatePageImplementation() override;

@@ -86,6 +86,14 @@ REXCVAR_DEFINE_UINT32(d3d12_readback_release_delay, 600, "GPU/D3D12",
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
     .debug_only();
 
+REXCVAR_DEFINE_BOOL(d3d12_readback_address_log, false, "GPU/D3D12",
+                    "Test switch: keep the GPU addresses of the last readback buffers made and "
+                    "released, and at a device loss with a page fault log the ones near the fault "
+                    "address, the constants upload pages near it and the operations after the one "
+                    "the GPU was on")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
 REXCVAR_DEFINE_INT32(d3d12_submission_draw_limit, -1, "GPU/D3D12",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into Windows' 2 s GPU timeout): "
@@ -111,6 +119,14 @@ namespace shaders {
 }  // namespace shaders
 
 namespace {
+// 1450 (FH1 #1093), d3d12_readback_address_log: the last readback buffer events (one command
+// processor per process).
+constexpr size_t kReadbackAddressRingSize = 512;
+fh1_readback_lifetime::AddressRing<kReadbackAddressRingSize>& ReadbackAddressRing() {
+  static fh1_readback_lifetime::AddressRing<kReadbackAddressRingSize> ring;
+  return ring;
+}
+
 // FH1 (#1093): the guest command allocators, numbered in creation order, for DRED's lists.
 void NameGuestCommandAllocator(ID3D12CommandAllocator* command_allocator) {
   static uint32_t command_allocators_created = 0;
@@ -1023,6 +1039,13 @@ bool D3D12CommandProcessor::SetupContext() {
                              : release_mode == "late" ? ReadbackReleaseMode::kLate
                                                       : ReadbackReleaseMode::kNormal;
     readback_release_delay_ = REXCVAR_GET(d3d12_readback_release_delay);
+    readback_address_log_ = REXCVAR_GET(d3d12_readback_address_log);
+    if (readback_address_log_) {
+      REXGPU_WARN(
+          "Readback buffers: address log on (d3d12_readback_address_log, a test switch): the "
+          "last {} readback events are kept for a device-lost report",
+          kReadbackAddressRingSize);
+    }
     if (readback_release_mode_ == ReadbackReleaseMode::kKeep) {
       REXGPU_WARN(
           "Readback buffers: release mode keep (d3d12_readback_release, a test switch): a resolve "
@@ -3079,18 +3102,21 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
     ui::d3d12::util::SetObjectNameF(buffer, "memexport readback 0x%016llX slot %u %uK",
                                     static_cast<unsigned long long>(readback_key), unsigned(index),
                                     unsigned(size >> 10));
+    NoteReadbackBufferObtained(buffer, size);
 
     D3D12_RANGE read_range = {0, size};
     void* mapped_data = nullptr;
+    // 1450 (FH1 #1093): on a failure the buffer goes back through ReleaseReadbackBuffer, a plain
+    // Release in normal mode (no copy into it yet), so keep never frees one it may have taken.
     if (FAILED(buffer->Map(0, &read_range, &mapped_data))) {
-      buffer->Release();
+      ReleaseReadbackBuffer(buffer, size, 0);
       return false;
     }
 
     if (readback.buffers[index]) {
       if (!AwaitAllQueueOperationsCompletion()) {
         buffer->Unmap(0, nullptr);
-        buffer->Release();
+        ReleaseReadbackBuffer(buffer, size, 0);
         return false;
       }
       if (readback.mapped_data[index]) {
@@ -3206,6 +3232,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     ui::d3d12::util::SetObjectNameF(buffer, "resolve readback 0x%016llX slot %u %uK",
                                     static_cast<unsigned long long>(resolve_key),
                                     unsigned(write_index), unsigned(size >> 10));
+    NoteReadbackBufferObtained(buffer, size);
     if (rb.buffers[write_index]) {
       if (rb.mapped_data[write_index]) {
         rb.buffers[write_index]->Unmap(0, nullptr);
@@ -3519,10 +3546,17 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     resources_for_deletion_.front().second->Release();
     resources_for_deletion_.pop_front();
   }
-  // 1450 (FH1 #1093): d3d12_readback_release=late (always empty otherwise).
-  while (!readback_buffers_late_.empty() &&
+  // 1450 (FH1 #1093): d3d12_readback_release=late (always empty otherwise). After a device
+  // removal the fence reads UINT64_MAX, past every submission made: then nothing is destroyed, so
+  // the device-lost report still sees the waiting buffers and no free lands after the fault.
+  while (!readback_buffers_late_.empty() && submission_completed_ < submission_current_ &&
          readback_buffers_late_.front().destroy_after_submission <= submission_completed_) {
     const LateReadbackBuffer& late = readback_buffers_late_.front();
+    if (readback_address_log_) {
+      ReadbackAddressRing().Push({late.buffer->GetGPUVirtualAddress(), submission_current_, 0,
+                                  late.size,
+                                  fh1_readback_lifetime::AddressEventKind::kLateDestroyed});
+    }
     late.buffer->Release();
     readback_buffers_late_bytes_ -= late.size;
     readback_buffers_late_.pop_front();
@@ -3641,6 +3675,18 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
               ? fmt::format(" (draw {} of the list's {})", draws_before + 1, draws_total)
               : fmt::format(" (after {} of the list's {} draws)", draws_before, draws_total),
           done - (done > 4 ? done - 4 : 0), before.empty() ? std::string("none") : before);
+      // 1450 (FH1 #1093), d3d12_readback_address_log: the operations after it too, which the GPU
+      // may have been running at the same time (a readback copy writes at its buffer's start).
+      if (readback_address_log_) {
+        std::string after;
+        const uint32_t after_end = std::min(node->BreadcrumbCount, done + 1 + 8);
+        for (uint32_t i = done + 1; i < after_end; ++i) {
+          after += fmt::format("{}{} [{}]", after.empty() ? "" : ", ",
+                               op_name(node->pCommandHistory[i]), i);
+        }
+        REXGPU_ERROR("DRED: the {} after it: {}", after_end - (done + 1),
+                     after.empty() ? std::string("none") : after);
+      }
     }
     REXGPU_ERROR("DRED: {} command list(s) tracked: {} finished, {} not started", lists, finished,
                  not_started);
@@ -3674,6 +3720,10 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
       }
       for (size_t i = 1; i < freed.size(); ++i) {
         REXGPU_ERROR("{}", freed[i]);
+      }
+      // 1450 (FH1 #1093): what of ours was at or next to that address, and when.
+      if (readback_address_log_) {
+        LogReadbackAddressesNear(page_fault.PageFaultVA);
       }
     } else {
       REXGPU_ERROR("DRED: no page fault");
@@ -5265,6 +5315,7 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
       return nullptr;
     }
     ui::d3d12::util::SetObjectNameF(buffer, "readback %uK", unsigned(size >> 10));
+    NoteReadbackBufferObtained(buffer, size);
     if (readback_buffer_ != nullptr) {
       // 1450: every use of it was awaited (the full path waits for its copies), so released now
       // in normal mode.
@@ -5280,9 +5331,25 @@ bool D3D12CommandProcessor::ReleaseReadbackBuffer(ID3D12Resource* buffer, uint32
                                                   uint64_t last_written_submission) {
   const uint64_t release_after =
       fh1_readback_lifetime::ReleaseAfterSubmission(last_written_submission, submission_completed_);
+  if (readback_address_log_) {
+    using fh1_readback_lifetime::AddressEventKind;
+    const AddressEventKind kind =
+        readback_release_mode_ == ReadbackReleaseMode::kKeep   ? AddressEventKind::kKept
+        : readback_release_mode_ == ReadbackReleaseMode::kLate ? AddressEventKind::kLateQueued
+        : release_after                                        ? AddressEventKind::kReleaseDeferred
+                                                               : AddressEventKind::kReleased;
+    const uint64_t until = kind == AddressEventKind::kLateQueued
+                               ? fh1_readback_lifetime::LateDestroySubmission(
+                                     submission_current_, readback_release_delay_)
+                               : release_after;
+    ReadbackAddressRing().Push(
+        {buffer->GetGPUVirtualAddress(), submission_current_, until, size, kind});
+  }
   switch (readback_release_mode_) {
     case ReadbackReleaseMode::kKeep:
-      // Never destroyed while the device lives (ShutdownContext does it).
+      // Never destroyed while the device lives (ShutdownContext does it). Renamed, so that the
+      // device-removed data tells it from a live slot of the same key.
+      ui::d3d12::util::SetObjectNameF(buffer, "kept readback %uK", unsigned(size >> 10));
       readback_buffers_kept_.push_back({buffer, size, last_written_submission});
       readback_buffers_kept_bytes_ += size;
       readback_buffers_kept_bytes_most_ =
@@ -5290,13 +5357,15 @@ bool D3D12CommandProcessor::ReleaseReadbackBuffer(ID3D12Resource* buffer, uint32
       if (fh1_readback_lifetime::IsLogStep(++readback_buffers_kept_total_)) {
         REXGPU_INFO(
             "Readback buffers kept: {} in all; {} kept now ({} MB, at most {} MB), {} reused; "
-            "{} MB in use",
+            "{} MB in use; {} MB kept and in use together, the most so far",
             readback_buffers_kept_total_, readback_buffers_kept_.size(),
             readback_buffers_kept_bytes_ >> 20, readback_buffers_kept_bytes_most_ >> 20,
-            readback_buffers_kept_reused_, ReadbackBytesInUse() >> 20);
+            readback_buffers_kept_reused_, ReadbackBytesInUse() >> 20,
+            readback_buffers_created_bytes_ >> 20);
       }
       break;
     case ReadbackReleaseMode::kLate:
+      ui::d3d12::util::SetObjectNameF(buffer, "late readback %uK", unsigned(size >> 10));
       readback_buffers_late_.push_back({fh1_readback_lifetime::LateDestroySubmission(
                                             submission_current_, readback_release_delay_),
                                         buffer, size});
@@ -5330,6 +5399,7 @@ ID3D12Resource* D3D12CommandProcessor::TakeKeptReadbackBuffer(uint32_t size) {
     readback_buffers_kept_.pop_back();
     readback_buffers_kept_bytes_ -= kept.size;
     ++readback_buffers_kept_reused_;
+    readback_buffer_last_taken_ = kept.buffer;
     return kept.buffer;
   }
   return nullptr;
@@ -5340,10 +5410,11 @@ std::string D3D12CommandProcessor::ReadbackReleaseReport() const {
     case ReadbackReleaseMode::kKeep:
       return fmt::format(
           "; release mode keep: {} kept now ({} MB, at most {} MB), {} kept in all, {} reused; "
-          "{} MB in use",
+          "{} MB in use; {} MB kept and in use together, the most so far",
           readback_buffers_kept_.size(), readback_buffers_kept_bytes_ >> 20,
           readback_buffers_kept_bytes_most_ >> 20, readback_buffers_kept_total_,
-          readback_buffers_kept_reused_, ReadbackBytesInUse() >> 20);
+          readback_buffers_kept_reused_, ReadbackBytesInUse() >> 20,
+          readback_buffers_created_bytes_ >> 20);
     case ReadbackReleaseMode::kLate:
       return fmt::format(
           "; release mode late ({} submissions): {} waiting ({} MB, at most {} MB), {} destroyed; "
@@ -5353,6 +5424,84 @@ std::string D3D12CommandProcessor::ReadbackReleaseReport() const {
           readback_buffers_late_destroyed_, ReadbackBytesInUse() >> 20);
     default:
       return std::string();
+  }
+}
+
+void D3D12CommandProcessor::NoteReadbackBufferObtained(ID3D12Resource* buffer, uint32_t size) {
+  if (readback_release_mode_ == ReadbackReleaseMode::kNormal && !readback_address_log_) {
+    return;
+  }
+  const bool reused = buffer == readback_buffer_last_taken_;
+  readback_buffer_last_taken_ = nullptr;
+  if (!reused) {
+    // With keep nothing made is destroyed before shutdown, so this is all kept and in use.
+    readback_buffers_created_bytes_ += size;
+  }
+  if (readback_address_log_) {
+    ReadbackAddressRing().Push({buffer->GetGPUVirtualAddress(), submission_current_, 0, size,
+                                reused ? fh1_readback_lifetime::AddressEventKind::kReused
+                                       : fh1_readback_lifetime::AddressEventKind::kCreated});
+  }
+}
+
+void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address) const {
+  // Where the fault is relative to a range, in words.
+  auto where = [fault_address](uint64_t start, uint64_t size) {
+    if (fault_address < start) {
+      return fmt::format("the fault is {} bytes before its start", start - fault_address);
+    }
+    if (fault_address - start < size) {
+      return fmt::format("the fault is inside it at offset 0x{:X}", fault_address - start);
+    }
+    return fmt::format("the fault is {} bytes past its end", fault_address - (start + size));
+  };
+  // Readback events whose range is within 4 MB of the fault, newest first, at most 24.
+  constexpr uint64_t kNear = 4 * 1024 * 1024;
+  constexpr size_t kMaxEvents = 24;
+  const auto& ring = ReadbackAddressRing();
+  size_t near_count = 0;
+  for (size_t i = 0; i < ring.size(); ++i) {
+    if (fh1_readback_lifetime::RangeDistance(ring.Newest(i).address, ring.Newest(i).size,
+                                             fault_address) <= kNear) {
+      ++near_count;
+    }
+  }
+  REXGPU_ERROR(
+      "Readback address log: {} events in all, the last {} kept, {} within 4 MB of the fault "
+      "(the open submission is {})",
+      ring.pushed(), ring.size(), near_count, submission_current_);
+  for (size_t i = 0, shown = 0; i < ring.size() && shown < kMaxEvents; ++i) {
+    const fh1_readback_lifetime::AddressEvent& event = ring.Newest(i);
+    if (fh1_readback_lifetime::RangeDistance(event.address, event.size, fault_address) > kNear) {
+      continue;
+    }
+    ++shown;
+    REXGPU_ERROR("Readback address log: 0x{:016X} {}K {} {}at submission {} ({} before now); {}",
+                 event.address, event.size >> 10,
+                 fh1_readback_lifetime::AddressEventName(event.kind),
+                 event.until ? fmt::format("{} ", event.until) : std::string(), event.submission,
+                 submission_current_ - event.submission, where(event.address, event.size));
+  }
+  // The constants upload pages (root constant buffer views, no size limit): the nearest 6.
+  if (constant_buffer_pool_) {
+    const std::vector<D3D12_GPU_VIRTUAL_ADDRESS> pages =
+        constant_buffer_pool_->GetPageGpuAddresses();
+    const uint64_t page_size = constant_buffer_pool_->page_size();
+    std::vector<size_t> order(pages.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      return fh1_readback_lifetime::RangeDistance(pages[a], page_size, fault_address) <
+             fh1_readback_lifetime::RangeDistance(pages[b], page_size, fault_address);
+    });
+    REXGPU_ERROR("Constants upload pages: {} of {}K; the one being filled has {} bytes used",
+                 pages.size(), page_size >> 10, constant_buffer_pool_->current_page_used());
+    for (size_t i = 0; i < std::min(order.size(), size_t(6)); ++i) {
+      REXGPU_ERROR("Constants upload page{}: 0x{:016X} to 0x{:016X}; {}",
+                   order[i] == 0 ? " (being filled)" : "", pages[order[i]],
+                   pages[order[i]] + page_size, where(pages[order[i]], page_size));
+    }
   }
 }
 
