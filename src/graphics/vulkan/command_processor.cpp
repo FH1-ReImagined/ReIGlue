@@ -1239,9 +1239,8 @@ Fh1ReadbackMissLog& GetReadbackMissLog() {
 // frames were much slower than usual, every frame to fh1_frame_cost_csv, and once a minute a
 // summary of the minute's frames and what the caches hold (fill_snapshot completes it).
 template <typename FillSnapshot>
-void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
-                     uint32_t render_target_count, FillSnapshot&& fill_snapshot,
-                     const Fh1SceneSurface* scene_surface = nullptr) {
+void Fh1EndFrameCost(uint64_t render_target_bytes, uint32_t render_target_count,
+                     FillSnapshot&& fill_snapshot, const Fh1SceneSurface* scene_surface = nullptr) {
   FrameCostState& state = GetFrameCostState();
   fh1_frame_cost::Frame& frame = fh1_frame_cost::Current();
   const auto now = std::chrono::steady_clock::now();
@@ -1254,6 +1253,8 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
     const fh1_frame_cost::Sizes& sizes = fh1_frame_cost::GetSizes();
     state.summary.SetStart(sizes.watch_nodes_visited.load(std::memory_order_relaxed),
                            sizes.watch_fires.load(std::memory_order_relaxed));
+    // FH1 (#1198): the other threads' counters since the start are not the first frame's.
+    fh1_frame_cost::GetBackground().Take(frame);
     frame = fh1_frame_cost::Frame();
     return;
   }
@@ -1303,8 +1304,7 @@ void Fh1EndFrameCost(uint64_t frame_index, uint64_t render_target_bytes,
       scene_surface->AppendCsvRow(scene_row);
       std::fputs(scene_row.c_str(), state.csv);
     }
-    std::fputc('\n', state.csv);
-    if (frame_index % 300 == 0) std::fflush(state.csv);
+    fh1_frame_cost::EndCsvRow(state.csv, now);
   }
   if (state.report.OnFrame(frame, t)) {
     REXGPU_WARN("{}", state.report.Line(t));
@@ -10943,7 +10943,6 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       TrimRenderTargetsIfNeeded();
     }
     Fh1EndFrameCost(
-        frame_current_,
         render_target_cache_ ? render_target_cache_->render_target_memory_bytes() : 0,
         render_target_cache_ ? render_target_cache_->render_target_count() : 0,
         [this](fh1_frame_cost::Snapshot& snapshot) {

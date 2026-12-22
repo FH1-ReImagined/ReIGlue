@@ -82,12 +82,34 @@ def function_body(source: str, signature: str) -> str:
     raise AssertionError(f"unbalanced braces after {signature}")
 
 
+def squash(text: str) -> str:
+    """Without whitespace: the checks do not depend on line breaks or indentation."""
+    return re.sub(r"\s+", "", text)
+
+
 def in_order(text: str, *needles: str) -> None:
+    text = squash(text)
     position = 0
     for needle in needles:
-        found = text.find(needle, position)
+        found = text.find(squash(needle), position)
         assert found >= 0, f"{needle!r} missing, or out of order"
-        position = found + len(needle)
+        position = found + len(squash(needle))
+
+
+def block_after(source: str, opening: str) -> str:
+    """The body of the brace block that starts at `opening` (e.g. "if (!state.started) {")."""
+    start = squash(source).index(squash(opening))
+    text = squash(source)
+    open_brace = start + len(squash(opening)) - 1
+    depth = 0
+    for index in range(open_brace, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace + 1:index]
+    raise AssertionError(f"unbalanced braces after {opening}")
 
 
 def all_sources():
@@ -130,7 +152,8 @@ def test_shared_row_is_vulkans_row():
     vulkan = read(VULKAN)
     assert "std::fprintf(state.csv" not in vulkan
     in_order(vulkan, "fh1_frame_cost::WriteCsvRow(state.csv, frame, t, render_target_bytes,",
-             "scene_surface->AppendCsvRow(scene_row);", "std::fputc('\\n', state.csv);")
+             "scene_surface->AppendCsvRow(scene_row);",
+             "fh1_frame_cost::EndCsvRow(state.csv, now);")
 
 
 def test_d3d12_writes_a_row_at_each_frame_end():
@@ -140,12 +163,12 @@ def test_d3d12_writes_a_row_at_each_frame_end():
              "fh1_frame_cost::D3D12CountersOn() = state.csv != nullptr;",
              "if (!state.csv) {", "return;",
              "state.cpu.EndFrame(", "fh1_frame_cost::GetBackground().Take(frame);",
-             "fh1_frame_cost::WriteCsvRow(state.csv, frame, t,", "std::fputc('\\n', state.csv);",
-             "frame = fh1_frame_cost::Frame();")
+             "fh1_frame_cost::WriteCsvRow(state.csv, frame, t,",
+             "fh1_frame_cost::EndCsvRow(state.csv, now);", "frame = fh1_frame_cost::Frame();")
     end_submission = function_body(d3d12, "bool D3D12CommandProcessor::EndSubmission(")
     in_order(end_submission, "if (is_closing_frame) {", "frame_open_ = false;",
              "closed_frame_submissions_[(frame_current_++) % kQueueFrames]",
-             "Fh1D3D12EndFrameCost(frame_current_);")
+             "Fh1D3D12EndFrameCost();")
 
 
 def test_d3d12_counters_only_while_written():
@@ -153,9 +176,9 @@ def test_d3d12_counters_only_while_written():
     draw = function_body(d3d12, "bool D3D12CommandProcessor::IssueDraw(")
     in_order(draw, "if (fh1_frame_cost::D3D12CountersOn()) {", "++fh1_frame_cost::Current().draws;")
     fence = function_body(d3d12, "void D3D12CommandProcessor::CheckSubmissionFence(")
-    waits = fence.count("WaitForSingleObject(fence_completion_event_, INFINITE);")
-    gated = len(re.findall(r"GatedTimer cost_timer\(fh1_frame_cost::D3D12CountersOn\(\),\s*"
-                           r"fh1_frame_cost::Current\(\)\.gpu_wait_ms\);", fence))
+    waits = squash(fence).count(squash("WaitForSingleObject(fence_completion_event_, INFINITE);"))
+    gated = squash(fence).count(squash("GatedTimer cost_timer(fh1_frame_cost::D3D12CountersOn(), "
+                                       "fh1_frame_cost::Current().gpu_wait_ms);"))
     # The submission fence's wait (every frame in flight) is timed; the out-of-submission queue
     # operations' wait before it (rare: tile mappings) is left as it is, the block
     # test_d3d12_submission_fence.py compiles.
@@ -169,11 +192,11 @@ def test_d3d12_counters_only_while_written():
              "cost.upload_bytes +=")
     # The gate is set only where the file is opened.
     sets = [path for path in all_sources()
-            if re.search(r"D3D12CountersOn\(\)\s*=", read(path))]
+            if re.search(r"D3D12CountersOn\(\)\s*=(?!=)", read(path))]
     assert sets == [D3D12], sets
     # GatedTimer reads no clock when off.
     timer = function_body(read(SHARED_HEADER), "GatedTimer(bool on, double& ms)")
-    assert "if(ms_)start_=std::chrono::steady_clock::now();" in re.sub(r"\s+", "", timer)
+    assert squash("if (ms_) start_ = std::chrono::steady_clock::now();") in squash(timer)
 
 
 def test_log_lines():
@@ -197,3 +220,30 @@ def test_log_lines():
 def test_shared_source_is_built():
     sources = read(CMAKE)
     assert re.search(r"^\s*fh1_frame_cost_csv\.cpp\s*$", sources, re.M)
+
+
+def test_rows_flushed_by_time():
+    # The file is never closed and every exit skips the C runtime's buffers (_Exit, TerminateProcess,
+    # abort): a row's end flushes once a second has passed, and it is the CSV's only flush.
+    end = function_body(read(SHARED), "void EndCsvRow(")
+    in_order(end, "std::fputc('\\n', csv);", "now - last_flush >= std::chrono::seconds(1)",
+             "std::fflush(csv);", "last_flush = now;")
+    flushes = []
+    for path in (SHARED, VULKAN, D3D12):  # where the frame cost CSV's file is held
+        for match in re.finditer(r"fflush\(\s*(?:state\.)?csv\s*\)", read(path)):
+            flushes.append(path)
+    assert flushes == [SHARED], flushes
+    for path in (VULKAN, D3D12):
+        text = read(path)
+        assert squash("fh1_frame_cost::EndCsvRow(state.csv, now);") in squash(text), path.name
+        assert squash("std::fputc('\\n', state.csv);") not in squash(text), path.name
+
+
+def test_first_frame_drains_the_other_threads_counters():
+    # The first frame end starts the clocks; what the other threads counted since the start (write
+    # faults, invalidations, background pipelines) is dropped, not put in the first row.
+    for path, signature in ((VULKAN, "void Fh1EndFrameCost("), (D3D12, "void Fh1D3D12EndFrameCost(")):
+        frame_end = function_body(read(path), signature)
+        first = block_after(frame_end, "if (!state.started) {")
+        in_order(first, "fh1_frame_cost::GetBackground().Take(frame);",
+                 "frame = fh1_frame_cost::Frame();", "return;")

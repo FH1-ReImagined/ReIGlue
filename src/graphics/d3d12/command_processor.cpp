@@ -118,7 +118,7 @@ D3D12FrameCostState& GetD3D12FrameCostState() {
 
 // At each frame's close: opens the file at the first one (when the switch is set), then writes the
 // row of the frame that ends and starts the next one's counters.
-void Fh1D3D12EndFrameCost(uint64_t frame_index) {
+void Fh1D3D12EndFrameCost() {
   D3D12FrameCostState& state = GetD3D12FrameCostState();
   if (!state.tried) {
     state.tried = true;
@@ -136,6 +136,8 @@ void Fh1D3D12EndFrameCost(uint64_t frame_index) {
     state.started = true;
     state.start = state.last = now;
     state.cpu.EndFrame(precise_cpu_ms, coarse_cpu_ms, frame);  // the clocks' first readings
+    // The other threads' counters since the start are not the first frame's.
+    fh1_frame_cost::GetBackground().Take(frame);
     frame = fh1_frame_cost::Frame();
     return;
   }
@@ -161,10 +163,7 @@ void Fh1D3D12EndFrameCost(uint64_t frame_index) {
   fh1_frame_cost::GetBackground().Take(frame);
   // Render target totals: not known here yet (0).
   fh1_frame_cost::WriteCsvRow(state.csv, frame, t, 0, 0);
-  std::fputc('\n', state.csv);
-  if (frame_index % 300 == 0) {
-    std::fflush(state.csv);
-  }
+  fh1_frame_cost::EndCsvRow(state.csv, now);
   frame = fh1_frame_cost::Frame();
 }
 }  // namespace
@@ -3842,7 +3841,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     // Submission already closed now, so minus 1.
     closed_frame_submissions_[(frame_current_++) % kQueueFrames] = submission_current_ - 1;
     // FH1 (#1198): the frame cost CSV's row (only a test of the switch when it is off).
-    Fh1D3D12EndFrameCost(frame_current_);
+    Fh1D3D12EndFrameCost();
 
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;

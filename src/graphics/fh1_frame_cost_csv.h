@@ -30,9 +30,17 @@ std::FILE* OpenCsv(const char* renderer, const char* extra_columns = "");
 void WriteCsvRow(std::FILE* csv, const Frame& frame, double t, uint64_t render_target_bytes,
                  uint32_t render_target_count);
 
+// A row's end, after its columns (a renderer's own ones included): the line's end, and a flush
+// when at least a second has passed since the last one (the first row flushes). The file is never
+// closed: a window close (_Exit), the close watchdog (TerminateProcess) and a device loss (abort)
+// all skip the C runtime's buffers, so this bounds what an exit loses to about a second of rows
+// (one row when frames take longer). The only flush of the CSV.
+void EndCsvRow(std::FILE* csv, std::chrono::steady_clock::time_point now);
+
 // A command processor that writes the CSV says so when it is made (its constructor), before
 // CommandProcessor::Initialize, which then warns once when the switch is set and no command
-// processor of this plugin writes it.
+// processor of this plugin writes it. Both of this plugin's command processors (Vulkan, Direct3D
+// 12) write it, so today the warning cannot fire; it is there for a renderer added later.
 void RegisterCsvWriter(const char* renderer);
 void WarnIfCsvNotWritten();
 

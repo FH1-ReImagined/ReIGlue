@@ -96,6 +96,17 @@ void WriteCsvRow(std::FILE* csv, const Frame& frame, double t, uint64_t render_t
       frame.cpu_invalidations, frame.cpu_invalidation_ms);
 }
 
+void EndCsvRow(std::FILE* csv, std::chrono::steady_clock::time_point now) {
+  // One file at a time (one command processor), on the command processor thread.
+  static std::chrono::steady_clock::time_point last_flush;
+  std::fputc('\n', csv);
+  if (last_flush == std::chrono::steady_clock::time_point() ||
+      now - last_flush >= std::chrono::seconds(1)) {
+    std::fflush(csv);
+    last_flush = now;
+  }
+}
+
 namespace {
 const char* csv_writer = nullptr;  // set by the writing command processor's constructor
 }  // namespace
