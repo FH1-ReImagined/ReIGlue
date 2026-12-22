@@ -124,7 +124,17 @@ void RunUnderWatcher(const char* name, Step step) {
   Check(took < kQuick, "the close step did not wait for the guest thread");
   Check(!context.wakeup_timed_out, "the guest's wakeup did not wait for the close step");
 
-  // What the UI loop would run next; then teardown on the UI thread.
+  // What the UI loop would run next.
+  context.ExecutePendingFunctionsFromUIThread();
+
+  // Attached again (after OnClosing, or over the window still attached), the next poll
+  // posts a new update: the queued flag did not stick.
+  driver->OnWindowAvailable(&window);
+  {
+    rex::input::X_INPUT_STATE state{};
+    driver->GetDeviceState(kMnkDevice, &state);
+  }
+  Check(context.wakeups == 2, "a poll after attaching again posts a new update");
   context.ExecutePendingFunctionsFromUIThread();
   driver.reset();
 }

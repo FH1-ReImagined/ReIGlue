@@ -186,7 +186,9 @@ void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
 // SDL_PushEvent, from any thread, waits for that lock: CallInUIThreadDeferred
 // and Window::RequestPaint push from the guest, GPU and timer threads. So
 // nothing on the close path (close request, OnLostFocus, OnClosing) may wait
-// for a lock that a thread calling SDL_PushEvent can hold. On Windows and Linux
+// for a lock that a thread calling SDL_PushEvent can hold. On every platform it
+// also may not wait for a lock held by a thread that is itself waiting for the
+// UI thread (CallInUIThreadSynchronous, such as the XAM dialogs). On Windows and Linux
 // the quit is handled by ProcessEvent, outside the watcher, like every other
 // event; a close handled here deadlocked with keyboard and mouse on (FH1 #1079).
 bool SDLCALL SDLWindowedAppContext::WatchEvent(void* userdata, SDL_Event* event) {

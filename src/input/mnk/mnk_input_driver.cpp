@@ -381,6 +381,11 @@ X_STATUS MnkInputDriver::Setup() {
 
 void MnkInputDriver::OnWindowAvailable(rex::ui::Window* window) {
   if (window) {
+    // An earlier window's link must be cleared, or an update queued through it
+    // could run once this driver is gone.
+    if (attached_window_) {
+      DetachFromWindow();
+    }
     {
       std::lock_guard lock(state_mutex_);
       attached_window_ = window;
