@@ -545,7 +545,7 @@ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering
 
 void DeferredCommandBuffer::Fh1GpuZoneMark() {
   fh1_write_hooks_.zone_pending = false;
-  fh1_gpu_profile_->Mark(*this, fh1_gpu_zone_);
+  fh1_gpu_profile_->Mark(*this, fh1_gpu_zones_.zone());
 }
 
 void DeferredCommandBuffer::Fh1WriteHook(Command command) {

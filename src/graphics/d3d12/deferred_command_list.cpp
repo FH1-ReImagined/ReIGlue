@@ -14,6 +14,7 @@
 #include <rex/dbg.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
+#include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/flags.h>
 #include <rex/math.h>
 
@@ -281,7 +282,17 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
   }
 }
 
+void DeferredCommandList::Fh1GpuZoneMark() {
+  fh1_gpu_zone_pending_ = false;
+  fh1_gpu_profile_->Mark(*this, fh1_gpu_zones_.zone());
+}
+
 void* DeferredCommandList::WriteCommand(Command command, size_t arguments_size_bytes) {
+  // FH1 (#1085): a GPU profile zone's timestamp first (written through this function, after the
+  // flag is cleared). Without a profile, this test only.
+  if (fh1_gpu_zone_pending_) [[unlikely]] {
+    Fh1GpuZoneMark();
+  }
   size_t arguments_size_elements =
       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);
   size_t offset = command_stream_.size();

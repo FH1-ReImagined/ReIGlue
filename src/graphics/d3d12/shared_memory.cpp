@@ -314,6 +314,10 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocat
 
 bool D3D12SharedMemory::UploadRanges(
     const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) {
+  // FH1 (#1085): fh1_gpu_profile: the uploads and their barriers, as on Vulkan (nothing recorded,
+  // no timestamp, when there is nothing to upload).
+  Fh1GpuZoneScope gpu_zone(command_processor_.GetDeferredCommandList(),
+                           Fh1GpuProfileCore::kUpload);
   if (upload_page_ranges.empty()) {
     return true;
   }
