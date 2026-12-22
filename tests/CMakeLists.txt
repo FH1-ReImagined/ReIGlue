@@ -32,6 +32,12 @@ add_executable(occlusion_query_ends_test occlusion_query_ends_test.cpp)
 target_include_directories(occlusion_query_ends_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME graphics.occlusion_query_ends COMMAND occlusion_query_ends_test)
 
+# FH1 (1390, #1093): when a Direct3D 12 readback buffer that leaves its map may be released,
+# header only.
+add_executable(d3d12_readback_lifetime_test d3d12_readback_lifetime_test.cpp)
+target_include_directories(d3d12_readback_lifetime_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/d3d12)
+add_test(NAME d3d12.readback_lifetime COMMAND d3d12_readback_lifetime_test)
+
 # FH1 (1350, #1131): the device-lost report's draws after the unfinished one and the driver's
 # fault report in words, and taking VK_EXT_device_fault back out of the device creation, header
 # only.
@@ -188,6 +194,17 @@ target_link_libraries(input_system_concurrency_test PRIVATE rexruntime)
 set_target_properties(input_system_concurrency_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME input.system_concurrency COMMAND input_system_concurrency_test)
+
+# A window close handled inside SDL's event watcher against the keyboard and mouse driver's
+# capture update (FH1 #1079): a fake app context whose wakeup waits like SDL_PushEvent. A
+# deadlock fails after the wakeup's timeout instead of hanging.
+add_executable(mnk_close_deadlock_test mnk_close_deadlock_test.cpp)
+target_include_directories(mnk_close_deadlock_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(mnk_close_deadlock_test PRIVATE rexruntime)
+set_target_properties(mnk_close_deadlock_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME input.mnk_close_deadlock COMMAND mnk_close_deadlock_test)
+set_tests_properties(input.mnk_close_deadlock PROPERTIES TIMEOUT 30)
 
 # The shader disassembler with values that have no name (FH1 #808): a fetch opcode the GPU does
 # not define, an exec past the end of the microcode. No GPU: the plugin exports none of these, so
