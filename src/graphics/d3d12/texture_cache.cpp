@@ -20,6 +20,7 @@
 #include <rex/assert.h>
 #include <rex/dbg.h>
 #include <rex/graphics/d3d12/command_processor.h>
+#include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/d3d12/shared_memory.h>
 #include <rex/graphics/d3d12/texture_cache.h>
 #include <rex/graphics/flags.h>
@@ -1605,6 +1606,17 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+
+  // FH1 (#1085): fh1_gpu_profile, by format, size and scaling, as on Vulkan (which also names
+  // its loads of only the rows a resolve wrote; Direct3D 12 has none).
+  uint16_t gpu_zone_id = Fh1GpuProfile::kTextureLoad;
+  if (Fh1GpuProfile* profile = command_list.fh1_gpu_profile()) {
+    gpu_zone_id = profile->TextureLoadZone(
+        uint32_t(texture_key.format), FormatInfo::Get(texture_key.format)->name,
+        texture_key.GetWidth(), texture_key.GetHeight(), texture_key.mip_max_level,
+        texture_key.scaled_resolve, load_base, load_mips, false);
+  }
+  Fh1GpuZoneScope gpu_zone(command_list, gpu_zone_id);
 
   // Get the pipeline.
   LoadShaderIndex load_shader = GetLoadShaderIndex(texture_key);

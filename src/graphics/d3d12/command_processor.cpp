@@ -32,6 +32,7 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
 #include <rex/graphics/d3d12/command_processor.h>
+#include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
@@ -76,6 +77,44 @@ REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::d3d12 {
+
+namespace {
+// FH1 (#1085): fh1_gpu_profile on Direct3D 12 (rex/graphics/d3d12/fh1_gpu_profile.h). Its query
+// heap and readback buffer exist only while it is on; off, the deferred command list holds no
+// profile and every hook below is a test of that.
+Fh1GpuProfile fh1_d3d12_gpu_profile;
+bool fh1_d3d12_gpu_profile_shaders = false;
+
+// The zone of a draw's render pass: the guest's surface (pitch, MSAA, the depth and color formats
+// the draw uses, as RenderTargetCache::Update chooses them), the same on both render target paths
+// (host render targets and rasterizer-ordered views), and its pixel shader with
+// fh1_gpu_profile_shaders.
+uint16_t Fh1D3D12DrawGpuZone(const RegisterFile& regs,
+                             reg::RB_DEPTHCONTROL normalized_depth_control,
+                             uint32_t normalized_color_mask, uint64_t pixel_shader) {
+  const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  uint64_t key = uint64_t(surface_info.surface_pitch) | uint64_t(surface_info.msaa_samples) << 14;
+  const char* depth = nullptr;
+  if (normalized_depth_control.z_enable || normalized_depth_control.stencil_enable) {
+    const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+    depth = xenos::GetDepthRenderTargetFormatName(depth_info.depth_format);
+    key |= uint64_t(1) << 16 | uint64_t(depth_info.depth_format) << 17;
+  }
+  const char* colors[xenos::kMaxColorRenderTargets] = {};
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (!(normalized_color_mask & (uint32_t(0b1111) << (4 * i)))) {
+      continue;
+    }
+    const xenos::ColorRenderTargetFormat format =
+        regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]).color_format;
+    colors[i] = xenos::GetColorRenderTargetFormatName(format);
+    key |= (uint64_t(1) | uint64_t(format) << 1) << (18 + 5 * i);
+  }
+  return fh1_d3d12_gpu_profile.SurfaceDrawZone(
+      key, surface_info.surface_pitch, uint32_t(surface_info.msaa_samples), depth, colors,
+      xenos::kMaxColorRenderTargets, fh1_d3d12_gpu_profile_shaders ? pixel_shader : 0);
+}
+}  // namespace
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -1696,6 +1735,16 @@ bool D3D12CommandProcessor::SetupContext() {
 
   occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
 
+  // FH1 (#1085): fh1_gpu_profile, when set and the direct queue has timestamps (else a warning,
+  // once, and off).
+  if (rex::graphics::fh1_gpu_profile::PeriodS() > 0.0 &&
+      fh1_d3d12_gpu_profile.Initialize(device, direct_queue, provider.GetHeapFlagCreateNotZeroed(),
+                                       rex::graphics::fh1_gpu_profile::PeriodS(),
+                                       rex::graphics::fh1_gpu_profile::CsvPath())) {
+    fh1_d3d12_gpu_profile_shaders = rex::graphics::fh1_gpu_profile::SplitByShader();
+    deferred_command_list_.SetFh1GpuProfile(&fh1_d3d12_gpu_profile);
+  }
+
   // Just not to expose uninitialized memory.
   std::memset(&system_constants_, 0, sizeof(system_constants_));
 
@@ -1704,6 +1753,9 @@ bool D3D12CommandProcessor::SetupContext() {
 
 void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  // FH1 (#1085): the GPU is done with the profile's queries.
+  deferred_command_list_.SetFh1GpuProfile(nullptr);
+  fh1_d3d12_gpu_profile.Shutdown();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
 
@@ -1986,6 +2038,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
     return;
   }
+  // FH1 (#1085): fh1_gpu_profile: the swap's work, to its submission's end.
+  Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kSwap);
 
   // Obtain the actual swap source texture size (resolution-scaled if it's a
   // resolve destination, or not otherwise).
@@ -2484,9 +2538,20 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t normalized_color_mask =
       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
                    : 0;
-  if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
-                                    normalized_color_mask, *vertex_shader)) {
-    return false;
+  {
+    // FH1 (#1085): fh1_gpu_profile: the render target cache's work for the draw (the ownership
+    // transfers, named by their targets inside, as on Vulkan) ...
+    Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kTransfer);
+    if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                      normalized_color_mask, *vertex_shader)) {
+      return false;
+    }
+  }
+  // ... and the draw's own commands in its render pass's zone.
+  if (deferred_command_list_.fh1_gpu_profiling()) {
+    deferred_command_list_.SetFh1GpuZone(
+        Fh1D3D12DrawGpuZone(regs, normalized_depth_control, normalized_color_mask,
+                            pixel_shader ? pixel_shader->ucode_data_hash() : 0));
   }
 
   // Create the pipeline (for this, need the actually used render target formats
@@ -3025,6 +3090,8 @@ bool D3D12CommandProcessor::IssueCopy() {
   if (!BeginSubmission(true)) {
     return false;
   }
+  // FH1 (#1085): fh1_gpu_profile: the resolve (its dump, direct copy and clears named inside).
+  Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kResolve);
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
@@ -3044,6 +3111,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   if (!written_length) {
     return true;
   }
+  // FH1 (#1085): fh1_gpu_profile: the copy back to the CPU, as on Vulkan.
+  Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kReadback);
 
   if (!memory_->TranslatePhysical(written_address)) {
     return true;
@@ -3393,6 +3462,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
   primitive_processor_->CompletedSubmissionUpdated();
 
   texture_cache_->CompletedSubmissionUpdated(submission_completed_);
+
+  // FH1 (#1085): the timestamps of the submissions whose fence has passed (no wait).
+  if (deferred_command_list_.fh1_gpu_profiling()) {
+    fh1_d3d12_gpu_profile.Completed(submission_completed_);
+  }
 }
 
 void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason) {
@@ -3601,6 +3675,11 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     // end of the submission (when async pipeline creation requests are
     // fulfilled).
     deferred_command_list_.Reset();
+    // FH1 (#1085): fh1_gpu_profile: the submission's first timestamp, its first command.
+    if (deferred_command_list_.fh1_gpu_profiling()) {
+      fh1_d3d12_gpu_profile.BeginSubmission(deferred_command_list_, submission_current_,
+                                            frame_current_);
+    }
 
     // Reset cached state of the command list.
     ff_viewport_update_needed_ = true;
@@ -3713,6 +3792,12 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     // Submit barriers now because resources with the queued barriers may be
     // destroyed between frames.
     SubmitBarriers();
+
+    // FH1 (#1085): fh1_gpu_profile: the submission's last timestamp and the resolve of its
+    // queries, the last commands of the list.
+    if (deferred_command_list_.fh1_gpu_profiling()) {
+      fh1_d3d12_gpu_profile.EndSubmission(deferred_command_list_);
+    }
 
     ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
 
@@ -5330,6 +5415,24 @@ void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,
     desc.Buffer.NumElements = 256;
   }
   device->CreateShaderResourceView(gamma_ramp_buffer_.Get(), &desc, handle);
+}
+
+// FH1 (#1085): the pass ledger's tags for fh1_gpu_profile (fh1_pass_ledger.cpp), as on Vulkan:
+// the next command recorded writes a timestamp, and the intervals are summed by segment and class.
+void D3D12CommandProcessor::Fh1PassLedgerTag(uint32_t tag) {
+  if (!deferred_command_list_.fh1_gpu_profiling()) {
+    return;
+  }
+  fh1_d3d12_gpu_profile.SetTag(tag);
+  deferred_command_list_.Fh1ForceGpuZoneMark();
+}
+
+void D3D12CommandProcessor::Fh1PassLedgerStarted() {
+  if (!deferred_command_list_.fh1_gpu_profiling()) {
+    return;
+  }
+  fh1_d3d12_gpu_profile.SetTagNames([this](uint32_t tag) { return Fh1PassLedgerTagKey(tag); },
+                                    [](uint64_t key) { return Fh1PassLedgerKeyName(key); });
 }
 
 }  // namespace rex::graphics::d3d12

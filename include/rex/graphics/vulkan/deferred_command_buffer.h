@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/graphics/fh1_gpu_profile.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/api.h>
 #include <rex/graphics/vulkan/fh1_dlss.h>
@@ -871,18 +872,7 @@ class DeferredCommandBuffer {
   Fh1WriteHooks fh1_write_hooks_;
 };
 
-// FH1 (#640): the zone of the commands recorded in a scope.
-class Fh1GpuZoneScope {
- public:
-  Fh1GpuZoneScope(DeferredCommandBuffer& commands, uint16_t zone)
-      : commands_(commands), previous_(commands.SetFh1GpuZone(zone)) {}
-  ~Fh1GpuZoneScope() { commands_.SetFh1GpuZone(previous_); }
-  Fh1GpuZoneScope(const Fh1GpuZoneScope&) = delete;
-  Fh1GpuZoneScope& operator=(const Fh1GpuZoneScope&) = delete;
-
- private:
-  DeferredCommandBuffer& commands_;
-  uint16_t previous_;
-};
+// FH1 (#640): the zone of the commands recorded in a scope (rex/graphics/fh1_gpu_profile.h, 1085).
+using Fh1GpuZoneScope = Fh1GpuZoneScopeOf<DeferredCommandBuffer>;
 
 }  // namespace rex::graphics::vulkan
