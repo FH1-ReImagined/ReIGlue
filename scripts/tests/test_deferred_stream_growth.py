@@ -2,8 +2,10 @@
 
 Vulkan's DeferredCommandBuffer and Direct3D 12's DeferredCommandList grow their command streams
 without zeroing the new words (the allocator of the split command processor's record batches,
-0451). fh1_deferred_stream_zero_fill, a measuring switch, zeroes them again as the old growth did.
-These checks read the sources: Direct3D 12 builds only on Windows.
+0451). fh1_deferred_stream_fill, a test setting, zeroes them again as the old growth did (1, to
+measure the saving) or fills them with 0xCD bytes (2, to find a field a command does not write).
+These checks read the sources: Direct3D 12 builds only on Windows. The allocator itself is tested
+by tests/uninitialized_allocator_test.cpp.
 
 Run with: python -m pytest scripts/tests/test_deferred_stream_growth.py
 """
@@ -86,28 +88,31 @@ def test_streams_use_it():
     assert "std::vector<uintmax_t>" not in d3d12_h
 
 
-def test_switch_zeroes_as_before():
+def test_setting_fills_as_asked():
     for path, reset, write, stream in (
             (VULKAN, "void DeferredCommandBuffer::Reset(", "void* DeferredCommandBuffer::WriteCommand(",
              "stream"),
             (D3D12, "void DeferredCommandList::Reset(", "void* DeferredCommandList::WriteCommand(",
              "command_stream_")):
         text = read(path)
-        assert squash("fh1_zero_fill_ = REXCVAR_GET(fh1_deferred_stream_zero_fill);") in \
-            squash(function_body(text, reset)), path.name
+        assert squash("fh1_fill_byte_ = DeferredStreamFillByte(REXCVAR_GET(fh1_deferred_stream_fill));") \
+            in squash(function_body(text, reset)), path.name
         in_order(function_body(text, write),
                  f"{stream}.resize(offset + kCommandHeaderSizeElements + arguments_size_elements);",
-                 "if (fh1_zero_fill_) [[unlikely]] {",
-                 f"std::memset({stream}.data() + offset, 0,",
+                 "if (fh1_fill_byte_ >= 0) [[unlikely]] {",
+                 f"std::memset({stream}.data() + offset, fh1_fill_byte_,",
                  "sizeof(uintmax_t) * (kCommandHeaderSizeElements + arguments_size_elements));")
-    # Defined once (hidden, off, hot reload), declared for both renderers.
+    # The byte for each value: none by default, zero as before, the 0xCD pattern.
+    fill = function_body(read(ALLOCATOR), "inline int DeferredStreamFillByte(")
+    assert squash("return setting == 1 ? 0x00 : setting == 2 ? 0xCD : -1;") in squash(fill)
+    # Defined once (hidden, 0 by default, 0 to 2, hot reload), declared for both renderers.
     definitions = [path for path in all_sources()
-                   if re.search(r"REXCVAR_DEFINE_BOOL\(\s*fh1_deferred_stream_zero_fill\b", read(path))]
+                   if re.search(r"REXCVAR_DEFINE_\w+\(\s*fh1_deferred_stream_fill\b", read(path))]
     assert definitions == [FLAGS], definitions
-    define = read(FLAGS).split("REXCVAR_DEFINE_BOOL(fh1_deferred_stream_zero_fill")[1].split(";")[0]
-    assert define.lstrip().startswith(", false,")
-    assert ".debug_only()" in define and "Lifecycle::kHotReload" in define
-    assert "REXCVAR_DECLARE(bool, fh1_deferred_stream_zero_fill);" in read(FLAGS_H)
+    define = read(FLAGS).split("REXCVAR_DEFINE_INT32(fh1_deferred_stream_fill")[1].split(";")[0]
+    assert define.lstrip().startswith(", 0,")
+    assert ".range(0, 2)" in define and ".debug_only()" in define and "Lifecycle::kHotReload" in define
+    assert "REXCVAR_DECLARE(int32_t, fh1_deferred_stream_fill);" in read(FLAGS_H)
 
 
 def test_stencil_clear_writes_its_whole_clear_value():

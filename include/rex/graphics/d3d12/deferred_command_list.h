@@ -674,8 +674,9 @@ class DeferredCommandList {
   // 1470): it grows without zeroing the new words; every command writes the fields Execute
   // reads, and the padding between and after them is never read.
   std::vector<uintmax_t, UninitializedAllocator<uintmax_t>> command_stream_;
-  // fh1_deferred_stream_zero_fill, read at each Reset (a measuring switch: the old growth).
-  bool fh1_zero_fill_ = false;
+  // fh1_deferred_stream_fill's byte for the new words (-1: none), read at each Reset
+  // (DeferredStreamFillByte; a test setting).
+  int fh1_fill_byte_ = -1;
 
   // FH1 (#1085): fh1_gpu_profile.
   Fh1GpuProfile* fh1_gpu_profile_ = nullptr;

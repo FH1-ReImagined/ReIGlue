@@ -38,7 +38,7 @@ void DeferredCommandBuffer::Reset() {
   hoisted_stream_.clear();
   native_upscale_ = false;
   write_stream_ = &command_stream_;
-  fh1_zero_fill_ = REXCVAR_GET(fh1_deferred_stream_zero_fill);
+  fh1_fill_byte_ = DeferredStreamFillByte(REXCVAR_GET(fh1_deferred_stream_fill));
 }
 
 size_t DeferredCommandBuffer::CmdHoistPoint() {
@@ -647,11 +647,11 @@ void* DeferredCommandBuffer::WriteCommand(Command command, size_t arguments_size
       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);
   Stream& stream = *write_stream_;
   size_t offset = stream.size();
-  // FH1 (#607, patch 1470): the new words are not zeroed (Stream); the switch zeroes them as the
-  // old growth did, for measuring.
+  // FH1 (#607, patch 1470): the new words are not zeroed (Stream); fh1_deferred_stream_fill (a
+  // test setting) zeroes them as before, to measure that, or fills them with 0xCD bytes.
   stream.resize(offset + kCommandHeaderSizeElements + arguments_size_elements);
-  if (fh1_zero_fill_) [[unlikely]] {
-    std::memset(stream.data() + offset, 0,
+  if (fh1_fill_byte_ >= 0) [[unlikely]] {
+    std::memset(stream.data() + offset, fh1_fill_byte_,
                 sizeof(uintmax_t) * (kCommandHeaderSizeElements + arguments_size_elements));
   }
   CommandHeader& header = *reinterpret_cast<CommandHeader*>(stream.data() + offset);

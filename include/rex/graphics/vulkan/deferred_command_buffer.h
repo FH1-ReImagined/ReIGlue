@@ -867,9 +867,9 @@ class DeferredCommandBuffer {
   Stream command_stream_;
   Stream hoisted_stream_;
   Stream* write_stream_ = &command_stream_;
-  // FH1 (#607, patch 1470): fh1_deferred_stream_zero_fill, read at each Reset (a measuring
-  // switch: the old growth, which zeroed every new word).
-  bool fh1_zero_fill_ = false;
+  // FH1 (#607, patch 1470): fh1_deferred_stream_fill's byte for the new words (-1: none), read at
+  // each Reset (DeferredStreamFillByte; a test setting).
+  int fh1_fill_byte_ = -1;
   bool native_upscale_ = false;
   const Fh1Breadcrumbs* fh1_breadcrumbs_ = nullptr;
   Fh1Work fh1_work_;
