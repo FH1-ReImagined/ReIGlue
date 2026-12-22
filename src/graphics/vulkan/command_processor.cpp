@@ -1600,6 +1600,7 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
       // A begin without an end: drop the open host query.
       if (BeginSubmission(true)) {
         EndRenderPass();
+        assert_false(in_render_pass_);  // FH1 (#1216, patch 1490)
         deferred_command_buffer().CmdVkEndQuery(occlusion_query_pool_,
                                                 active_occlusion_query_.host_index);
       }
@@ -1625,6 +1626,7 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     uint32_t host_index = active_occlusion_query_.host_index;
     EndRenderPass();
     DeferredCommandBuffer& command_buffer = deferred_command_buffer();
+    assert_false(in_render_pass_);  // FH1 (#1216, patch 1490)
     command_buffer.CmdVkEndQuery(occlusion_query_pool_, host_index);
     command_buffer.CmdVkCopyQueryPoolResults(
         occlusion_query_pool_, host_index, 1, occlusion_query_readback_buffer_,
@@ -10042,9 +10044,9 @@ bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out
 
 void VulkanCommandProcessor::DisableHostOcclusionQueries() {
   if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+    // FH1 (#1216, patch 1490): EndSubmission ends the render pass and then the open query (once:
+    // it also clears it).
     if (BeginSubmission(true)) {
-      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
-                                             active_occlusion_query_.host_index);
       EndSubmission(false);
     }
   }
@@ -10077,6 +10079,7 @@ bool VulkanCommandProcessor::BeginGuestOcclusionQuery(uint32_t sample_count_addr
 
   DeferredCommandBuffer& command_buffer = deferred_command_buffer();
   command_buffer.CmdVkResetQueryPool(occlusion_query_pool_, host_index, 1);
+  assert_false(in_render_pass_);  // FH1 (#1216, patch 1490)
   command_buffer.CmdVkBeginQuery(occlusion_query_pool_, host_index, 0);
   active_occlusion_query_.sample_count_address = sample_count_address;
   active_occlusion_query_.host_index = host_index;
@@ -10101,6 +10104,7 @@ bool VulkanCommandProcessor::EndGuestOcclusionQuery(uint32_t sample_count_addres
   EndRenderPass();
 
   DeferredCommandBuffer& command_buffer = deferred_command_buffer();
+  assert_false(in_render_pass_);  // FH1 (#1216, patch 1490)
   command_buffer.CmdVkEndQuery(occlusion_query_pool_, host_index);
   command_buffer.CmdVkCopyQueryPoolResults(occlusion_query_pool_, host_index, 1,
                                            occlusion_query_readback_buffer_,
@@ -10729,13 +10733,17 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
   if (submission_open_) {
     assert_false(scratch_buffer_used_);
 
+    // FH1 (#1216, patch 1490): an occlusion query is begun outside any render pass
+    // (BeginGuestOcclusionQuery), so it is ended outside one too: the render pass first. Nothing
+    // is recorded between the two, so the query counts the same draws.
+    EndRenderPass();
+
     if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+      assert_false(in_render_pass_);  // FH1 (#1216, patch 1490)
       deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
                                              active_occlusion_query_.host_index);
       active_occlusion_query_ = {};
     }
-
-    EndRenderPass();
 
     // FH1 (#167): both caches wait within the frame's one budget.
     const int32_t pipeline_wait_ms = Fh1PipelineWaitMs();
