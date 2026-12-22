@@ -852,6 +852,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   // FH1 (#640): fh1_gpu_profile's zone for the draw being recorded.
   void Fh1SetDrawGpuZone(uint64_t pixel_shader);
   void Fh1ReportDeviceLost(const char* source);
+  // FH1 (#1131): the breadcrumb lines of that report (Fh1ReportDeviceLost adds the driver's).
+  void Fh1ReportBreadcrumbs(const char* source);
   void Fh1WorldAoInitialize();
   void Fh1WorldAoShutdown();
   bool Fh1WorldAoBeforeDraw(const Shader* pixel_shader, uint32_t used_texture_mask);
