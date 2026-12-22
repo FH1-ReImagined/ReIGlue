@@ -219,6 +219,10 @@ class D3D12CommandProcessor : public CommandProcessor {
                  IndexBufferInfo* index_buffer_info, bool major_mode_explicit) override;
   bool IssueCopy() override;
 
+  // FH1 (#1085): the pass ledger's tags for fh1_gpu_profile.
+  void Fh1PassLedgerTag(uint32_t tag) override;
+  void Fh1PassLedgerStarted() override;
+
  private:
   static constexpr uint32_t kQueueFrames = 3;
 
