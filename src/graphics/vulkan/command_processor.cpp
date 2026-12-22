@@ -258,16 +258,8 @@ REXCVAR_DEFINE_BOOL(vulkan_readback_log_misses, false, "GPU/Vulkan",
                     "(otherwise the first 20, then at most one every 10 s)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_DOUBLE(fh1_gpu_profile, 0.0, "GPU/Vulkan",
-                      "Testing: every this many seconds, log the GPU time of the command "
-                      "processor's work by kind and render pass (Vulkan timestamps); 0 = off")
-    .debug_only();
-REXCVAR_DEFINE_STRING(fh1_gpu_profile_csv, "", "GPU/Vulkan",
-                      "Testing: also append fh1_gpu_profile's reports to this CSV file")
-    .debug_only();
-REXCVAR_DEFINE_BOOL(fh1_gpu_profile_shaders, false, "GPU/Vulkan",
-                    "Testing: fh1_gpu_profile splits render passes by pixel shader")
-    .debug_only();
+// FH1 (1085): fh1_gpu_profile, fh1_gpu_profile_csv and fh1_gpu_profile_shaders are defined with
+// the profile's shared part (src/graphics/fh1_gpu_profile.cpp), for every renderer.
 REXCVAR_DEFINE_INT32(vulkan_submission_draw_limit, -1, "GPU/Vulkan",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into Windows' 2 s GPU timeout): "
@@ -2870,10 +2862,10 @@ bool VulkanCommandProcessor::SetupContext() {
 
   Fh1WorldAoInitialize();
   Fh1BreadcrumbsInitialize();
-  if (REXCVAR_GET(fh1_gpu_profile) > 0.0 &&
-      fh1_gpu_profile.Initialize(GetVulkanDevice(), REXCVAR_GET(fh1_gpu_profile),
-                                 REXCVAR_GET(fh1_gpu_profile_csv))) {
-    fh1_gpu_profile_shaders_on = REXCVAR_GET(fh1_gpu_profile_shaders);
+  if (rex::graphics::fh1_gpu_profile::PeriodS() > 0.0 &&
+      fh1_gpu_profile.Initialize(GetVulkanDevice(), rex::graphics::fh1_gpu_profile::PeriodS(),
+                                 rex::graphics::fh1_gpu_profile::CsvPath())) {
+    fh1_gpu_profile_shaders_on = rex::graphics::fh1_gpu_profile::SplitByShader();
     deferred_command_buffer_.SetFh1GpuProfile(&fh1_gpu_profile);
   }
   return true;

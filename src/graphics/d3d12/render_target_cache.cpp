@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -25,6 +26,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
+#include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/d3d12/render_target_cache.h>
 #include <rex/graphics/d3d12/texture_cache.h>
 #include <rex/graphics/flags.h>
@@ -1070,8 +1072,15 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
     case Path::kHostRenderTargets: {
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
-      PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
-                                       depth_and_color_render_targets, last_update_transfers());
+      {
+        // FH1 (#1085): fh1_gpu_profile: the ownership transfers (each destination's named inside)
+        // and their barriers and host depth stores, not the binding after them (OMSetRenderTargets
+        // is state, no GPU work of its own: it goes with the draw's zone).
+        Fh1GpuZoneScope gpu_zone(command_processor_.GetDeferredCommandList(),
+                                 Fh1GpuProfile::kTransfer);
+        PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+                                         depth_and_color_render_targets, last_update_transfers());
+      }
       SetCommandListRenderTargets(depth_and_color_render_targets);
     } break;
     case Path::kPixelShaderInterlock: {
@@ -1200,6 +1209,8 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
       bool direct_resolved = false;
       if (GetPath() == Path::kHostRenderTargets) {
         if (REXCVAR_GET(direct_host_resolve)) {
+          // FH1 (#1085): fh1_gpu_profile, as on Vulkan.
+          Fh1GpuZoneScope gpu_zone(command_list, Fh1GpuProfile::kResolveDirect);
           direct_resolved =
               TryResolveCopyDirectly(resolve_info, copy_shader, draw_resolution_scaled);
           if (direct_resolved) {
@@ -1216,6 +1227,7 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
           uint32_t dump_rows;
           uint32_t dump_pitch;
           resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+          Fh1GpuZoneScope gpu_zone(command_list, Fh1GpuProfile::kResolveDump);
           if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
             REXGPU_ERROR("D3D12RenderTargetCache: Failed to dump host render targets for resolve");
             return false;
@@ -1334,6 +1346,8 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
   bool clear_depth = resolve_info.IsClearingDepth();
   bool clear_color = resolve_info.IsClearingColor();
   if (clear_depth || clear_color) {
+    // FH1 (#1085): fh1_gpu_profile: both paths' clears (Vulkan has the host render target one).
+    Fh1GpuZoneScope gpu_zone(command_list, Fh1GpuProfile::kResolveClear);
     switch (GetPath()) {
       case Path::kHostRenderTargets: {
         Transfer::Rectangle clear_rectangle;
@@ -4127,6 +4141,20 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
 
     auto& dest_d3d12_rt = *static_cast<D3D12RenderTarget*>(dest_rt);
     RenderTargetKey dest_rt_key = dest_d3d12_rt.key();
+
+    // FH1 (#1085): fh1_gpu_profile names the transfers by their source and destination, as on
+    // Vulkan.
+    std::optional<Fh1GpuZoneScope> gpu_zone;
+    if (Fh1GpuProfile* profile = command_list.fh1_gpu_profile()) {
+      const RenderTarget* source = current_transfers.empty() ? nullptr : current_transfers[0].source;
+      const RenderTarget* depth_source =
+          current_transfers.empty() ? nullptr : current_transfers[0].host_depth_source;
+      const RenderTargetKey source_key = source ? source->key() : RenderTargetKey();
+      gpu_zone.emplace(command_list,
+                       profile->TransferZone(dest_rt_key, source ? &source_key : nullptr,
+                                             depth_source != nullptr, current_transfers.size(),
+                                             resolve_clear_needed));
+    }
 
     // Late barrier in case there was cross-copying that prevented merging of
     // barriers.
