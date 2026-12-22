@@ -18,6 +18,7 @@
 #include <rex/ui/d3d12/d3d12_immediate_drawer.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
+#include <rex/ui/d3d12/d3d12_util.h>
 
 #include <malloc.h>
 
@@ -237,11 +238,13 @@ bool D3D12Provider::Initialize() {
   // the debug layer too (gpu_device_lost_breadcrumbs, default on), so that a player's log says
   // which operation the GPU was on when the driver reset it (DEVICE_HUNG) and the address of a
   // page fault. It needs no SDK layers, only Windows 10 1903 or later.
+  bool dred_enabled = false;
   if (debug || REXCVAR_GET(gpu_device_lost_breadcrumbs)) {
     Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
     if (SUCCEEDED(pfn_d3d12_get_debug_interface_(IID_PPV_ARGS(&dred_settings)))) {
       dred_settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
       dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      dred_enabled = true;
       REXLOG_INFO("DRED (Device Removed Extended Data) enabled: auto-breadcrumbs, page faults");
     } else {
       REXLOG_WARN(
@@ -249,6 +252,9 @@ bool D3D12Provider::Initialize() {
           "limited");
     }
   }
+  // FH1 (#1093): the objects get names (rex/ui/d3d12/fh1_object_names.h) only where something
+  // reports them: DRED's page fault lists, or the debug layer's messages.
+  util::SetObjectNamesEnabled(debug || dred_enabled);
   // Create the DXGI factory.
   IDXGIFactory2* dxgi_factory;
   if (FAILED(pfn_create_dxgi_factory2_(debug ? DXGI_CREATE_FACTORY_DEBUG : 0,
@@ -431,6 +437,8 @@ bool D3D12Provider::Initialize() {
       return false;
     }
   }
+
+  util::SetObjectName(direct_queue, "direct queue");
 
   dxgi_factory_ = dxgi_factory;
   device_ = device;

@@ -42,6 +42,13 @@ add_executable(fh1_device_creation_test fh1_device_creation_test.cpp)
 target_include_directories(fh1_device_creation_test PRIVATE ${PROJECT_SOURCE_DIR}/src/ui/vulkan)
 add_test(NAME vulkan.fh1_device_creation COMMAND fh1_device_creation_test)
 
+# FH1 (1380, #1093): the Direct3D 12 object names and the device-lost report's page fault lists,
+# header only, no Windows headers (runs on every platform). The timeout catches a lost list cap.
+add_executable(d3d12_object_names_test d3d12_object_names_test.cpp)
+target_include_directories(d3d12_object_names_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME d3d12.object_names COMMAND d3d12_object_names_test)
+set_tests_properties(d3d12.object_names PROPERTIES TIMEOUT 60)
+
 # FH1 (0690): the scene surface's scope, routing rule, resolve bands and switches, header only.
 add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
 target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)

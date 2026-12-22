@@ -18,7 +18,9 @@ namespace rex::ui::d3d12 {
 
 class D3D12UploadBufferPool : public GraphicsUploadBufferPool {
  public:
-  D3D12UploadBufferPool(const D3D12Provider& provider, size_t page_size = kDefaultPageSize);
+  // name: the pool's name in its pages' object names (FH1 #1093), a string that outlives the pool.
+  D3D12UploadBufferPool(const D3D12Provider& provider, size_t page_size = kDefaultPageSize,
+                        const char* name = nullptr);
 
   uint8_t* Request(uint64_t submission_index, size_t size, size_t alignment,
                    ID3D12Resource** buffer_out, size_t* offset_out,
@@ -41,6 +43,8 @@ class D3D12UploadBufferPool : public GraphicsUploadBufferPool {
   };
 
   const D3D12Provider& provider_;
+  const char* name_;
+  uint32_t pages_created_ = 0;
 };
 
 }  // namespace rex::ui::d3d12

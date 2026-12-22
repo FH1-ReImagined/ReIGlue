@@ -238,6 +238,7 @@ bool D3D12RenderTargetCache::Initialize() {
     Shutdown();
     return false;
   }
+  ui::d3d12::util::SetObjectName(edram_buffer_descriptor_heap_, "edram view heap");
   edram_buffer_descriptor_heap_start_ =
       edram_buffer_descriptor_heap_->GetCPUDescriptorHandleForHeapStart();
   ui::d3d12::util::CreateBufferRawSRV(
@@ -441,11 +442,11 @@ bool D3D12RenderTargetCache::Initialize() {
     }
 
     descriptor_pool_color_ = std::make_unique<ui::d3d12::D3D12CpuDescriptorPool>(
-        provider, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 11);
+        provider, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 11, "rt rtv heap");
     descriptor_pool_depth_ = std::make_unique<ui::d3d12::D3D12CpuDescriptorPool>(
-        provider, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 11);
+        provider, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 11, "rt dsv heap");
     descriptor_pool_srv_ = std::make_unique<ui::d3d12::D3D12CpuDescriptorPool>(
-        provider, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 11);
+        provider, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 11, "rt srv heap");
 
     // Create null render target descriptors for gaps, must be fully typed
     // (though in pipeline states, DXGI_FORMAT_UNKNOWN must be used instead -
@@ -572,9 +573,11 @@ bool D3D12RenderTargetCache::Initialize() {
 
     // Transfer and clear vertex buffer, for quads of up to tile granularity.
     transfer_vertex_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
-        provider, std::max(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
-                           sizeof(float) * 2 * 6 * Transfer::kMaxCutoutBorderRectangles *
-                               xenos::kEdramTileCount));
+        provider,
+        std::max(
+            ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
+            sizeof(float) * 2 * 6 * Transfer::kMaxCutoutBorderRectangles * xenos::kEdramTileCount),
+        "rt transfer vertex upload");
 
     // Transfer root signatures.
     D3D12_DESCRIPTOR_RANGE transfer_root_color_srv_range;
@@ -1615,9 +1618,21 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
                                              &optimized_clear_value, IID_PPV_ARGS(&resource)))) {
     return nullptr;
   }
-  {
-    std::u16string resource_name = rex::string::to_utf16(key.GetDebugName());
-    resource->SetName(reinterpret_cast<LPCWSTR>(resource_name.c_str()));
+  // FH1 (#1093): "rt color 1280x720 s1 k_8_8_8_8 key 0x0028A000 base 0t pitch 80t", the host
+  // size and samples and the guest key, for DRED's page fault lists (was key.GetDebugName(), two
+  // allocations a render target, even with names unused).
+  if (ui::d3d12::util::AreObjectNamesEnabled()) {
+    ui::d3d12::object_names::RenderTargetFacts facts;
+    facts.depth = key.is_depth;
+    facts.width = uint32_t(resource_desc.Width);
+    facts.height = resource_desc.Height;
+    facts.samples = resource_desc.SampleDesc.Count;
+    facts.format = key.GetFormatName();
+    facts.key = key.key;
+    facts.base_tiles = key.base_tiles;
+    facts.pitch_tiles = key.GetPitchTiles();
+    ui::d3d12::util::SetObjectName(resource.Get(),
+                                   ui::d3d12::object_names::RenderTargetName(facts).c_str());
   }
 
   ui::d3d12::D3D12CpuDescriptorPool& descriptor_pool =
@@ -3720,6 +3735,8 @@ ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines
       pipeline_desc.DepthStencilState.StencilWriteMask = UINT8(1) << i;
       if (SUCCEEDED(device->CreateGraphicsPipelineState(&pipeline_desc,
                                                         IID_PPV_ARGS(&stencil_bit_pipelines[i])))) {
+        ui::d3d12::util::SetObjectNameF(stencil_bit_pipelines[i], "rt transfer 0x%08X bit %u",
+                                        unsigned(key.key), unsigned(i));
         continue;
       }
       stencil_pipelines_created = false;
@@ -3759,6 +3776,8 @@ ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines
     ID3D12PipelineState* pipeline;
     if (FAILED(device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline)))) {
       pipeline = nullptr;
+    } else {
+      ui::d3d12::util::SetObjectNameF(pipeline, "rt transfer 0x%08X", unsigned(key.key));
     }
     // Even if creation fails, still store the null pointer not to try to create
     // again.

@@ -9,6 +9,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
+#include <cstdarg>
+
 #include <rex/assert.h>
 #include <rex/logging.h>
 #include <rex/ui/d3d12/d3d12_util.h>
@@ -40,8 +43,8 @@ ID3D12RootSignature* CreateRootSignature(const D3D12Provider& provider,
 }
 
 ID3D12PipelineState* CreateComputePipeline(ID3D12Device* device, const void* shader,
-                                           size_t shader_size,
-                                           ID3D12RootSignature* root_signature) {
+                                           size_t shader_size, ID3D12RootSignature* root_signature,
+                                           const char* name) {
   D3D12_COMPUTE_PIPELINE_STATE_DESC desc;
   desc.pRootSignature = root_signature;
   desc.CS.pShaderBytecode = shader;
@@ -52,7 +55,42 @@ ID3D12PipelineState* CreateComputePipeline(ID3D12Device* device, const void* sha
   desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
   ID3D12PipelineState* pipeline = nullptr;
   device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline));
+  if (name) {
+    SetObjectName(pipeline, name);
+  }
   return pipeline;
+}
+
+namespace {
+std::atomic<bool> object_names_enabled{false};
+}  // namespace
+
+void SetObjectNamesEnabled(bool enabled) {
+  object_names_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool AreObjectNamesEnabled() {
+  return object_names_enabled.load(std::memory_order_relaxed);
+}
+
+void SetObjectName(ID3D12Object* object, const char* name) {
+  if (!object || !name || !AreObjectNamesEnabled()) {
+    return;
+  }
+  wchar_t wide[object_names::kMaxLength + 1];
+  object_names::Widen(name, wide, object_names::kMaxLength + 1);
+  object->SetName(wide);
+}
+
+void SetObjectNameF(ID3D12Object* object, const char* format, ...) {
+  if (!object || !format || !AreObjectNamesEnabled()) {
+    return;
+  }
+  va_list args;
+  va_start(args, format);
+  const object_names::Name name = object_names::FormatV(format, args);
+  va_end(args);
+  SetObjectName(object, name.c_str());
 }
 
 void CreateBufferRawSRV(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE handle,
