@@ -22,6 +22,11 @@ add_executable(fh1_pass_ledger_test fh1_pass_ledger_test.cpp)
 target_include_directories(fh1_pass_ledger_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.pass_ledger COMMAND fh1_pass_ledger_test)
 
+# FH1 (1460, #607): the frame cost's thread timers and their minute line clause, header only.
+add_executable(fh1_frame_cost_test fh1_frame_cost_test.cpp)
+target_include_directories(fh1_frame_cost_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.frame_cost COMMAND fh1_frame_cost_test)
+
 # FH1 (1440, #1085): the GPU profile's shared part (both renderers' sums, pass rows and CSV) on
 # synthetic timestamps; it builds src/graphics/fh1_gpu_profile.cpp (its switches and log lines
 # need the runtime).

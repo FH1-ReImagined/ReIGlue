@@ -4,6 +4,7 @@
 // same order with the same meaning. A renderer that cannot measure a column yet writes 0 there.
 // The switch is read here only. fh1_frame_cost.h stays free of the runtime (tools/
 // test_frame_cost.cpp); this file is the part that needs it (the cvar, the log, the clocks).
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +51,16 @@ void WarnIfCsvNotWritten();
 // slow-frame log line uses them).
 inline bool& D3D12CountersOn() {
   static bool on = false;
+  return on;
+}
+
+// FH1 (#607, patch 1460): whether the thread timers run (Frame's decoder_cpu_ms, ring_empty_ms,
+// guest_wait_store_ms, present_wait_ms): only while the frame cost CSV is written. Vulkan sets
+// it at every frame end, Direct3D 12 where it opens the CSV. Off: no clock read for them; one
+// relaxed load and a branch per stall, memory wait (split), swap and present wait that blocks.
+// Read on the decoder and the recorder, a frame late at most.
+inline std::atomic<bool>& ThreadTimersOn() {
+  static std::atomic<bool> on{false};
   return on;
 }
 

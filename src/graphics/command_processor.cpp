@@ -193,6 +193,16 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
 
 }  // namespace
 
+// FH1 (#607, patch 1460): the decoder's numbers and CPU clock (decoder thread only).
+struct CommandProcessor::Fh1DecoderTimers {
+  fh1_frame_cost::DecoderTimes times;  // since the last swap the decoder decoded
+#if REX_PLATFORM_WIN32
+  fh1_frame_cost::DecoderSwapClock clock{fh1_frame_cost::CpuClock::Precise::kChecked};
+#else
+  fh1_frame_cost::DecoderSwapClock clock{fh1_frame_cost::CpuClock::Precise::kDirect};
+#endif
+};
+
 CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
                                    system::KernelState* kernel_state)
     : memory_(graphics_system->memory()),
@@ -362,6 +372,11 @@ void CommandProcessor::WorkerThreadMain() {
       PublishRecordBatch();
       PrepareForWait();
       uint32_t loop_count = 0;
+      // FH1 (#607, patch 1460): the wall-clock time with the ring empty (one pair of clock reads
+      // per stall, only while the thread timers run).
+      const bool fh1_timed = fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed);
+      const auto fh1_empty_start =
+          fh1_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       do {
         // If we spin around too much, revert to a "low-power" state.
         if (loop_count > 500) {
@@ -375,6 +390,9 @@ void CommandProcessor::WorkerThreadMain() {
         write_ptr_index = write_ptr_index_.load();
       } while (worker_running_ && pending_fns_.empty() &&
                (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
+      if (fh1_timed) {
+        Fh1AddRingEmpty(std::chrono::steady_clock::now() - fh1_empty_start);
+      }
       ReturnFromWait();
       if (!worker_running_ || !pending_fns_.empty()) {
         continue;
@@ -409,6 +427,15 @@ void CommandProcessor::WorkerThreadMain() {
   ShutdownContext();
 }
 
+void CommandProcessor::Fh1AddRingEmpty(std::chrono::steady_clock::duration empty) {
+  const double ms = std::chrono::duration<double, std::milli>(empty).count();
+  if (record_split_) {
+    fh1_decoder_timers_->times.ring_empty_ms += ms;
+  } else {
+    fh1_frame_cost::Current().ring_empty_ms += ms;
+  }
+}
+
 // FH1 (#474): the decode/record split. The idea, its ordering rules and the shadow register
 // file are Pinyon Shift's gpu_record_thread (ShiftGlue 9362a07, BSD-3; draws as plain records
 // as in its 7440c33); this is written for ReIGlue's command processor.
@@ -440,6 +467,9 @@ void CommandProcessor::StartRecordThread() {
   std::memcpy(decode_register_file_->values, register_file_->values,
               sizeof(decode_register_file_->values));
   record_batch_ = std::make_unique<RecordBatch>();
+  if (!fh1_decoder_timers_) {
+    fh1_decoder_timers_ = std::make_unique<Fh1DecoderTimers>();  // FH1 (#607, 1460)
+  }
   record_elide_ = REXCVAR_GET(gpu_split_elide_unchanged_registers);
   record_stop_ = false;
   record_published_ = 0;
@@ -2296,13 +2326,61 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     // #474: the swap on the recorder, after the frame's draws, with its tag; the time the
     // decoder waited for the game in this frame goes into the frame's cost there. The frame
     // trace and the stereo replay are off while split.
-    RecordCall([this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag]() {
-      fh1_frame_cost::Current().guest_wait_ms +=
-          double(record_guest_wait_ns_.exchange(0, std::memory_order_relaxed)) / 1e6;
-      rexui_SetNextGuestOutputTag(frame_tag);
-      IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-      rexui_SetNextGuestOutputTag(0);
-    });
+    // FH1 (#607, patch 1460): the decoder's numbers since its previous swap, by value: its CPU
+    // time (only while the thread timers run; the clock is told about every swap), its game
+    // waits and their store part together, the time with the ring empty.
+    Fh1DecoderTimers& fh1_dec = *fh1_decoder_timers_;
+    if (fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {
+      const auto check = fh1_dec.clock.check().state();
+      fh1_dec.times.cpu_ms += fh1_dec.clock.Timed(fh1_frame_cost::ThreadCpuPreciseMs(),
+                                                  fh1_frame_cost::ThreadCpuCoarseMs());
+      if (fh1_dec.clock.check().state() != check) {
+        // Windows (#400): as the recorder's line in the frame end, for the decoder's clock.
+        if (fh1_dec.clock.check().state() == fh1_frame_cost::CpuTimeCheck::State::kAgrees) {
+          REXGPU_INFO(
+              "GPU decoder: CPU time from thread cycles is {:.0f}% of GetThreadTimes'; "
+              "timed per frame",
+              100.0 * fh1_dec.clock.check().ratio());
+        } else {
+          REXGPU_WARN(
+              "GPU decoder: CPU time from thread cycles is {:.0f}% of GetThreadTimes'; "
+              "not timed per frame from now on",
+              100.0 * fh1_dec.clock.check().ratio());
+        }
+      }
+    } else {
+      fh1_dec.clock.Untimed();
+    }
+    const fh1_frame_cost::DecoderTimes fh1_times = fh1_dec.times.Take();
+    // The recorded call stays small for players: std::function keeps a callable inline only up
+    // to a few pointers (MSVC's STL: 7 pointers of space less 1 for its vtable pointer, so 48
+    // bytes on 64-bit; libstdc++ only 2 pointers), and a bigger one is a heap allocation per
+    // swap. Without the timers (no CSV) only the game waits go (32 bytes, under MSVC's bound,
+    // as before 1460's 24); with them all four numbers (56 bytes, an allocation per swap only
+    // while the CSV is written). Without the timers the store part and the time with the ring
+    // empty are 0 (not kept), or the rest of a minute the gate went off in (dropped).
+    if (!fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {
+      const double guest_wait_ms = fh1_times.guest_wait_ms;
+      auto swap = [this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag,
+                   guest_wait_ms]() {
+        fh1_frame_cost::Current().guest_wait_ms += guest_wait_ms;
+        rexui_SetNextGuestOutputTag(frame_tag);
+        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        rexui_SetNextGuestOutputTag(0);
+      };
+      static_assert(sizeof(swap) <= 6 * sizeof(void*),
+                    "the players' swap call must fit std::function's inline storage (MSVC STL: "
+                    "6 pointers for the callable)");
+      RecordCall(std::move(swap));
+    } else {
+      RecordCall(
+          [this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag, fh1_times]() {
+            fh1_times.AddTo(fh1_frame_cost::Current());
+            rexui_SetNextGuestOutputTag(frame_tag);
+            IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+            rexui_SetNextGuestOutputTag(0);
+          });
+    }
     if (fh1_ledger_dec_) [[unlikely]]
       Fh1LedgerAfterSwap();  // FH1 (0670): the swap's own work, a label of its own
     PublishRecordBatch();
@@ -2374,6 +2452,13 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool matched = false;
   // FH1 (#45): the time spent waiting for the game (fh1_frame_cost.h), from the first miss.
   std::chrono::steady_clock::time_point wait_start{};
+  // FH1 (#607, patch 1460): the part of it in RecordWaitStore (a word the recorder is still to
+  // store). store_mark: where the next store poll's time starts (the previous one's end, so a
+  // run of store polls reads the clock once each), unset after any other kind of poll.
+  const bool fh1_timed = record_split_ && is_memory &&
+                         fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed);
+  std::chrono::steady_clock::time_point store_mark{};
+  int64_t store_ns = 0;
   do {
     uint32_t value = 0;
     if (is_memory) {
@@ -2427,6 +2512,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       wait_progress_first_ = wait_start == std::chrono::steady_clock::time_point{};
       if (wait_start == std::chrono::steady_clock::time_point{}) {
         wait_start = std::chrono::steady_clock::now();
+        store_mark = wait_start;
       }
       if (record_split_ && is_memory &&
           (!record_batch_->words.empty() ||
@@ -2436,11 +2522,21 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         // poll again each time it finishes a batch (or after 100 us, the game may write it).
         // FH1 (#607, patch 0452): a word the recorder is still to store (a recorded fence or
         // scratch write-back), as the waits in a frame are: once its batch is done.
+        if (fh1_timed && store_mark == std::chrono::steady_clock::time_point{}) {
+          store_mark = std::chrono::steady_clock::now();
+        }
         if (!RecordWaitStore(poll_reg_addr & ~uint32_t(0x3))) {
           RecordWaitProgress();
+          store_mark = {};
+        } else if (fh1_timed) {
+          const auto store_end = std::chrono::steady_clock::now();
+          store_ns +=
+              std::chrono::duration_cast<std::chrono::nanoseconds>(store_end - store_mark).count();
+          store_mark = store_end;
         }
         continue;
       }
+      store_mark = {};
       // Wait.
       if (wait >= 0x100) {
         PrepareForWait();
@@ -2477,11 +2573,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     Fh1LedgerDecoderWaited(wait_start);  // FH1 (0670): not the class's time
   if (wait_start != std::chrono::steady_clock::time_point{}) {
     if (record_split_) {
-      record_guest_wait_ns_.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                               wait_start)
-              .count(),
-          std::memory_order_relaxed);
+      fh1_frame_cost::DecoderTimes& times = fh1_decoder_timers_->times;
+      times.guest_wait_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start)
+              .count();
+      times.guest_wait_store_ms += double(store_ns) / 1e6;
     } else {
       fh1_frame_cost::Current().guest_wait_ms +=
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start)

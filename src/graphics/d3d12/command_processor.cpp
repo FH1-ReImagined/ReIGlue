@@ -198,6 +198,8 @@ void Fh1D3D12EndFrameCost() {
     state.tried = true;
     state.csv = fh1_frame_cost::OpenCsv("Direct3D 12");
     fh1_frame_cost::D3D12CountersOn() = state.csv != nullptr;
+    // FH1 (#607, patch 1460): its thread timers (ring_empty_ms) with the file; no minute line.
+    fh1_frame_cost::ThreadTimersOn().store(state.csv != nullptr, std::memory_order_relaxed);
   }
   if (!state.csv) {
     return;
