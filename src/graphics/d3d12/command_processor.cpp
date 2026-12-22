@@ -3041,10 +3041,18 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
         rb.buffers[write_index]->Unmap(0, nullptr);
         rb.mapped_data[write_index] = nullptr;
       }
-      rb.buffers[write_index]->Release();
+      // 1390 (FH1 #1093): only after a key collision; an earlier copy may still be in flight.
+      const uint64_t release_after = fh1_readback_lifetime::ReleaseAfterSubmission(
+          rb.submission_written[write_index], submission_completed_);
+      if (release_after) {
+        resources_for_deletion_.emplace_back(release_after, rb.buffers[write_index]);
+      } else {
+        rb.buffers[write_index]->Release();
+      }
     }
     rb.buffers[write_index] = buffer;
     rb.sizes[write_index] = size;
+    rb.submission_written[write_index] = 0;
     D3D12_RANGE read_range = {0, size};
     if (FAILED(buffer->Map(0, &read_range, &rb.mapped_data[write_index]))) {
       REXGPU_ERROR("Failed to persistently map resolve readback buffer");
