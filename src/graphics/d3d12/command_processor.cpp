@@ -11,7 +11,10 @@
 
 #include "../vulkan/fh1_submission_watch.h"
 #include "fh1_readback_lifetime.h"
+#include "../fh1_frame_cost.h"
+#include "../fh1_frame_cost_csv.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -95,12 +98,81 @@ void NameGuestCommandAllocator(ID3D12CommandAllocator* command_allocator) {
   ui::d3d12::util::SetObjectNameF(command_allocator, "guest command allocator %u",
                                   unsigned(command_allocators_created++));
 }
+
+// FH1 (#1198): the frame cost CSV on Direct3D 12 (fh1_frame_cost_csv.h): one row per frame, the
+// same columns as Vulkan's; what this renderer does not measure yet stays 0. Nothing else of
+// Vulkan's frame cost (the slow-frame line, the minute summary) is made here.
+struct D3D12FrameCostState {
+  bool tried = false;
+  std::FILE* csv = nullptr;
+  bool started = false;
+  std::chrono::steady_clock::time_point start, last;
+  // Windows' cycle conversion times frames only once checked against GetThreadTimes (#400).
+  fh1_frame_cost::CpuClock cpu{fh1_frame_cost::CpuClock::Precise::kChecked};
+};
+
+D3D12FrameCostState& GetD3D12FrameCostState() {
+  static D3D12FrameCostState state;
+  return state;
+}
+
+// At each frame's close: opens the file at the first one (when the switch is set), then writes the
+// row of the frame that ends and starts the next one's counters.
+void Fh1D3D12EndFrameCost() {
+  D3D12FrameCostState& state = GetD3D12FrameCostState();
+  if (!state.tried) {
+    state.tried = true;
+    state.csv = fh1_frame_cost::OpenCsv("Direct3D 12");
+    fh1_frame_cost::D3D12CountersOn() = state.csv != nullptr;
+  }
+  if (!state.csv) {
+    return;
+  }
+  fh1_frame_cost::Frame& frame = fh1_frame_cost::Current();
+  const auto now = std::chrono::steady_clock::now();
+  const double precise_cpu_ms = fh1_frame_cost::ThreadCpuPreciseMs();
+  const double coarse_cpu_ms = fh1_frame_cost::ThreadCpuCoarseMs();
+  if (!state.started) {
+    state.started = true;
+    state.start = state.last = now;
+    state.cpu.EndFrame(precise_cpu_ms, coarse_cpu_ms, frame);  // the clocks' first readings
+    // The other threads' counters since the start are not the first frame's.
+    fh1_frame_cost::GetBackground().Take(frame);
+    frame = fh1_frame_cost::Frame();
+    return;
+  }
+  frame.ms = std::chrono::duration<double, std::milli>(now - state.last).count();
+  const fh1_frame_cost::CpuTimeCheck::State check = state.cpu.check().state();
+  state.cpu.EndFrame(precise_cpu_ms, coarse_cpu_ms, frame);
+  if (state.cpu.check().state() != check) {
+    if (state.cpu.check().state() == fh1_frame_cost::CpuTimeCheck::State::kAgrees) {
+      REXGPU_INFO(
+          "Direct3D 12: command processor CPU time from thread cycles is {:.0f}% of "
+          "GetThreadTimes'; timed per frame",
+          100.0 * state.cpu.check().ratio());
+    } else {
+      REXGPU_WARN(
+          "Direct3D 12: command processor CPU time from thread cycles is {:.0f}% of "
+          "GetThreadTimes'; not timed per frame from now on",
+          100.0 * state.cpu.check().ratio());
+    }
+  }
+  state.last = now;
+  const double t = std::chrono::duration<double>(now - state.start).count();
+  // The other threads' work: pipelines (none counted here yet), write faults and invalidations.
+  fh1_frame_cost::GetBackground().Take(frame);
+  // Render target totals: not known here yet (0).
+  fh1_frame_cost::WriteCsvRow(state.csv, frame, t, 0, 0);
+  fh1_frame_cost::EndCsvRow(state.csv, now);
+  frame = fh1_frame_cost::Frame();
+}
 }  // namespace
 
 D3D12CommandProcessor::D3D12CommandProcessor(D3D12GraphicsSystem* graphics_system,
                                              system::KernelState* kernel_state)
     : CommandProcessor(graphics_system, kernel_state), deferred_command_list_(*this) {
   legacy_readback_memexport_cvar_name_ = "d3d12_readback_memexport";
+  fh1_frame_cost::RegisterCsvWriter("Direct3D 12");  // FH1 (#1198)
 }
 D3D12CommandProcessor::~D3D12CommandProcessor() = default;
 
@@ -2375,6 +2447,11 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
+  // FH1 (#1198): the frame cost CSV's draws, while it is written.
+  if (fh1_frame_cost::D3D12CountersOn()) {
+    ++fh1_frame_cost::Current().draws;
+  }
+
   ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
 
@@ -3338,7 +3415,12 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     if (SUCCEEDED(
             submission_fence_->SetEventOnCompletion(await_submission, fence_completion_event_))) {
       PROFILE_CMD_BUFFER_STALL();
-      WaitForSingleObject(fence_completion_event_, INFINITE);
+      {
+        // FH1 (#1198): the frame cost CSV's GPU waits, while it is written.
+        fh1_frame_cost::GatedTimer cost_timer(fh1_frame_cost::D3D12CountersOn(),
+                                              fh1_frame_cost::Current().gpu_wait_ms);
+        WaitForSingleObject(fence_completion_event_, INFINITE);
+      }
       submission_completed_ = submission_fence_->GetCompletedValue();
     }
   }
@@ -3758,6 +3840,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     frame_open_ = false;
     // Submission already closed now, so minus 1.
     closed_frame_submissions_[(frame_current_++) % kQueueFrames] = submission_current_ - 1;
+    // FH1 (#1198): the frame cost CSV's row (only a test of the switch when it is off).
+    Fh1D3D12EndFrameCost();
 
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
