@@ -262,6 +262,22 @@ static int QueryMapEntry(uintptr_t addr, LinuxMapEntry& out_entry) {
   out_entry.perms[3] = (query.vma_flags & PROCMAP_QUERY_VMA_SHARED) ? 's' : 'p';
   return 1;
 }
+
+// Whether [begin, end) is covered by mappings with no gap, with PROCMAP_QUERY: the mapping covering
+// the cursor, or else the next one (a gap), one lookup per mapping. Returns 1 if covered, 0 if not,
+// -1 if the ioctl is unavailable.
+static int QueryRangeMapped(uintptr_t begin, uintptr_t end) {
+  LinuxMapEntry e;
+  uintptr_t cursor = begin;
+  while (cursor < end) {
+    int found = QueryMapEntry(cursor, e);
+    if (found <= 0) {
+      return found;  // 0: nothing mapped at the cursor; -1: no ioctl
+    }
+    cursor = e.end;
+  }
+  return 1;
+}
 #endif  // PROCMAP_QUERY
 
 // Find the mapping entry in /proc/self/maps that contains the given address
@@ -299,6 +315,15 @@ static bool IsRangeFullyMapped(void* base_address, size_t length) {
   if (end < begin) {  // overflow check
     return false;
   }
+
+#ifdef PROCMAP_QUERY
+  // A commit on a reserved range (AllocFixed) checks this while the guest heap holds the global
+  // critical region: one lookup per mapping rather than reading all of /proc/self/maps (FH1 #1176).
+  int queried = QueryRangeMapped(begin, end);
+  if (queried >= 0) {
+    return queried != 0;
+  }
+#endif  // PROCMAP_QUERY
 
   std::ifstream maps("/proc/self/maps");
   if (!maps.is_open())
