@@ -9,8 +9,11 @@
 // it is written (maxa, maxas, maxasf), the constant number is 8 bits (0..255), aL is not bounded.
 // DxbcShaderTranslator::LoadOperand clamps the address register so that the sum stays inside
 // 0..kRelativeCount - 1 (ClampLow, ClampHigh) and keeps the constant number as the index's
-// immediate part, two instructions a read; d3d12_float_constant_index_clamp=false gives the read
-// of before.
+// immediate part, two instructions a read. The index is taken when the operand is loaded, so
+// maxa, maxas and maxasf, which use their operand again after they write a0, read a c[a0] operand
+// with the a0 of before the write in every use (the old read took the new a0 after the first use;
+// no FH1 shader has such an instruction). d3d12_float_constant_index_clamp=false gives the DXBC of
+// before.
 // Header only and free of the GPU code, so the rules are unit tested on every platform
 // (tests/fh1_float_constant_index_test.cpp).
 

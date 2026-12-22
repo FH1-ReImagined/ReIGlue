@@ -28,7 +28,7 @@ int main() {
   assert(t::InsideUpload(0) && t::InsideUpload(255) && !t::InsideUpload(256));
 
   // Every a0 the translator can write, with every constant number: the clamped read stays inside
-  // the upload, and in range it is the old read.
+  // the upload, and in range it is the index of the old read.
   uint32_t changed = 0;
   for (int32_t a0 = t::kA0Min; a0 <= t::kA0Max; ++a0) {
     for (uint32_t c = 0; c <= t::kConstantNumberMax; ++c) {

@@ -35,8 +35,8 @@ REXCVAR_DEFINE_BOOL(dxbc_source_map, false, "GPU/Shader", "Generate source maps 
 // away later. Read once per translator (the translators are made at startup).
 REXCVAR_DEFINE_BOOL(d3d12_float_constant_index_clamp, true, "GPU/D3D12",
                     "Test switch: keep a0- and aL-relative float constant reads inside the 256 "
-                    "uploaded constants (Direct3D 12 does not bound them). false: the read of "
-                    "before, unclamped")
+                    "uploaded constants (Direct3D 12 does not bound them). false: the translation "
+                    "of before, unclamped")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
     .debug_only();
 

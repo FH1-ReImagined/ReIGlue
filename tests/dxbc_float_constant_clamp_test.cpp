@@ -1,9 +1,11 @@
 // FH1 (1480, #1093): the DXBC translator keeps a0- and aL-relative float constant reads inside the
 // 256 uploaded constants (d3d12_float_constant_index_clamp, on by default). Translated from
 // hand-written Xenos microcode by the plugin's own translator sources, no GPU:
-//  - a relative read gets an imax and an imin on the address register, with the bounds -c and
-//    255 - c for constant number c, and reads constant[clamped + c];
-//  - with the switch off, the DXBC has neither (the read of before);
+//  - a relative read gets an imax of the address register (a0's .w or aL's .x) with the
+//    immediate -c into a temp's .x, then an imin of that .x with the immediate 255 - c, for
+//    constant number c; every float constant read after it is indexed by that temp's .x plus the
+//    immediate c, and nothing else changes in the instruction count;
+//  - with the switch off, the reads are indexed by the address register plus c (the old read);
 //  - a shader without relative float constants is the same DXBC byte for byte with the switch on
 //    and off, so only the shaders that use relative constants change.
 #include <rex/cvar.h>
@@ -84,6 +86,7 @@ void MulConstant(uint32_t constant, ConstantRead read, uint32_t* dwords) {
 struct Program {
   const char* name;
   xenos::ShaderType type;
+  ConstantRead read;
   std::vector<uint32_t> ucode;
   // The constant numbers of the relative reads, in order.
   std::vector<uint32_t> relative_constants;
@@ -91,7 +94,11 @@ struct Program {
 
 // exece: maxas a0, r0 / mul r1, c<c>[a0], r2 (or the absolute c<c>).
 Program A0Program(const char* name, xenos::ShaderType type, uint32_t constant, bool relative) {
-  Program program{name, type, std::vector<uint32_t>(9), {}};
+  Program program{name,
+                  type,
+                  relative ? ConstantRead::kA0 : ConstantRead::kAbsolute,
+                  std::vector<uint32_t>(9),
+                  {}};
   ExecEnd(2, program.ucode.data());
   MaxAs(program.ucode.data() + 3);
   MulConstant(constant, relative ? ConstantRead::kA0 : ConstantRead::kAbsolute,
@@ -104,7 +111,7 @@ Program A0Program(const char* name, xenos::ShaderType type, uint32_t constant, b
 
 // loop i0 / exec: mul r1, c<c>[aL], r2 / endloop i0 / exece: mul r1, c5, r2.
 Program LoopProgram(const char* name, xenos::ShaderType type, uint32_t constant) {
-  Program program{name, type, std::vector<uint32_t>(12), {constant}};
+  Program program{name, type, ConstantRead::kAL, std::vector<uint32_t>(12), {constant}};
   using ucode::ControlFlowOpcode;
   ControlFlowPair(3u, uint32_t(ControlFlowOpcode::kLoopStart) << 12, 2u | (1u << 12),
                   uint32_t(ControlFlowOpcode::kExec) << 12, program.ucode.data());
@@ -176,13 +183,170 @@ uint32_t Opcode(const std::vector<uint32_t>& instruction) {
   return instruction[0] & 0x7FF;
 }
 
-bool HasDword(const std::vector<uint32_t>& instruction, uint32_t value) {
-  for (size_t i = 1; i < instruction.size(); ++i) {
-    if (instruction[i] == value) {
-      return true;
+// ---- Operand decoding (the D3D10+ shader bytecode operand tokens) ----------------------------
+
+constexpr uint32_t kOperandTemp = uint32_t(dxbc::OperandType::kTemp);
+constexpr uint32_t kOperandImmediate32 = uint32_t(dxbc::OperandType::kImmediate32);
+constexpr uint32_t kOperandConstantBuffer = uint32_t(dxbc::OperandType::kConstantBuffer);
+
+struct Operand {
+  uint32_t type = UINT32_MAX;
+  // 0, 1 or 4 components.
+  uint32_t components = 0;
+  // 0 mask, 1 swizzle, 2 select one; and the 8 bits after it.
+  uint32_t selection_mode = 0;
+  uint32_t selection = 0;
+  uint32_t dimensions = 0;
+  // Per index dimension: the immediate part (0 if none) and, if relative, the register operand.
+  uint32_t index_immediate[3] = {};
+  bool index_relative[3] = {};
+  uint32_t relative_type[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+  uint32_t relative_register[3] = {};
+  uint32_t relative_component[3] = {};
+  // Immediate32 values.
+  std::vector<uint32_t> values;
+
+  uint32_t Register() const { return index_immediate[0]; }
+  // The component of a one-component selection (select-1 mode, or a write mask of one bit).
+  uint32_t SingleComponent() const {
+    if (selection_mode == 2) {
+      return selection & 3;
+    }
+    if (selection_mode == 0 && std::has_single_bit(selection & 0xF)) {
+      return uint32_t(std::countr_zero(selection & 0xF));
+    }
+    return UINT32_MAX;
+  }
+};
+
+Operand DecodeOperand(const std::vector<uint32_t>& instruction, size_t& position) {
+  CHECK(position < instruction.size());
+  uint32_t token = instruction[position++];
+  Operand operand;
+  uint32_t component_encoding = token & 3;
+  CHECK(component_encoding <= 2);
+  operand.components = component_encoding == 2 ? 4 : component_encoding;
+  operand.selection_mode = (token >> 2) & 3;
+  operand.selection = (token >> 4) & 0xFF;
+  operand.type = (token >> 12) & 0xFF;
+  operand.dimensions = (token >> 20) & 3;
+  // Extended operand tokens (modifiers).
+  for (bool extended = (token >> 31) != 0; extended;) {
+    CHECK(position < instruction.size());
+    extended = (instruction[position++] >> 31) != 0;
+  }
+  if (operand.type == kOperandImmediate32) {
+    for (uint32_t i = 0; i < operand.components; ++i) {
+      CHECK(position < instruction.size());
+      operand.values.push_back(instruction[position++]);
+    }
+    return operand;
+  }
+  for (uint32_t i = 0; i < operand.dimensions; ++i) {
+    uint32_t representation = (token >> (22 + 3 * i)) & 7;
+    // 0 immediate32, 2 relative, 3 immediate32 + relative (64-bit ones are not written).
+    CHECK(representation == 0 || representation == 2 || representation == 3);
+    if (representation != 2) {
+      CHECK(position < instruction.size());
+      operand.index_immediate[i] = instruction[position++];
+    }
+    if (representation != 0) {
+      Operand relative = DecodeOperand(instruction, position);
+      CHECK(relative.dimensions == 1 && !relative.index_relative[0]);
+      operand.index_relative[i] = true;
+      operand.relative_type[i] = relative.type;
+      operand.relative_register[i] = relative.Register();
+      operand.relative_component[i] = relative.SingleComponent();
     }
   }
-  return false;
+  return operand;
+}
+
+// The operands of an instruction that uses the common operand encoding (not declarations or
+// custom data); empty for the others.
+std::vector<Operand> Operands(const std::vector<uint32_t>& instruction) {
+  uint32_t opcode = instruction[0] & 0x7FF;
+  bool common = (opcode < uint32_t(dxbc::Opcode::kDclResource) &&
+                 opcode != uint32_t(dxbc::Opcode::kCustomData)) ||
+                opcode == uint32_t(dxbc::Opcode::kUBFE) || opcode == uint32_t(dxbc::Opcode::kIBFE);
+  std::vector<Operand> operands;
+  if (!common) {
+    return operands;
+  }
+  size_t position = 1;
+  for (bool extended = (instruction[0] >> 31) != 0; extended;) {
+    CHECK(position < instruction.size());
+    extended = (instruction[position++] >> 31) != 0;
+  }
+  while (position < instruction.size()) {
+    operands.push_back(DecodeOperand(instruction, position));
+  }
+  return operands;
+}
+
+bool IsTemp(const Operand& operand, uint32_t reg, uint32_t component) {
+  return operand.type == kOperandTemp && operand.dimensions == 1 && !operand.index_relative[0] &&
+         operand.Register() == reg && operand.SingleComponent() == component;
+}
+
+bool IsImmediate(const Operand& operand, int32_t value) {
+  if (operand.type != kOperandImmediate32 || operand.values.empty()) {
+    return false;
+  }
+  for (uint32_t v : operand.values) {
+    if (v != uint32_t(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A float constant read: a cb operand of the float constants binding, its vector index relative.
+bool IsRelativeFloatConstant(const Operand& operand) {
+  return operand.type == kOperandConstantBuffer && operand.dimensions == 3 &&
+         operand.index_immediate[1] ==
+             uint32_t(DxbcShaderTranslator::CbufferRegister::kFloatConstants) &&
+         operand.index_relative[2];
+}
+
+// The register an instruction with this opcode last writes with exactly this write mask, before
+// the instruction at `end`.
+uint32_t LastWritten(const std::vector<std::vector<uint32_t>>& instructions, size_t end,
+                     dxbc::Opcode opcode, uint32_t write_mask) {
+  uint32_t reg = UINT32_MAX;
+  for (size_t i = 0; i < end; ++i) {
+    if ((instructions[i][0] & 0x7FF) != uint32_t(opcode)) {
+      continue;
+    }
+    std::vector<Operand> operands = Operands(instructions[i]);
+    if (!operands.empty() && operands[0].type == kOperandTemp && operands[0].selection_mode == 0 &&
+        (operands[0].selection & 0xF) == write_mask) {
+      reg = operands[0].Register();
+    }
+  }
+  return reg;
+}
+
+// Every relative float constant read in the shader, as (instruction, relative register,
+// component, immediate).
+struct Read {
+  size_t instruction;
+  uint32_t reg;
+  uint32_t component;
+  uint32_t immediate;
+};
+std::vector<Read> RelativeReads(const std::vector<std::vector<uint32_t>>& instructions) {
+  std::vector<Read> reads;
+  for (size_t i = 0; i < instructions.size(); ++i) {
+    for (const Operand& operand : Operands(instructions[i])) {
+      if (IsRelativeFloatConstant(operand)) {
+        CHECK(operand.relative_type[2] == kOperandTemp);
+        reads.push_back({i, operand.relative_register[2], operand.relative_component[2],
+                         operand.index_immediate[2]});
+      }
+    }
+  }
+  return reads;
 }
 
 uint32_t Count(const std::vector<std::vector<uint32_t>>& instructions, dxbc::Opcode opcode) {
@@ -224,20 +388,75 @@ int main() {
     CHECK(Count(on_instructions, dxbc::Opcode::kIMin) ==
           Count(off_instructions, dxbc::Opcode::kIMin) + reads);
     CHECK(on_instructions.size() == off_instructions.size() + 2 * reads);
-    // Their bounds, for each read in order: an imax with -c, then at once an imin with 255 - c
-    // (immediates).
-    size_t position = 0;
-    for (uint32_t c : program.relative_constants) {
-      bool found = false;
-      for (; position + 1 < on_instructions.size() && !found; ++position) {
-        found = Opcode(on_instructions[position]) == uint32_t(dxbc::Opcode::kIMax) &&
-                HasDword(on_instructions[position], uint32_t(-int32_t(c))) &&
-                Opcode(on_instructions[position + 1]) == uint32_t(dxbc::Opcode::kIMin) &&
-                HasDword(on_instructions[position + 1], 255u - c);
-      }
-      CHECK(found);
-      ++position;
+    // The address register: a0 is written by the ftoi into .w after maxas, aL by the ubfe into .x
+    // at the loop start.
+    bool a0 = program.read == ConstantRead::kA0;
+    auto address_register = [&](const std::vector<std::vector<uint32_t>>& instructions,
+                                size_t end) {
+      return a0 ? LastWritten(instructions, end, dxbc::Opcode::kFToI, 0b1000)
+                : LastWritten(instructions, end, dxbc::Opcode::kUBFE, 0b0001);
+    };
+    const uint32_t address_component = a0 ? 3 : 0;
+
+    // Switch off: every relative float constant read is indexed by the address register plus c.
+    const std::vector<Read> off_reads = RelativeReads(off_instructions);
+    CHECK(!off_reads.empty());
+    for (const Read& read : off_reads) {
+      uint32_t reg = address_register(off_instructions, read.instruction);
+      CHECK(reg != UINT32_MAX);
+      CHECK(read.reg == reg && read.component == address_component);
     }
+
+    // Switch on: for each relative read in order, imax t.x, address, -c; imin t.x, t.x, 255 - c;
+    // and the reads after it until the next clamp are indexed by t.x plus c.
+    const std::vector<Read> on_reads = RelativeReads(on_instructions);
+    CHECK(on_reads.size() == off_reads.size());
+    size_t position = 0;
+    size_t read_index = 0;
+    for (uint32_t c : program.relative_constants) {
+      // The next imax followed at once by an imin (the translator has imax elsewhere too, for
+      // example in the pixel shader's prologue).
+      while (position + 1 < on_instructions.size() &&
+             !(Opcode(on_instructions[position]) == uint32_t(dxbc::Opcode::kIMax) &&
+               Opcode(on_instructions[position + 1]) == uint32_t(dxbc::Opcode::kIMin))) {
+        ++position;
+      }
+      CHECK(position + 1 < on_instructions.size());
+      std::vector<Operand> imax = Operands(on_instructions[position]);
+      std::vector<Operand> imin = Operands(on_instructions[position + 1]);
+      CHECK(imax.size() == 3 && imin.size() == 3);
+      CHECK(Opcode(on_instructions[position + 1]) == uint32_t(dxbc::Opcode::kIMin));
+      uint32_t temp = imax[0].Register();
+      uint32_t reg = address_register(on_instructions, position);
+      CHECK(reg != UINT32_MAX && reg != temp);
+      CHECK(IsTemp(imax[0], temp, 0));
+      CHECK(IsTemp(imax[1], reg, address_component));
+      CHECK(IsImmediate(imax[2], -int32_t(c)));
+      CHECK(IsTemp(imin[0], temp, 0));
+      CHECK(IsTemp(imin[1], temp, 0));
+      CHECK(IsImmediate(imin[2], int32_t(255 - c)));
+      // The read (or reads) that follow, before the next clamp.
+      size_t next = position + 2;
+      while (next + 1 < on_instructions.size() &&
+             !(Opcode(on_instructions[next]) == uint32_t(dxbc::Opcode::kIMax) &&
+               Opcode(on_instructions[next + 1]) == uint32_t(dxbc::Opcode::kIMin))) {
+        ++next;
+      }
+      if (next + 1 >= on_instructions.size()) {
+        next = on_instructions.size();
+      }
+      bool any = false;
+      for (; read_index < on_reads.size() && on_reads[read_index].instruction < next;
+           ++read_index) {
+        const Read& read = on_reads[read_index];
+        CHECK(read.instruction > position + 1);
+        CHECK(read.reg == temp && read.component == 0 && read.immediate == c);
+        any = true;
+      }
+      CHECK(any);
+      position = next;
+    }
+    CHECK(read_index == on_reads.size());
     std::printf("%s: %zu instructions, %zu with the clamp\n", program.name, off_instructions.size(),
                 on_instructions.size());
   }
