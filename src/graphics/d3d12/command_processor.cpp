@@ -1702,8 +1702,6 @@ bool D3D12CommandProcessor::SetupContext() {
 }
 
 void D3D12CommandProcessor::ShutdownContext() {
-  // FH1 (#1093): how many objects got names and the time it took, for the cost on weak GPUs.
-  ui::d3d12::util::LogObjectNameStats("at shutdown");
   AwaitAllQueueOperationsCompletion();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();

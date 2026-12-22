@@ -22,7 +22,8 @@
 // Formatting is std::vsnprintf into a fixed buffer on the stack (Name), no heap allocation. While
 // names are on, the time spent building and setting them is counted (util::ObjectNameScope,
 // SetObjectNameF), and logged when the count of names reaches 1024, 2048, 4096 and so on
-// (ShouldLogNameStats), at shutdown and in the device-lost report.
+// (ShouldLogNameStats), and in the device-lost report. Not at shutdown: a window close ends the
+// process with a hard exit before the GPU shuts down.
 //
 // DescribeAllocations puts one of DRED's page fault lists in words for the log: one line per
 // distinct name and type (with a count when the same one is listed more than once), in DRED's
