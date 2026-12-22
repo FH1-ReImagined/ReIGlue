@@ -10043,6 +10043,7 @@ bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out
 void VulkanCommandProcessor::DisableHostOcclusionQueries() {
   if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
     if (BeginSubmission(true)) {
+      EndRenderPass();  // FH1 (#1216, patch 1490): outside a render pass, as it was begun
       deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
                                              active_occlusion_query_.host_index);
       EndSubmission(false);
@@ -10729,13 +10730,16 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
   if (submission_open_) {
     assert_false(scratch_buffer_used_);
 
+    // FH1 (#1216, patch 1490): an occlusion query is begun outside any render pass
+    // (BeginGuestOcclusionQuery), so it is ended outside one too: the render pass first. Nothing
+    // is recorded between the two, so the query counts the same draws.
+    EndRenderPass();
+
     if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
       deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
                                              active_occlusion_query_.host_index);
       active_occlusion_query_ = {};
     }
-
-    EndRenderPass();
 
     // FH1 (#167): both caches wait within the frame's one budget.
     const int32_t pipeline_wait_ms = Fh1PipelineWaitMs();
