@@ -53,10 +53,10 @@ bool Fh1GpuProfile::Initialize(const ui::vulkan::VulkanDevice* device, double pe
   pools_ready_ = true;
 #if REX_PLATFORM_MAC
   REXGPU_INFO("FH1 GPU profile: on, {:.3f} ns a tick, {} valid bits, {} queries per submission, a report every {:.0f} s{}",
-              properties.limits.timestampPeriod, valid_bits, kQueriesPerSlot, period_s(),
+              properties.limits.timestampPeriod, valid_bits, kQueriesPerSlot, report_period_s(),
 #else
   REXGPU_INFO("FH1 GPU profile: on, {:.3f} ns a tick, {} valid bits, a report every {:.0f} s{}",
-              properties.limits.timestampPeriod, valid_bits, period_s(),
+              properties.limits.timestampPeriod, valid_bits, report_period_s(),
 #endif
               csv_open() ? " (also to " + path + ")" : std::string());
   return true;

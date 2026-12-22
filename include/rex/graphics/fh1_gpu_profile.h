@@ -12,11 +12,13 @@
 // rows), so tools/pass_cost_report.py in Forza Horizon 1: ReImagined reads them all.
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -135,7 +137,7 @@ class Fh1GpuProfileCore {
   // CSV at `path` when it is not empty (its header first). StopReports closes the CSV.
   void StartReports(double period_s, const std::string& path);
   void StopReports();
-  double period_s() const { return period_s_; }
+  double report_period_s() const { return period_s_; }
   bool csv_open() const { return file_ != nullptr; }
   uint32_t tag() const { return tag_; }
 

@@ -49,7 +49,7 @@ bool Fh1GpuProfile::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
   REXGPU_INFO(
       "FH1 GPU profile (Direct3D 12): on, {:.3f} ns a tick, {} submissions of at most {} "
       "timestamps, a report every {:.0f} s{}",
-      1.0e9 / double(frequency), kSlots, kQueriesPerSlot, period_s(),
+      1.0e9 / double(frequency), kSlots, kQueriesPerSlot, report_period_s(),
       csv_open() ? " (also to " + path + ")" : std::string());
   return true;
 }
