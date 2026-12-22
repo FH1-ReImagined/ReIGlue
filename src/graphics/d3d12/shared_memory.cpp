@@ -78,6 +78,10 @@ bool D3D12SharedMemory::Initialize() {
       return false;
     }
   }
+  // FH1 (#1093): the names of the buffer and its tile heaps say which guest memory they hold.
+  ui::d3d12::util::SetObjectNameF(
+      buffer_, "shared memory %uM %s", unsigned(kBufferSize >> 20),
+      host_gpu_memory_sparse_granularity_log2() != UINT32_MAX ? "tiled" : "committed");
   buffer_gpu_address_ = buffer_->GetGPUVirtualAddress();
   buffer_uav_writes_commit_needed_ = false;
 
@@ -92,6 +96,7 @@ bool D3D12SharedMemory::Initialize() {
     Shutdown();
     return false;
   }
+  ui::d3d12::util::SetObjectName(buffer_descriptor_heap_, "shared memory view heap");
   buffer_descriptor_heap_start_ = buffer_descriptor_heap_->GetCPUDescriptorHandleForHeapStart();
   ui::d3d12::util::CreateBufferRawSRV(
       device,
@@ -135,8 +140,9 @@ bool D3D12SharedMemory::Initialize() {
       buffer_, DXGI_FORMAT_R32G32B32A32_UINT, kBufferSize >> 4);
 
   upload_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
-      provider, rex::align(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
-                           size_t(1) << page_size_log2()));
+      provider,
+      rex::align(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize, size_t(1) << page_size_log2()),
+      "shared memory upload");
 
   return true;
 }
@@ -282,6 +288,8 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocat
     REXGPU_ERROR("Shared memory: Failed to create a tile heap");
     return false;
   }
+  ui::d3d12::util::SetObjectNameF(heap, "shared memory tiles 0x%08X %uK", unsigned(offset_bytes),
+                                  unsigned(length_bytes >> 10));
   buffer_tiled_heaps_.push_back(heap);
 
   D3D12_TILED_RESOURCE_COORDINATE region_start_coordinates;

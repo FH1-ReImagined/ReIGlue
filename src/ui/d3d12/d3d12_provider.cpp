@@ -18,6 +18,7 @@
 #include <rex/ui/d3d12/d3d12_immediate_drawer.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
+#include <rex/ui/d3d12/d3d12_util.h>
 
 #include <malloc.h>
 
@@ -32,6 +33,16 @@ REXCVAR_DEFINE_BOOL(d3d12_break_on_warning, false, "UI/D3D12",
 
 REXCVAR_DECLARE(std::string, gpu_vendor);
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
+// FH1 (#1093): with DRED on (gpu_device_lost_breadcrumbs), the Direct3D 12 objects get names for
+// its page fault report. This turns the new names off alone, DRED staying on: to measure their
+// cost, or as a way out should they ever slow a PC down. Render targets and the objects that
+// already had names (the EDRAM buffer, the guest and render target cache pipelines) keep them.
+REXCVAR_DEFINE_BOOL(d3d12_object_names, true, "UI/D3D12",
+                    "With DRED on (gpu_device_lost_breadcrumbs) or the debug layer, name the "
+                    "Direct3D 12 objects so that a device-lost report says what was at a page "
+                    "fault's address (render targets and the objects that already had names keep "
+                    "them when off)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_INT32(d3d12_adapter, -1, "UI/D3D12",
                      "Index of the DXGI adapter to use (-1 for the gpu_vendor one, else the one with "
@@ -237,17 +248,27 @@ bool D3D12Provider::Initialize() {
   // the debug layer too (gpu_device_lost_breadcrumbs, default on), so that a player's log says
   // which operation the GPU was on when the driver reset it (DEVICE_HUNG) and the address of a
   // page fault. It needs no SDK layers, only Windows 10 1903 or later.
+  bool dred_enabled = false;
   if (debug || REXCVAR_GET(gpu_device_lost_breadcrumbs)) {
     Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
     if (SUCCEEDED(pfn_d3d12_get_debug_interface_(IID_PPV_ARGS(&dred_settings)))) {
       dred_settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
       dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      dred_enabled = true;
       REXLOG_INFO("DRED (Device Removed Extended Data) enabled: auto-breadcrumbs, page faults");
     } else {
       REXLOG_WARN(
           "Failed to enable DRED - device removal diagnostics will be "
           "limited");
     }
+  }
+  // FH1 (#1093): the objects get names (rex/ui/d3d12/fh1_object_names.h) only where something
+  // reports them: DRED's page fault lists, or the debug layer's messages.
+  const bool names_wanted =
+      object_names::NamesWanted(REXCVAR_GET(d3d12_object_names), debug, dred_enabled);
+  util::SetObjectNamesEnabled(names_wanted);
+  if (dred_enabled && !names_wanted) {
+    REXLOG_INFO("Direct3D 12 object names off (d3d12_object_names=false), DRED stays on");
   }
   // Create the DXGI factory.
   IDXGIFactory2* dxgi_factory;
@@ -431,6 +452,8 @@ bool D3D12Provider::Initialize() {
       return false;
     }
   }
+
+  util::SetObjectName(direct_queue, "direct queue");
 
   dxgi_factory_ = dxgi_factory;
   device_ = device;
