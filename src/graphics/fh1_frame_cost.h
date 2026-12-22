@@ -87,6 +87,25 @@ struct Frame {
   // reads. Not in cpu_write_faults.
   uint32_t cpu_invalidations = 0;
   double cpu_invalidation_ms = 0;  // SharedMemory's invalidation callback for them
+  // FH1 (#607, patch 1460): which thread a frame waits for. Kept only while
+  // fh1_frame_cost::ThreadTimersOn() (fh1_frame_cost_csv.h: while the frame cost CSV is
+  // written); 0 otherwise and where a renderer cannot measure them.
+  // - decoder_cpu_ms: with gpu_split_command_processor, the decoder thread's ("GPU Commands")
+  //   CPU time between the swaps it decodes, from the same clocks as cpu_ms (which is then the
+  //   recorder's). 0 without the split: the decode is part of cpu_ms.
+  // - ring_empty_ms: wall-clock time the decoder (the command processor thread without the
+  //   split) spent with the ring empty, waiting for the game's commands.
+  // - guest_wait_store_ms: the part of guest_wait_ms spent waiting for a memory word the
+  //   recorder still had to store (RecordWaitStore: a fence, a scratch write-back); split only.
+  //   guest_wait_ms minus this is the wait for the game and the vblank.
+  // - present_wait_ms: wall-clock time the swap waited for the previous frame's present step
+  //   on the Vulkan submission thread (AwaitPresentSteps); Vulkan only.
+  double decoder_cpu_ms = 0;
+  double ring_empty_ms = 0;
+  double guest_wait_store_ms = 0;
+  double present_wait_ms = 0;
+  // The thread timers ran in this frame (the minute line shows their clause only then).
+  bool thread_timed = false;
 
   void Add(const Frame& o) {
     ms += o.ms;
@@ -136,7 +155,14 @@ struct Frame {
     readback_free_ms += o.readback_free_ms;
     cpu_invalidations += o.cpu_invalidations;
     cpu_invalidation_ms += o.cpu_invalidation_ms;
+    decoder_cpu_ms += o.decoder_cpu_ms;
+    ring_empty_ms += o.ring_empty_ms;
+    guest_wait_store_ms += o.guest_wait_store_ms;
+    present_wait_ms += o.present_wait_ms;
+    thread_timed = thread_timed || o.thread_timed;
   }
+  // guest_wait_ms that was not waiting for the recorder's stores (the game, the vblank).
+  double GuestWaitOtherMs() const { return std::max(0.0, guest_wait_ms - guest_wait_store_ms); }
 };
 
 // FH1 (#614): counters of other threads (pipeline creation threads, guest threads), taken at
@@ -300,6 +326,53 @@ class CpuClock {
   CpuTimeCheck check_;
   bool had_precise_ = false, had_coarse_ = false;  // the previous frame end's readings
   double last_precise_ms_ = 0, last_coarse_ms_ = 0;
+};
+
+// FH1 (#607, patch 1460): with the split, the decoder's numbers between two swaps it decodes.
+// The decoder keeps them in plain variables (its own thread) and hands them to the recorder's
+// frame by value, in the swap's recorded call: one hand-off, so a frame gets its game waits and
+// their store part together, and nothing is left over when the timers go off. guest_wait_ms is
+// kept always (as before 1460); the others only while the thread timers run.
+struct DecoderTimes {
+  double guest_wait_ms = 0;        // WAIT_REG_MEM, from the first miss
+  double guest_wait_store_ms = 0;  // of it, in RecordWaitStore
+  double ring_empty_ms = 0;        // the stall loop with the ring empty
+  double cpu_ms = 0;               // the decoder thread's CPU time (DecoderSwapClock)
+  // The numbers so far, and zero for the next swap.
+  DecoderTimes Take() {
+    const DecoderTimes taken = *this;
+    *this = DecoderTimes();
+    return taken;
+  }
+  void AddTo(Frame& frame) const {
+    frame.guest_wait_ms += guest_wait_ms;
+    frame.guest_wait_store_ms += guest_wait_store_ms;
+    frame.ring_empty_ms += ring_empty_ms;
+    frame.decoder_cpu_ms += cpu_ms;
+  }
+};
+
+// FH1 (#607, patch 1460): the decoder's CPU time between two swaps it decodes, from the frame's
+// clocks (CpuClock, the Windows check included). Told about every swap the decoder decodes:
+// Timed with the clocks' readings while the thread timers run, Untimed (no clock read) while
+// they are off. A step counts only between two timed swaps in a row: after untimed ones the
+// first timed swap only takes the readings.
+class DecoderSwapClock {
+ public:
+  explicit DecoderSwapClock(CpuClock::Precise precise) : clock_(precise) {}
+  void Untimed() { previous_timed_ = false; }
+  double Timed(double precise_ms, double coarse_ms) {
+    Frame frame;
+    clock_.EndFrame(precise_ms, coarse_ms, frame);
+    const bool counted = previous_timed_;
+    previous_timed_ = true;
+    return counted ? frame.cpu_ms : 0;
+  }
+  const CpuTimeCheck& check() const { return clock_.check(); }
+
+ private:
+  CpuClock clock_;
+  bool previous_timed_ = false;
 };
 
 // Adds the time of its scope to a counter (milliseconds).
@@ -647,28 +720,44 @@ class Summary {
         }
       }
     }
-    char text[1536];
+    // FH1 (#607, patch 1460): which thread the frames waited for (Frame's thread timers), only
+    // when they ran in this minute (so with the frame cost CSV): otherwise the line is as before.
+    // The decoder's CPU time only with the split (0 without it).
+    char threads[192] = "";
+    if (sum_.thread_timed) {
+      int used = std::snprintf(
+          threads, sizeof(threads),
+          "; waits a frame: ring empty %.1f ms, recorder's stores %.1f ms (in the game waits), "
+          "present steps %.1f ms",
+          sum_.ring_empty_ms / n, sum_.guest_wait_store_ms / n, sum_.present_wait_ms / n);
+      if (sum_.decoder_cpu_ms > 0 && used > 0 && size_t(used) < sizeof(threads)) {
+        std::snprintf(threads + used, sizeof(threads) - used,
+                      "; decoder %.1f ms CPU (%.2f us a draw)", sum_.decoder_cpu_ms / n,
+                      sum_.draws ? 1000.0 * sum_.decoder_cpu_ms / double(sum_.draws) : 0.0);
+      }
+    }
+    char text[1792];
     std::snprintf(
         text, sizeof(text),
         "GPU minute %u: %.1f fps (1%% low %.1f, worst %.0f ms); a frame: command processor %.1f "
         "ms CPU (%.2f us a draw), %.1f ms GPU waits, %.1f ms game waits, %.0f draws, %.2f MB "
         "uploads, %.1f "
-        "resolve readbacks, %.0f memory watch nodes checked (%.1f writes); a second: %.1f "
+        "resolve readbacks, %.0f memory watch nodes checked (%.1f writes)%s; a second: %.1f "
         "textures new, %.1f loaded, %.1f evicted, %.1f pipelines new; now: textures %lld (%.0f "
         "MB), render targets %u (%.0f MB), shaders %lld, pipelines %lld, framebuffers %lld, "
         "memory watches %lld (%lld nodes), readback buffers %u (%.0f MB, %u keys), guest memory "
         "%.0f MB virtual + %.0f MB physical%s%s%s",
         ++lines_, double(frames_) / seconds, low1_fps, worst_ms, sum_.cpu_ms / n,
-        sum_.draws ? 1000.0 * sum_.cpu_ms / double(sum_.draws) : 0.0, sum_.gpu_wait_ms / n, sum_.guest_wait_ms / n, double(sum_.draws) / n,
-        Mb(sum_.upload_bytes) / n, double(sum_.readbacks) / n, double(visited) / n,
-        double(fires) / n, double(sum_.textures_created) / seconds,
-        double(sum_.texture_loads) / seconds, double(sum_.textures_evicted) / seconds,
-        double(sum_.pipelines) / seconds, (long long)s.textures, Mb(s.texture_bytes),
-        s.render_targets, Mb(s.render_target_bytes), (long long)s.shaders,
-        (long long)s.pipelines, (long long)s.framebuffers, (long long)s.watch_ranges,
-        (long long)s.watch_nodes, s.readback_buffers, Mb(s.readback_buffer_bytes),
-        s.readback_keys, Mb(s.guest_virtual_bytes), Mb(s.guest_physical_bytes), memory, process,
-        sensors);
+        sum_.draws ? 1000.0 * sum_.cpu_ms / double(sum_.draws) : 0.0, sum_.gpu_wait_ms / n,
+        sum_.guest_wait_ms / n, double(sum_.draws) / n, Mb(sum_.upload_bytes) / n,
+        double(sum_.readbacks) / n, double(visited) / n, double(fires) / n, threads,
+        double(sum_.textures_created) / seconds, double(sum_.texture_loads) / seconds,
+        double(sum_.textures_evicted) / seconds, double(sum_.pipelines) / seconds,
+        (long long)s.textures, Mb(s.texture_bytes), s.render_targets, Mb(s.render_target_bytes),
+        (long long)s.shaders, (long long)s.pipelines, (long long)s.framebuffers,
+        (long long)s.watch_ranges, (long long)s.watch_nodes, s.readback_buffers,
+        Mb(s.readback_buffer_bytes), s.readback_keys, Mb(s.guest_virtual_bytes),
+        Mb(s.guest_physical_bytes), memory, process, sensors);
     window_start_ = now_seconds;
     frames_ = 0;
     sum_ = Frame();

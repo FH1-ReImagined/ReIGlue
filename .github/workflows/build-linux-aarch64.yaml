@@ -141,6 +141,14 @@ jobs:
           ctest --test-dir out/build/linux-arm64 -C Release --output-on-failure --parallel 2
           -E "^unit\.(calendar (decomposition: NT epoch|recomposition: known dates|recomposition: decompose then recompose)|from_sys then to_sys round-trips)"
 
+      # The source checks in scripts/tests (python -m pytest): the Lint workflow that ran them is
+      # disabled, so they run here (1460, FH1 #607).
+      - name: Script tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pytest"
+          "$RUNNER_TEMP/pytest/bin/pip" install --quiet pytest==9.0.2
+          "$RUNNER_TEMP/pytest/bin/python" -m pytest scripts/tests -q
+
       # FH1's study traces (0570 the PM4 trace, 0640 the list trace) are off in every build above
       # and for players. Compile the plugin once more with both on, after the tests, so their code
       # keeps building: the same tree reconfigured, only rexgpu-xenos is rebuilt and linked.
