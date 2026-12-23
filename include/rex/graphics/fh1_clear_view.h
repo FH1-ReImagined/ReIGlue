@@ -38,8 +38,9 @@
 // - Nothing else written: depth only (no colour, no pixel shader, stencil off), z ALWAYS, on a
 //   D24S8 depth buffer (no float24 view has been drawn in a test).
 // Anything else is drawn as before (stock). So are draws the host cannot treat this way: see
-// the guards in VulkanCommandProcessor::Fh1ClearViewHostAllows. Off by default
-// (vulkan_clear_view_on_owner) until it has run on Windows and Intel (D24_UNORM_S8_UINT).
+// the guards in VulkanCommandProcessor::Fh1ClearViewHostAllows. On by default since 1590
+// (vulkan_clear_view_on_owner), after the runs on Windows with Intel and NVIDIA graphics
+// (D24_UNORM_S8_UINT); switched off, a draw is drawn as before.
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -238,6 +239,18 @@ struct Counts {
       }
     }
     return n;
+  }
+  // The minute line is written when it says something: a view drawn on its owner, or a stock
+  // reason other than the host's settings and stencil writes (those two hold for whole sessions:
+  // the host's is logged once by itself, stencil is the scene's own clears).
+  bool WorthAMinuteLine() const {
+    for (size_t i = 0; i < size_t(Verdict::kCount); ++i) {
+      if (verdicts[i] && i != size_t(Verdict::kNotView) && i != size_t(Verdict::kHost) &&
+          i != size_t(Verdict::kStencil)) {
+        return true;
+      }
+    }
+    return false;
   }
 };
 

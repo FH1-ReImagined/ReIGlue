@@ -1,8 +1,8 @@
-"""Source checks for the clear view on its 1x owner switched off (patch 1510, FH1 #1221).
+"""Source checks for the clear view on its 1x owner switched off (patches 1510 and 1590, FH1 #1221).
 
-With vulkan_clear_view_on_owner off (its default) a draw must be main's: the classifier is not
-called, nothing is counted, so the minute line is not written; the pipeline lookahead asks only
-with the switch on. These read the Vulkan command processor's sources (a device would be needed
+The switch vulkan_clear_view_on_owner is on by default (1590). Switched off, a draw must be
+drawn as before 1510: the classifier is not called, nothing is counted, so the minute line is not
+written; the pipeline lookahead asks only with the switch on. These read the Vulkan command processor's sources (a device would be needed
 to run them).
 
 Run with: python -m pytest scripts/tests/test_clear_view_wiring.py
@@ -52,8 +52,8 @@ def block_after(text, head):
     raise AssertionError(head)
 
 
-def test_default_off():
-    assert "REXCVAR_DEFINE_BOOL(vulkan_clear_view_on_owner,false," in squash(CP.read_text())
+def test_default_on():
+    assert "REXCVAR_DEFINE_BOOL(vulkan_clear_view_on_owner,true," in squash(CP.read_text())
 
 
 def test_issue_draw_asks_only_with_the_switch_on():
@@ -79,9 +79,20 @@ def test_counts_and_minute_line_only_for_views():
     assert "++fh1_clear_view_counts_.verdicts[" in count
     assert body.count("++fh1_clear_view_counts_") == 1
     # The minute line only when a view was counted; there is no "switched off" verdict.
-    assert "if(constuint64_tclear_views=fh1_clear_view_counts_.candidates())" in source
+    assert (
+        "if(constuint64_tclear_views=fh1_clear_view_counts_.candidates();"
+        "clear_views&&fh1_clear_view_counts_.WorthAMinuteLine())" in source
+    )
     assert "kOff" not in squash(HEADER.read_text())
     assert "switchedoff" not in squash(HEADER.read_text())
+
+
+def test_host_setting_logged_once():
+    body = squash(function_body(CP.read_text(), "VulkanCommandProcessor::Fh1ClearViewHostAllows"))
+    once = block_after(body, "if(!fh1_clear_view_host_logged_)")
+    assert "fh1_clear_view_host_logged_=true;" in once
+    assert 'REXGPU_INFO("Clearviewsontheir1xowner:notusedwith{}",setting);' in once
+    assert body.count("REXGPU_INFO(") == 1
 
 
 def test_lookahead_asks_only_with_the_switch_on():
