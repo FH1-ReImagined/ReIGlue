@@ -136,6 +136,8 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   uint32_t mismatch_lines_ = 0;
   uint64_t incomplete_ = 0;  // compares whose groups did not all run (must stay 0)
   int64_t line_ms_ = 0;
+  uint64_t logged_tripwire_ = 0, logged_reloads_ = 0;
+  uint32_t trip_lines_ = 0;
 };
 
 }  // namespace rex::graphics::vulkan

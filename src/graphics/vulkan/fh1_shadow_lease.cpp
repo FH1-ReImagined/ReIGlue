@@ -777,10 +777,23 @@ void Fh1ShadowLease::FrameEnd() {
       device->functions().vkFlushMappedMemoryRanges(device->device(), 1, &range);
     }
   }
+  // A tripwire hit or a reload after a lease is logged when it happens (the first 10 of each):
+  // it makes a `lease` run invalid.
+  if ((tripwire() != logged_tripwire_ || guest_reloads() != logged_reloads_) && trip_lines_ < 10) {
+    ++trip_lines_;
+    REXGPU_WARN(
+        "Shadow lease: TRIPWIRE in frame {}: {} hits (loads {}, resolves {}, memory exports {}), "
+        "{} reloads after a lease ({} from stale memory) so far",
+        command_processor_.GetCurrentFrame(), tripwire(), trip_loads(), trip_resolves(),
+        trip_memexports(), guest_reloads(), stale_reloads());
+  }
+  logged_tripwire_ = tripwire();
+  logged_reloads_ = guest_reloads();
   if (State::FrameEnd()) {
-    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_ALTERNATE={}: {} from frame {}", alternate(),
+    // The counts so far with each switch, so a run's last period is counted too.
+    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_ALTERNATE={}: {} from frame {}; {}", alternate(),
                 effective_mode() == Mode::kOff ? "stock" : sl::ModeName(mode()),
-                command_processor_.GetCurrentFrame() + 1);
+                command_processor_.GetCurrentFrame() + 1, TotalLine());
   }
   // FORZA_TEST_SHADOW_LEASE_EVICT: the first range's texture evicted, as the cache would.
   if (evict_ && frames() % evict_ == 0 && !ranges().empty() && ranges()[0].holder) {
