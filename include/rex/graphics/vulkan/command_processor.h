@@ -52,6 +52,7 @@
 
 namespace rex::graphics::vulkan {
 class Fh1Dlss;
+class Fh1ShadowLease;
 
 class VulkanCommandProcessor : public CommandProcessor {
  public:
@@ -1301,6 +1302,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   // 0681 (test only): null unless FORZA_TEST_PHOTO_LIVE or FORZA_TEST_DUMP_RESOLVE is set. Last,
   // so that no other member's offset moves.
   Fh1TestAids* fh1_test_aids_ = nullptr;
+  // FH1 (1580): null unless vulkan_shadow_lease is on (src/graphics/vulkan/fh1_shadow_lease.h).
+  // After the test aids, for the same reason.
+  Fh1ShadowLease* fh1_shadow_lease_ = nullptr;
 };
 
 }  // namespace rex::graphics::vulkan

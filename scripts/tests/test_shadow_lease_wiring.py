@@ -1,0 +1,141 @@
+"""Source checks for the shadow lease, vulkan_shadow_lease (patch 1580, FH1 #1233).
+
+The switch is off by default, and off it must cost nothing measurable: the lease object is made
+in one place (the Vulkan command processor's setup, from the setting) and is the only thing that
+sets fh1_shadow_lease::active; it is cleared at shutdown, before the caches. Off, the places that
+run in the game each test that null pointer once: a resolve (before the copy, and around the
+copy's invalidation), a texture load (before it is queued, and after it), a texture's
+destruction, a draw's memory export (only when the draw exports), the copy's readback path and
+the swap. Nothing is added to a draw that exports nothing, no log line, nothing on Direct3D 12.
+
+Run with: python -m pytest scripts/tests/test_shadow_lease_wiring.py
+"""
+
+from pathlib import Path
+import re
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC = REPO_ROOT / "src"
+HEADER = SRC / "graphics/fh1_shadow_lease.h"
+LEASE = SRC / "graphics/vulkan/fh1_shadow_lease.cpp"
+VULKAN = SRC / "graphics/vulkan/command_processor.cpp"
+VULKAN_RT = SRC / "graphics/vulkan/render_target_cache.cpp"
+TEXTURES = SRC / "graphics/pipeline/texture/cache.cpp"
+TESTS_CMAKE = REPO_ROOT / "tests/CMakeLists.txt"
+
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def code(path: Path) -> str:
+    """The file without comments and whitespace."""
+    text = re.sub(r"/\*.*?\*/", "", read(path), flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return re.sub(r"\s+", "", text)
+
+
+def body(flat: str, signature: str) -> str:
+    start = flat.index(signature)
+    index = flat.index("{", start)
+    depth = 0
+    for end in range(index, len(flat)):
+        depth += {"{": 1, "}": -1}.get(flat[end], 0)
+        if depth == 0:
+            return flat[index : end + 1]
+    raise AssertionError(signature)
+
+
+def sources():
+    for path in SRC.rglob("*"):
+        if path.suffix in (".cpp", ".h", ".hpp", ".inl", ".mm"):
+            yield path
+
+
+def test_the_settings_are_read_once_where_the_lease_is_made():
+    for name in ("vulkan_shadow_lease", "vulkan_shadow_lease_ranges"):
+        readers = [p for p in sources() if f"REXCVAR_GET({name})" in read(p)]
+        assert readers == [LEASE], name
+    flat = code(LEASE)
+    create = body(flat, "Fh1ShadowLease*Fh1ShadowLease::Create(")
+    assert "REXCVAR_GET(vulkan_shadow_lease)" in create
+    # Off (the default) makes nothing.
+    assert 'REXCVAR_DEFINE_STRING(vulkan_shadow_lease,"off"' in flat
+    assert "if(mode==sl::Mode::kOff)returnnullptr;" in create
+    assert 'REXCVAR_DEFINE_STRING(vulkan_shadow_lease_ranges,"1D295000"' in flat
+
+
+def test_active_is_set_and_cleared_only_by_the_lease():
+    setters = []
+    for path in sources():
+        if re.search(r"(fh1_shadow_lease|sl)::active\s*=", read(path)):
+            setters.append(path)
+    assert setters == [LEASE]
+    flat = code(LEASE)
+    assert flat.count("sl::active=lease;") == 1
+    assert flat.count("sl::active=nullptr;") == 1
+    assert "sl::active=nullptr;" in body(flat, "Fh1ShadowLease::~Fh1ShadowLease()")
+
+
+def test_the_command_processor_makes_it_once_and_deletes_it_before_the_caches():
+    flat = code(VULKAN)
+    assert flat.count("fh1_shadow_lease_=Fh1ShadowLease::Create(*this);") == 1
+    shutdown = body(flat, "voidVulkanCommandProcessor::ShutdownContext()")
+    assert "deletefh1_shadow_lease_;" in shutdown
+    assert shutdown.index("deletefh1_shadow_lease_;") < shutdown.index("Fh1WorldAoShutdown();")
+
+
+def test_off_each_place_tests_the_pointer_once():
+    rt = code(VULKAN_RT)
+    resolve = body(rt, "boolVulkanRenderTargetCache::Resolve(")
+    assert resolve.count("constboolfh1_lease=fh1_shadow_lease::active!=nullptr;") == 1
+    # Before the copy (a lease returns before any dump or copy), around its invalidation.
+    before = resolve.index("if(fh1_lease)[[unlikely]]{if(Fh1ShadowLeaseBefore(")
+    assert before < resolve.index("//Copying.") if "//Copying." in resolve else True
+    assert before < resolve.index("TryResolveCopyDirectly(")
+    assert before < resolve.index("DumpRenderTargets(")
+    assert resolve.count("if(fh1_lease)[[unlikely]]{Fh1ShadowLeaseCaptureBegin(texture_cache);}") == 1
+    assert resolve.count("if(fh1_lease)[[unlikely]]{Fh1ShadowLeaseAfter(texture_cache,copy_info);}") == 1
+    mark = resolve.index("texture_cache.MarkRangeAsResolved(copy_info.copy_dest_extent_start,")
+    assert resolve.index("Fh1ShadowLeaseCaptureBegin(") < mark < resolve.index("Fh1ShadowLeaseAfter(")
+    tex = code(TEXTURES)
+    hook = "if(fh1_shadow_lease::State*constlease=fh1_shadow_lease::active)[[unlikely]]{"
+    assert hook in body(tex, "boolTextureCache::PrepareTextureLoad(")
+    assert hook in body(tex, "boolTextureCache::CommitPreparedTextureLoad(")
+    assert hook in body(tex, "TextureCache::Texture::~Texture()")
+    assert tex.count(hook) == 3
+    cp = code(VULKAN)
+    assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
+    assert "fh1_shadow_lease_->set_readback_fast(" in body(cp, "boolVulkanCommandProcessor::IssueCopy()")
+    readback = body(cp, "boolVulkanCommandProcessor::IssueCopy_ReadbackResolvePath()")
+    assert "render_target_cache_->Fh1ShadowLeaseWriteBack(" in readback
+    # The write-back comes after "some"'s early return (a key already copied is not copied).
+    assert readback.index("readback.resolve_cpu_copy_valid){returntrue;}") < readback.index(
+        "Fh1ShadowLeaseWriteBack(")
+    # The memory export count only for a draw that exports.
+    assert ("if(fh1_shadow_lease_&&(!memexport_ranges_.empty()||memexport_writes_possible))"
+            "[[unlikely]]{") in cp
+
+
+def test_nothing_on_direct3d_12():
+    for path in (SRC / "graphics/d3d12").rglob("*"):
+        if path.suffix in (".cpp", ".h"):
+            assert "fh1_shadow_lease" not in read(path), path
+
+
+def test_the_lease_shader_has_the_round_trip_arithmetic():
+    text = read(LEASE)
+    shader = re.search(r'kLeaseShader\[\] = R"glsl\((.*?)\)glsl"', text, re.S).group(1)
+    flat = re.sub(r"\s+", "", shader)
+    # The dump (an unsigned conversion of RoundEven(depth * 16777215) into bits 8...31), then the
+    # depth unorm load (>> 8, d + (d >> 23), to float, times 2^-24).
+    assert "uint(roundEven(depth*16777215.0))+pc.misc.x,8,24)" in flat
+    assert "bitfieldInsert(0u," in flat
+    assert "uintd=packed>>8u;" in flat
+    assert "floattexel=float(d+(d>>23u))*uintBitsToFloat(0x33800000u);" in flat
+
+
+def test_the_unit_test_is_registered():
+    flat = code(TESTS_CMAKE)
+    assert "add_executable(fh1_shadow_lease_testfh1_shadow_lease_test.cpp)" in flat
+    assert "add_test(NAMEfh1.shadow_leaseCOMMANDfh1_shadow_lease_test)" in flat

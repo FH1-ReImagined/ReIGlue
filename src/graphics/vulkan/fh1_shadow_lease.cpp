@@ -1,0 +1,960 @@
+// FH1 (1580): the shadow lease on Vulkan (src/graphics/fh1_shadow_lease.h says what it does and
+// why the texels are the same; this is the GPU part and the render target cache's hooks).
+#include "fh1_shadow_lease.h"
+
+#include <rex/cvar.h>
+#include <rex/graphics/flags.h>
+#include <rex/graphics/pipeline/texture/info.h>
+#include <rex/graphics/pipeline/texture/util.h>
+#include <rex/graphics/registers.h>
+#include <rex/graphics/util/draw.h>
+#include <rex/graphics/vulkan/command_processor.h>
+#include <rex/graphics/vulkan/deferred_command_buffer.h>
+#include <rex/graphics/vulkan/fh1_gpu_profile.h>
+#include <rex/graphics/vulkan/shared_memory.h>
+#include <rex/graphics/xenos.h>
+#include <rex/logging.h>
+#include <rex/ui/vulkan/util.h>
+
+#include "../fh1_test_aids.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+REXCVAR_DEFINE_STRING(vulkan_shadow_lease, "off", "GPU/Vulkan",
+                      "FH1 shadow lease (off, verify, keep, lease), off by default: at the resolve "
+                      "of a sun shadow map, its texture is written straight from the host depth "
+                      "with the arithmetic of the copy and the texture load, instead of the trip "
+                      "through guest memory. verify: stock, plus a GPU compare of every lease "
+                      "with the loaded texture; keep: the copy to guest memory still runs; lease: "
+                      "no copy to guest memory (other readers are counted)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(vulkan_shadow_lease_ranges, "1D295000", "GPU/Vulkan",
+                      "FH1 shadow lease: the guest addresses of the shadow maps it may lease (hex, "
+                      "comma separated; the car cascade by default; the others are 1D6C5000, "
+                      "1CE95000 and 1CA95000)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+namespace rex::graphics::vulkan {
+
+namespace sl = fh1_shadow_lease;
+
+namespace {
+
+int64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// The lease pass. The host depth as the dump reads it (an image fetch of the render target's
+// depth view, VulkanRenderTargetCache::GetDumpPipeline), converted as the dump does for kD24S8
+// (an unsigned conversion of RoundEven(depth * 16777215), put in bits 8...31), then as
+// texture_load_depth_unorm does with the 32-bit word (the copy's and the texture's byte swaps,
+// both k8in32 by the guard, cancel): >> 8, float(d + (d >> 23)) * 2^-24. pc.misc.x is the
+// depth+2 test perturbation (0 otherwise).
+constexpr char kLeaseShader[] = R"glsl(#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D xe_depth;
+layout(set = 1, binding = 0) buffer LeaseTexels { uint texels[]; };
+layout(push_constant) uniform Params {
+  ivec4 rect;  // the rectangle's origin in the render target's image, its width and height
+  uvec4 misc;  // x: the depth bias of the depth+2 perturbation
+} pc;
+void main() {
+  uvec2 p = gl_GlobalInvocationID.xy;
+  if (p.x >= uint(pc.rect.z) || p.y >= uint(pc.rect.w)) {
+    return;
+  }
+  float depth = texelFetch(xe_depth, pc.rect.xy + ivec2(p), 0).x;
+  uint packed = bitfieldInsert(0u, uint(roundEven(depth * 16777215.0)) + pc.misc.x, 8, 24);
+  uint d = packed >> 8u;
+  float texel = float(d + (d >> 23u)) * uintBitsToFloat(0x33800000u);
+  texels[p.y * uint(pc.rect.z) + p.x] = floatBitsToUint(texel);
+}
+)glsl";
+
+// verify: the loaded texture against the lease, 32 bits each. stats (16 words a slot): [0] texels
+// that differ, [1] workgroups that ran, [4 + 3k...] the first 4 differences: (y << 16 | x) in the
+// rectangle, the lease's bits, the loaded texture's bits.
+constexpr char kCompareShader[] = R"glsl(#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2DArray xe_texture;
+layout(set = 0, binding = 1) readonly buffer LeaseTexels { uint texels[]; };
+layout(set = 0, binding = 2) buffer Stats { uint stats[]; };
+layout(push_constant) uniform Params {
+  ivec4 rect;  // the rectangle in the texture: origin, width, height
+  uvec4 misc;  // x: the slot's first word
+} pc;
+void main() {
+  uvec2 p = gl_GlobalInvocationID.xy;
+  uint base = pc.misc.x;
+  if (gl_LocalInvocationIndex == 0u) {
+    atomicAdd(stats[base + 1u], 1u);
+  }
+  if (p.x >= uint(pc.rect.z) || p.y >= uint(pc.rect.w)) {
+    return;
+  }
+  uint stock = floatBitsToUint(texelFetch(xe_texture, ivec3(pc.rect.xy + ivec2(p), 0), 0).x);
+  uint mine = texels[p.y * uint(pc.rect.z) + p.x];
+  if (stock != mine) {
+    uint n = atomicAdd(stats[base], 1u);
+    if (n < 4u) {
+      stats[base + 4u + 3u * n] = (p.y << 16u) | p.x;
+      stats[base + 5u + 3u * n] = mine;
+      stats[base + 6u + 3u * n] = stock;
+    }
+  }
+}
+)glsl";
+
+// The poison test aid: `count` words of guest memory from word `first` set to zero.
+constexpr char kPoisonShader[] = R"glsl(#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Memory { uint words[]; };
+layout(push_constant) uniform Params { uvec4 range; } pc;  // x: first word, y: count
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i < pc.range.y) {
+    words[pc.range.x + i] = 0u;
+  }
+}
+)glsl";
+
+struct PushConstants {
+  int32_t rect[4];
+  uint32_t misc[4];
+};
+
+}  // namespace
+
+bool CompileFh1Compute(std::string_view source, std::vector<uint32_t>& spirv, std::string& error);
+
+Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor) {
+  sl::Mode mode;
+  const std::string value = REXCVAR_GET(vulkan_shadow_lease);
+  if (!sl::ParseMode(value, &mode)) {
+    REXGPU_WARN("vulkan_shadow_lease={}: not off, verify, keep or lease; it stays off", value);
+    return nullptr;
+  }
+  if (mode == sl::Mode::kOff)
+    return nullptr;
+  std::vector<uint32_t> ranges;
+  std::string error;
+  if (!sl::ParseRanges(REXCVAR_GET(vulkan_shadow_lease_ranges), &ranges, &error)) {
+    REXGPU_WARN("vulkan_shadow_lease_ranges={}: {}; the shadow lease stays off",
+                REXCVAR_GET(vulkan_shadow_lease_ranges), error);
+    return nullptr;
+  }
+  // Test aids (never for play).
+  sl::Perturb perturb = sl::Perturb::kNone;
+  if (const char* p = std::getenv("FORZA_TEST_SHADOW_LEASE_PERTURB"); p && *p) {
+    if (!sl::ParsePerturb(p, &perturb) || mode != sl::Mode::kVerify) {
+      REXGPU_WARN(
+          "FORZA_TEST_SHADOW_LEASE_PERTURB={}: only depth+2 or stale, and only with verify; no "
+          "perturbation",
+          p);
+      perturb = sl::Perturb::kNone;
+    }
+  }
+  const bool poison = fh1_test_aids::ParseOn(std::getenv("FORZA_TEST_SHADOW_LEASE_POISON")) &&
+                      mode == sl::Mode::kLease;
+  uint32_t alternate = 0, evict = 0;
+  if (const char* a = std::getenv("FORZA_TEST_SHADOW_LEASE_ALTERNATE"); a && *a) {
+    alternate = uint32_t(std::strtoul(a, nullptr, 10));
+  }
+  if (const char* e = std::getenv("FORZA_TEST_SHADOW_LEASE_EVICT"); e && *e) {
+    evict = uint32_t(std::strtoul(e, nullptr, 10));
+  }
+  auto* lease =
+      new Fh1ShadowLease(command_processor, mode, ranges, perturb, poison, alternate, evict);
+  std::string list;
+  for (uint32_t base : ranges)
+    list += fmt::format("{}{:08X}", list.empty() ? "" : ", ", base);
+  REXGPU_WARN(
+      "Shadow lease on (vulkan_shadow_lease={}): the sun shadow map resolves to {} are written "
+      "into their k_24_8 textures from the host depth{}{}{}{}{}",
+      sl::ModeName(mode), list,
+      mode == sl::Mode::kVerify ? ", and compared with the stock load"
+      : mode == sl::Mode::kKeep ? " (the copy to guest memory still runs)"
+                                : " without the copy to guest memory",
+      perturb != sl::Perturb::kNone
+          ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_PERTURB={} (the leases are wrong on "
+                        "purpose, the compare must see it)",
+                        sl::PerturbName(perturb))
+          : std::string(),
+      poison ? "; TEST: FORZA_TEST_SHADOW_LEASE_POISON=1 (leased memory filled with zeros)" : "",
+      alternate ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_ALTERNATE={} (stock and {} in "
+                              "turn, every {} frames, stock first)",
+                              alternate, sl::ModeName(mode), alternate)
+                : std::string(),
+      evict ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_EVICT={} (the first range's texture "
+                          "evicted every {} frames)",
+                          evict, evict)
+            : std::string());
+  sl::active = lease;
+  return lease;
+}
+
+Fh1ShadowLease::Fh1ShadowLease(VulkanCommandProcessor& command_processor, Mode mode,
+                               const std::vector<uint32_t>& ranges, sl::Perturb perturb,
+                               bool poison, uint32_t alternate, uint32_t evict)
+    : sl::State(mode, ranges, perturb, poison, alternate),
+      command_processor_(command_processor),
+      evict_(evict) {
+  buffers_.resize(ranges.size());
+  pending_.resize(ranges.size());
+  first_logged_.resize(ranges.size());
+  line_ms_ = NowMs();
+}
+
+Fh1ShadowLease::~Fh1ShadowLease() {
+  sl::active = nullptr;
+  REXGPU_WARN("{}", TotalLine());
+  const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+  const auto& f = device->functions();
+  const VkDevice d = device->device();
+  for (VkPipeline p : {lease_pipeline_, poison_pipeline_, compare_pipeline_}) {
+    if (p)
+      f.vkDestroyPipeline(d, p, nullptr);
+  }
+  for (VkPipelineLayout l : {lease_layout_, poison_layout_, compare_layout_}) {
+    if (l)
+      f.vkDestroyPipelineLayout(d, l, nullptr);
+  }
+  if (compare_pool_)
+    f.vkDestroyDescriptorPool(d, compare_pool_, nullptr);
+  if (compare_set_layout_)
+    f.vkDestroyDescriptorSetLayout(d, compare_set_layout_, nullptr);
+  retired_.insert(retired_.end(), buffers_.begin(), buffers_.end());
+  retired_.push_back(stats_);
+  for (const Buffer& b : retired_) {
+    if (b.buffer)
+      f.vkDestroyBuffer(d, b.buffer, nullptr);
+    if (b.memory)
+      f.vkFreeMemory(d, b.memory, nullptr);
+  }
+}
+
+bool Fh1ShadowLease::Pipelines(VulkanRenderTargetCache& render_target_cache) {
+  if (lease_pipeline_)
+    return true;
+  if (failed_)
+    return false;
+  failed_ = true;
+  const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+  const auto& f = device->functions();
+  const VkDevice d = device->device();
+  const VkDescriptorSetLayout storage = command_processor_.GetSingleTransientDescriptorLayout(
+      VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferCompute);
+  VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants)};
+  auto make_layout = [&](uint32_t count, const VkDescriptorSetLayout* sets, VkPipelineLayout* out) {
+    VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    info.setLayoutCount = count;
+    info.pSetLayouts = sets;
+    info.pushConstantRangeCount = 1;
+    info.pPushConstantRanges = &push;
+    return f.vkCreatePipelineLayout(d, &info, nullptr, out) == VK_SUCCESS;
+  };
+  // The lease: the render target's transfer source set (depth, stencil), then the texels.
+  const VkDescriptorSetLayout lease_sets[2] = {
+      render_target_cache.descriptor_set_layout_sampled_image_x2_, storage};
+  if (!make_layout(2, lease_sets, &lease_layout_) || !make_layout(1, &storage, &poison_layout_)) {
+    REXGPU_ERROR("Shadow lease: pipeline layouts");
+    return false;
+  }
+  // The compare: one set per slot (the texture, the lease, the stats).
+  VkDescriptorSetLayoutBinding bindings[3] = {};
+  for (uint32_t i = 0; i < 3; ++i) {
+    bindings[i].binding = i;
+    bindings[i].descriptorType =
+        i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    bindings[i].descriptorCount = 1;
+    bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  }
+  VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  set_info.bindingCount = 3;
+  set_info.pBindings = bindings;
+  if (f.vkCreateDescriptorSetLayout(d, &set_info, nullptr, &compare_set_layout_) != VK_SUCCESS ||
+      !make_layout(1, &compare_set_layout_, &compare_layout_)) {
+    REXGPU_ERROR("Shadow lease: compare layouts");
+    return false;
+  }
+  if (mode() == Mode::kVerify) {
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSlots},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kSlots}};
+    VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool_info.maxSets = kSlots;
+    pool_info.poolSizeCount = 2;
+    pool_info.pPoolSizes = sizes;
+    if (f.vkCreateDescriptorPool(d, &pool_info, nullptr, &compare_pool_) != VK_SUCCESS) {
+      REXGPU_ERROR("Shadow lease: compare descriptor pool");
+      return false;
+    }
+    std::array<VkDescriptorSetLayout, kSlots> layouts;
+    layouts.fill(compare_set_layout_);
+    std::array<VkDescriptorSet, kSlots> sets{};
+    VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc.descriptorPool = compare_pool_;
+    alloc.descriptorSetCount = kSlots;
+    alloc.pSetLayouts = layouts.data();
+    if (f.vkAllocateDescriptorSets(d, &alloc, sets.data()) != VK_SUCCESS) {
+      REXGPU_ERROR("Shadow lease: compare descriptor sets");
+      return false;
+    }
+    for (uint32_t i = 0; i < kSlots; ++i)
+      slots_[i].set = sets[i];
+    const VkDeviceSize stats_size = kSlots * kSlotWords * sizeof(uint32_t);
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            device, stats_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, stats_.buffer, stats_.memory) ||
+        f.vkMapMemory(d, stats_.memory, 0, VK_WHOLE_SIZE, 0,
+                      reinterpret_cast<void**>(&stats_mapped_)) != VK_SUCCESS) {
+      REXGPU_ERROR("Shadow lease: compare statistics buffer");
+      return false;
+    }
+    stats_.size = stats_size;
+    std::memset(stats_mapped_, 0, size_t(stats_size));
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = stats_.memory;
+    range.size = VK_WHOLE_SIZE;
+    f.vkFlushMappedMemoryRanges(d, 1, &range);
+  }
+  auto make_pipeline = [&](const char* name, const char* source, VkPipelineLayout layout,
+                           VkPipeline* out) {
+    std::vector<uint32_t> spirv;
+    std::string error;
+    if (!CompileFh1Compute(source, spirv, error)) {
+      REXGPU_ERROR("Shadow lease: the {} shader: {}", name, error);
+      return false;
+    }
+    *out = ui::vulkan::util::CreateComputePipeline(device, layout, spirv.data(),
+                                                   spirv.size() * sizeof(uint32_t));
+    return *out != VK_NULL_HANDLE;
+  };
+  if (!make_pipeline("lease", kLeaseShader, lease_layout_, &lease_pipeline_) ||
+      !make_pipeline("compare", kCompareShader, compare_layout_, &compare_pipeline_) ||
+      !make_pipeline("poison", kPoisonShader, poison_layout_, &poison_pipeline_)) {
+    if (lease_pipeline_) {
+      f.vkDestroyPipeline(d, lease_pipeline_, nullptr);
+      lease_pipeline_ = VK_NULL_HANDLE;
+    }
+    return false;
+  }
+  failed_ = false;
+  return true;
+}
+
+bool Fh1ShadowLease::RangeBuffer(int range, VkDeviceSize size) {
+  Buffer& b = buffers_[size_t(range)];
+  if (b.size >= size)
+    return true;
+  if (b.buffer)
+    retired_.push_back(b);
+  b = {};
+  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+          command_processor_.GetVulkanDevice(), size,
+          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+          ui::vulkan::util::MemoryPurpose::kDeviceLocal, b.buffer, b.memory)) {
+    REXGPU_ERROR("Shadow lease: a {} KB buffer", size >> 10);
+    b = {};
+    return false;
+  }
+  b.size = size;
+  return true;
+}
+
+bool Fh1ShadowLease::WriteLease(VulkanRenderTargetCache& render_target_cache, uint32_t bias) {
+  const Plan& p = plan_;
+  const uint32_t w = p.facts.width, h = p.facts.height;
+  if (!Pipelines(render_target_cache) || !RangeBuffer(p.range, VkDeviceSize(w) * h * 4)) {
+    return false;
+  }
+  VkDescriptorSet out = command_processor_.AllocateSingleTransientDescriptor(
+      VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferCompute);
+  if (out == VK_NULL_HANDLE)
+    return false;
+  const Buffer& buffer = buffers_[size_t(p.range)];
+  const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+  VkDescriptorBufferInfo buffer_info{buffer.buffer, 0, VkDeviceSize(w) * h * 4};
+  VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  write.dstSet = out;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  write.pBufferInfo = &buffer_info;
+  device->functions().vkUpdateDescriptorSets(device->device(), 1, &write, 0, nullptr);
+  // The render target as the dump reads it.
+  auto& rt = *static_cast<VulkanRenderTargetCache::VulkanRenderTarget*>(p.render_target);
+  command_processor_.PushImageMemoryBarrier(
+      rt.image(),
+      ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_DEPTH_BIT |
+                                                   VK_IMAGE_ASPECT_STENCIL_BIT),
+      rt.current_stage_mask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, rt.current_access_mask(),
+      VK_ACCESS_SHADER_READ_BIT, rt.current_layout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  rt.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  // The buffer's last readers (the copy into a texture, a compare) before it is written again.
+  command_processor_.PushBufferMemoryBarrier(
+      buffer.buffer, 0, VK_WHOLE_SIZE,
+      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+      VK_ACCESS_SHADER_WRITE_BIT);
+  DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
+  command_processor_.BindExternalComputePipeline(lease_pipeline_);
+  const VkDescriptorSet sets[2] = {rt.GetDescriptorSetTransferSource(), out};
+  commands.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, lease_layout_, 0, 2, sets, 0,
+                                   nullptr);
+  PushConstants constants{{int32_t(p.source_x), int32_t(p.source_y), int32_t(w), int32_t(h)},
+                          {bias, 0, 0, 0}};
+  commands.CmdVkPushConstants(lease_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
+                              &constants);
+  command_processor_.SubmitBarriers(true);
+  commands.CmdVkDispatch((w + 7) / 8, (h + 7) / 8, 1);
+  return true;
+}
+
+void Fh1ShadowLease::CopyToTexture(VulkanTextureCache& texture_cache,
+                                   VulkanTextureCache::Texture& texture) {
+  const Plan& p = plan_;
+  auto& vt = static_cast<VulkanTextureCache::VulkanTexture&>(texture);
+  const Buffer& buffer = buffers_[size_t(p.range)];
+  command_processor_.PushBufferMemoryBarrier(
+      buffer.buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  vt.MarkAsUsed();
+  // As a load: into the transfer destination usage, or ordered after an earlier copy into it.
+  const VulkanTextureCache::VulkanTexture::Usage old_usage =
+      vt.SetUsage(VulkanTextureCache::VulkanTexture::Usage::kTransferDestination);
+  VkPipelineStageFlags src_stage;
+  VkAccessFlags src_access;
+  VkImageLayout old_layout;
+  texture_cache.GetTextureUsageMasks(old_usage, src_stage, src_access, old_layout);
+  command_processor_.PushImageMemoryBarrier(
+      vt.image(), ui::vulkan::util::InitializeSubresourceRange(), src_stage,
+      VK_PIPELINE_STAGE_TRANSFER_BIT, src_access, VK_ACCESS_TRANSFER_WRITE_BIT, old_layout,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+      false);
+  command_processor_.SubmitBarriers(true);
+  VkBufferImageCopy* region =
+      command_processor_.deferred_command_buffer().CmdCopyBufferToImageEmplace(
+          buffer.buffer, vt.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1);
+  *region = {};
+  region->bufferOffset = 0;
+  region->bufferRowLength = p.facts.width;
+  region->bufferImageHeight = p.facts.height;
+  region->imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region->imageOffset = {int32_t(p.facts.x), int32_t(p.facts.y), 0};
+  region->imageExtent = {p.facts.width, p.facts.height, 1};
+}
+
+void Fh1ShadowLease::Poison(VulkanSharedMemory& shared_memory, uint32_t start, uint32_t length) {
+  const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+  const VkDeviceSize align =
+      std::max<VkDeviceSize>(device->properties().minStorageBufferOffsetAlignment, 4);
+  const uint32_t first = start & ~3u, end = (start + length + 3) & ~3u;
+  const VkDeviceSize offset = VkDeviceSize(first) / align * align;
+  VkDescriptorSet set = command_processor_.AllocateSingleTransientDescriptor(
+      VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferCompute);
+  if (set == VK_NULL_HANDLE)
+    return;
+  VkDescriptorBufferInfo info{shared_memory.buffer(), offset, VkDeviceSize(end) - offset};
+  VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  write.dstSet = set;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  write.pBufferInfo = &info;
+  device->functions().vkUpdateDescriptorSets(device->device(), 1, &write, 0, nullptr);
+  shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite, {first, end - first});
+  DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
+  command_processor_.BindExternalComputePipeline(poison_pipeline_);
+  commands.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, poison_layout_, 0, 1, &set, 0,
+                                   nullptr);
+  const uint32_t words = (end - first) / 4;
+  PushConstants constants{{}, {uint32_t((first - offset) / 4), words, 0, 0}};
+  commands.CmdVkPushConstants(poison_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
+                              &constants);
+  command_processor_.SubmitBarriers(true);
+  commands.CmdVkDispatch((words + 63) / 64, 1, 1);
+  PoisonFilled();
+}
+
+sl::TextureFacts Fh1ShadowLease::Facts(VulkanTextureCache& texture_cache,
+                                       VulkanTextureCache::Texture& texture) {
+  const auto& key = texture.key();
+  sl::TextureFacts t;
+  t.format = uint32_t(key.format);
+  t.width = key.GetWidth();
+  t.height = key.GetHeight();
+  t.plain_2d = key.dimension == xenos::DataDimension::k2DOrStacked &&
+               key.GetDepthOrArraySize() == 1 && key.tiled && !key.mip_max_level &&
+               !key.packed_mips;
+  t.scaled = key.scaled_resolve;
+  t.signed_separate = key.signed_separate;
+  auto& vt = static_cast<VulkanTextureCache::VulkanTexture&>(texture);
+  t.one_image = vt.upload_texture() == &vt;
+  const auto& host = texture_cache.GetHostFormatPair(key);
+  t.r32_float =
+      host.format_unsigned.load_shader == VulkanTextureCache::kLoadShaderIndexDepthUnorm &&
+      host.format_unsigned.format == VK_FORMAT_R32_SFLOAT;
+  t.base = key.base_page << 12;
+  t.pitch = key.pitch * 32;
+  t.endian = uint32_t(key.endianness);
+  return t;
+}
+
+void Fh1ShadowLease::LogFirstLease(int range, VulkanRenderTargetCache& render_target_cache) {
+  if (first_logged_[size_t(range)])
+    return;
+  first_logged_[size_t(range)] = true;
+  const Plan& p = plan_;
+  const auto key = p.render_target->key();
+  const VkFormat format = render_target_cache.GetDepthVulkanFormat(key.GetDepthFormat());
+  REXGPU_WARN(
+      "Shadow lease ({}): the first lease of {:08X} in frame {}: texels ({}, {}) {}x{} from the "
+      "host depth at ({}, {}) of the 1x render target at tile {} (pitch {} tiles), host format {}",
+      sl::ModeName(p.mode), bases()[size_t(range)], command_processor_.GetCurrentFrame(), p.facts.x,
+      p.facts.y, p.facts.width, p.facts.height, p.source_x, p.source_y, uint32_t(key.base_tiles),
+      uint32_t(key.pitch_tiles_at_32bpp),
+      format == VK_FORMAT_D24_UNORM_S8_UINT    ? "D24_UNORM_S8_UINT"
+      : format == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32_SFLOAT_S8_UINT"
+                                               : "other");
+}
+
+void Fh1ShadowLease::TextureLoaded(void* texture_pointer) {
+  if (mode() != Mode::kVerify)
+    return;
+  auto& texture = *static_cast<VulkanTextureCache::Texture*>(texture_pointer);
+  auto& texture_cache = static_cast<VulkanTextureCache&>(texture.texture_cache());
+  const int range = sl::RangeOf(texture.key().base_page << 12, bases());
+  if (range < 0)
+    return;
+  Pending& pending = pending_[size_t(range)];
+  if (!pending.valid)
+    return;
+  if (!sl::TextureTakesLease(Facts(texture_cache, texture), pending.facts))
+    return;
+  pending.valid = false;
+  Slot* slot = nullptr;
+  for (Slot& s : slots_) {
+    if (!s.busy) {
+      slot = &s;
+      break;
+    }
+  }
+  if (!slot || !compare_pipeline_) {
+    CompareSkipped();
+    return;
+  }
+  auto& vt = static_cast<VulkanTextureCache::VulkanTexture&>(texture);
+  const VkImageView view = vt.GetView(false, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA, true);
+  if (view == VK_NULL_HANDLE) {
+    CompareSkipped();
+    return;
+  }
+  const uint32_t slot_index = uint32_t(slot - slots_.data());
+  const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+  const Buffer& buffer = buffers_[size_t(range)];
+  const auto& f = pending.facts;
+  VkDescriptorImageInfo image_info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkDescriptorBufferInfo lease_info{buffer.buffer, 0, VkDeviceSize(f.width) * f.height * 4};
+  VkDescriptorBufferInfo stats_info{stats_.buffer, 0, VK_WHOLE_SIZE};
+  VkWriteDescriptorSet writes[3] = {};
+  for (uint32_t i = 0; i < 3; ++i) {
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = slot->set;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType =
+        i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  }
+  writes[0].pImageInfo = &image_info;
+  writes[1].pBufferInfo = &lease_info;
+  writes[2].pBufferInfo = &stats_info;
+  device->functions().vkUpdateDescriptorSets(device->device(), 3, writes, 0, nullptr);
+  DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
+  Fh1GpuZoneScope gpu_zone(commands, Fh1GpuProfile::kLease);
+  // The loaded image, sampled by the compare and then by the guest's shaders as usual.
+  const auto old_usage = vt.SetUsage(VulkanTextureCache::VulkanTexture::Usage::kGuestShaderSampled);
+  VkPipelineStageFlags src_stage, dst_stage;
+  VkAccessFlags src_access, dst_access;
+  VkImageLayout old_layout, new_layout;
+  texture_cache.GetTextureUsageMasks(old_usage, src_stage, src_access, old_layout);
+  texture_cache.GetTextureUsageMasks(VulkanTextureCache::VulkanTexture::Usage::kGuestShaderSampled,
+                                     dst_stage, dst_access, new_layout);
+  command_processor_.PushImageMemoryBarrier(
+      vt.image(), ui::vulkan::util::InitializeSubresourceRange(), src_stage,
+      dst_stage | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, src_access, dst_access, old_layout,
+      new_layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+  command_processor_.PushBufferMemoryBarrier(
+      buffer.buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+  command_processor_.BindExternalComputePipeline(compare_pipeline_);
+  commands.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, compare_layout_, 0, 1,
+                                   &slot->set, 0, nullptr);
+  PushConstants constants{{int32_t(f.x), int32_t(f.y), int32_t(f.width), int32_t(f.height)},
+                          {slot_index * kSlotWords, 0, 0, 0}};
+  commands.CmdVkPushConstants(compare_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
+                              &constants);
+  command_processor_.SubmitBarriers(true);
+  commands.CmdVkDispatch((f.width + 7) / 8, (f.height + 7) / 8, 1);
+  slot->busy = true;
+  slot->submission = command_processor_.GetCurrentSubmission();
+  slot->range = range;
+  slot->x = f.x;
+  slot->y = f.y;
+  slot->width = f.width;
+  slot->height = f.height;
+}
+
+void Fh1ShadowLease::FrameEnd() {
+  // The compares that are done.
+  if (stats_mapped_) {
+    const uint64_t completed = command_processor_.GetCompletedSubmission();
+    bool any = false;
+    for (const Slot& s : slots_)
+      any |= s.busy && s.submission <= completed;
+    if (any) {
+      const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+      VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+      range.memory = stats_.memory;
+      range.size = VK_WHOLE_SIZE;
+      device->functions().vkInvalidateMappedMemoryRanges(device->device(), 1, &range);
+      for (uint32_t i = 0; i < kSlots; ++i) {
+        Slot& s = slots_[i];
+        if (!s.busy || s.submission > completed)
+          continue;
+        uint32_t* st = stats_mapped_ + i * kSlotWords;
+        const uint64_t groups = uint64_t((s.width + 7) / 8) * ((s.height + 7) / 8);
+        if (st[1] != groups)
+          ++incomplete_;
+        Compared(s.range, uint64_t(s.width) * s.height, st[0]);
+        if (st[0] && mismatch_lines_ < 20) {
+          ++mismatch_lines_;
+          std::string samples;
+          for (uint32_t k = 0; k < std::min<uint32_t>(st[0], 4); ++k) {
+            const uint32_t* q = st + 4 + 3 * k;
+            samples += fmt::format(" texel ({}, {}) lease {:08X} stock {:08X}",
+                                   s.x + (q[0] & 0xFFFF), s.y + (q[0] >> 16), q[1], q[2]);
+          }
+          REXGPU_WARN("Shadow lease (verify): {:08X}: {} of {} texels differ in frame {}:{}",
+                      bases()[size_t(s.range)], st[0], uint64_t(s.width) * s.height,
+                      command_processor_.GetCurrentFrame(), samples);
+        }
+        std::memset(st, 0, kSlotWords * sizeof(uint32_t));
+        s.busy = false;
+      }
+      device->functions().vkFlushMappedMemoryRanges(device->device(), 1, &range);
+    }
+  }
+  if (State::FrameEnd()) {
+    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_ALTERNATE={}: {} from frame {}", alternate(),
+                effective_mode() == Mode::kOff ? "stock" : sl::ModeName(mode()),
+                command_processor_.GetCurrentFrame() + 1);
+  }
+  // FORZA_TEST_SHADOW_LEASE_EVICT: the first range's texture evicted, as the cache would.
+  if (evict_ && frames() % evict_ == 0 && !ranges().empty() && ranges()[0].holder) {
+    auto& texture =
+        *static_cast<VulkanTextureCache::Texture*>(const_cast<void*>(ranges()[0].holder));
+    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_EVICT: {:08X}'s texture evicted in frame {}", bases()[0],
+                command_processor_.GetCurrentFrame());
+    texture.texture_cache().Fh1EvictForTest(texture.key());
+  }
+  // Every 30 s the counts since the start (the game ends with a hard exit when its window
+  // closes, so a line at shutdown is not always written).
+  const int64_t now = NowMs();
+  if (now - line_ms_ >= 30000) {
+    std::string text = TotalLine();
+    if (incomplete_)
+      text += fmt::format(", INCOMPLETE compares {}", incomplete_);
+    REXGPU_WARN("{} (frame {})", text, command_processor_.GetCurrentFrame());
+    line_ms_ = now;
+  }
+}
+
+void Fh1ShadowLease::DeviceLost() {
+  DropAll();
+  REXGPU_WARN("Shadow lease: the device was lost, the leases are dropped; {}", TotalLine());
+}
+
+// --- the render target cache's hooks -------------------------------------------------------
+
+bool VulkanRenderTargetCache::Fh1ShadowLeaseBefore(const draw_util::ResolveInfo& resolve_info,
+                                                   bool copy_moved, bool draw_resolution_scaled,
+                                                   VulkanSharedMemory& shared_memory,
+                                                   VulkanTextureCache& texture_cache,
+                                                   uint32_t& written_address_out,
+                                                   uint32_t& written_length_out) {
+  return static_cast<Fh1ShadowLease*>(sl::active)
+      ->Before(*this, resolve_info, copy_moved, draw_resolution_scaled, shared_memory,
+               texture_cache, written_address_out, written_length_out);
+}
+
+void VulkanRenderTargetCache::Fh1ShadowLeaseCaptureBegin(VulkanTextureCache& texture_cache) {
+  if (static_cast<Fh1ShadowLease*>(sl::active)->plan_.capture) {
+    texture_cache.Fh1BeginLeaseCapture();
+  }
+}
+
+void VulkanRenderTargetCache::Fh1ShadowLeaseAfter(VulkanTextureCache& texture_cache,
+                                                  const draw_util::ResolveInfo& copy_info) {
+  static_cast<Fh1ShadowLease*>(sl::active)->After(*this, texture_cache, copy_info);
+}
+
+bool VulkanRenderTargetCache::Fh1ShadowLeaseWriteBack(const memory::Memory& memory,
+                                                      VulkanSharedMemory& shared_memory,
+                                                      VulkanTextureCache& texture_cache) {
+  const int range = fh1_lease_taken_;
+  if (range < 0)
+    return false;
+  fh1_lease_taken_ = -1;
+  fh1_lease_bypass_ = range;
+  uint32_t address, length;
+  Resolve(memory, shared_memory, texture_cache, address, length);
+  fh1_lease_bypass_ = -1;
+  static_cast<Fh1ShadowLease*>(sl::active)->WrittenBack(range);
+  return true;
+}
+
+bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
+                            const draw_util::ResolveInfo& resolve_info, bool copy_moved,
+                            bool draw_resolution_scaled, VulkanSharedMemory& shared_memory,
+                            VulkanTextureCache& texture_cache, uint32_t& written_address_out,
+                            uint32_t& written_length_out) {
+  Fh1ShadowLease& lease = *this;
+  Plan& plan = plan_;
+  plan = {};
+  rtc.fh1_lease_taken_ = -1;
+  if (rtc.fh1_lease_bypass_ >= 0) {
+    // Fh1ShadowLeaseWriteBack's stock resolve: guest memory is written again.
+    plan.range = rtc.fh1_lease_bypass_;
+    plan.stock = true;
+    return false;
+  }
+  const sl::Mode mode = effective_mode();
+  const uint32_t dest_base = rtc.register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
+  const int range = sl::RangeOf(dest_base, lease.bases());
+  if (range < 0 || mode == sl::Mode::kOff)
+    return false;
+  plan.range = range;
+  plan.mode = mode;
+  plan.stock = true;
+  sl::ResolveFacts& f = plan.facts;
+  f.copies_depth = resolve_info.IsCopyingDepth();
+  f.clears = resolve_info.rb_copy_control.depth_clear_enable ||
+             resolve_info.rb_copy_control.color_clear_enable;
+  f.depth_format = uint32_t(resolve_info.depth_edram_info.format);
+  f.msaa_samples = uint32_t(resolve_info.depth_edram_info.msaa_samples);
+  const auto dest_info = rtc.register_file().Get<reg::RB_COPY_DEST_INFO>();
+  f.dest_array = dest_info.copy_dest_array;
+  f.dest_endian = uint32_t(dest_info.copy_dest_endian);
+  const auto dest_pitch = rtc.register_file().Get<reg::RB_COPY_DEST_PITCH>();
+  f.dest_pitch = dest_pitch.copy_dest_pitch;
+  f.dest_height = dest_pitch.copy_dest_height;
+  f.dest_base = dest_base;
+  f.copy_length = resolve_info.copy_dest_extent_length;
+  // The rectangle: GetResolveInfo folds its origin's whole tiles into the EDRAM base and keeps the
+  // rest as the offset within the tile (1x: a pixel is a sample).
+  const uint32_t pitch_tiles = resolve_info.depth_edram_info.pitch_tiles;
+  const uint32_t offset_tiles =
+      (resolve_info.depth_edram_info.base_tiles - resolve_info.depth_original_base) &
+      (xenos::kEdramTileCount - 1);
+  if (pitch_tiles) {
+    f.x = offset_tiles % pitch_tiles * xenos::kEdramTileWidthSamples +
+          (uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8) << 3);
+    f.y = offset_tiles / pitch_tiles * xenos::kEdramTileHeightSamples +
+          (uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8) << 3);
+  }
+  f.width = uint32_t(resolve_info.coordinate_info.width_div_8) << 3;
+  f.height = resolve_info.height_div_8 << 3;
+  f.scaled = draw_resolution_scaled;
+  f.fractional = copy_moved || rtc.fh1_last_draw_fractional_;
+  f.scene_surface = rtc.fh1_scene_surface_ != nullptr;
+  f.texture_packs = texture_cache.Fh1TexturePacksMayReplace();
+  f.vr_second_eye = shared_memory.fh1_keep_uploaded();
+  f.resolve_into_textures = texture_cache.resolves_into_textures();
+  f.readback_every_resolve = lease.readback_fast_;
+  sl::Refusal refusal = sl::JudgeResolve(f);
+  // The copy's own placement of the rectangle in the destination must be the one read above.
+  if (refusal == sl::Refusal::kCount) {
+    const uint32_t mask_x = (1u << xenos::GetTextureTiledXBaseGranularityLog2(false, 2)) - 1;
+    const uint32_t mask_y = (1u << xenos::GetTextureTiledYBaseGranularityLog2(false, 2)) - 1;
+    const uint32_t expected_base =
+        dest_base + uint32_t(texture_util::GetTiledOffset2D(
+                        int32_t(f.x & ~mask_x), int32_t(f.y & ~mask_y), f.dest_pitch, 2));
+    if (pitch_tiles == 0 || resolve_info.copy_dest_base != expected_base ||
+        (uint32_t(resolve_info.copy_dest_coordinate_info.offset_x_div_8) << 3) != (f.x & mask_x) ||
+        (uint32_t(resolve_info.copy_dest_coordinate_info.offset_y_div_8) << 3) != (f.y & mask_y)) {
+      refusal = sl::Refusal::kRectangle;
+    }
+  }
+  if (refusal == sl::Refusal::kCount &&
+      rtc.GetPath() != VulkanRenderTargetCache::Path::kHostRenderTargets) {
+    refusal = sl::Refusal::kOwner;
+  }
+  if (refusal == sl::Refusal::kCount) {
+    // One host render target owns all of the rectangle's tiles: the one the dump would read.
+    uint32_t dump_base, dump_row_length_used, dump_rows, dump_pitch;
+    resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+    rtc.GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
+                                       rtc.dump_rectangles_);
+    sl::OwnerFacts o;
+    if (rtc.dump_rectangles_.size() == 1) {
+      const VulkanRenderTargetCache::ResolveCopyDumpRectangle& r = rtc.dump_rectangles_[0];
+      o.single = r.render_target && r.row_first == 0 && r.rows == dump_rows &&
+                 r.row_first_start == 0 && r.row_last_end == dump_row_length_used;
+      if (r.render_target) {
+        const VulkanRenderTargetCache::RenderTargetKey key = r.render_target->key();
+        o.is_depth = key.is_depth;
+        o.msaa_samples = uint32_t(key.msaa_samples);
+        o.depth_format = key.is_depth ? uint32_t(key.GetDepthFormat()) : 0xFFu;
+        o.base_tiles = key.base_tiles;
+        o.pitch_tiles = key.pitch_tiles_at_32bpp;
+        o.width = key.pitch_tiles_at_32bpp * xenos::kEdramTileWidthSamples;
+        o.height = rtc.GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples);
+        plan.render_target = r.render_target;
+      }
+    }
+    o.surface_base_tiles = resolve_info.depth_original_base;
+    o.surface_pitch_tiles = pitch_tiles;
+    if (!sl::OwnerOrigin(o, f, &plan.source_x, &plan.source_y)) {
+      refusal = sl::Refusal::kOwner;
+    }
+  }
+  if (refusal != sl::Refusal::kCount) {
+    lease.Refuse(range, refusal);
+    return false;
+  }
+  plan.stock = false;
+  if (mode != sl::Mode::kLease) {
+    plan.capture = mode == sl::Mode::kKeep;
+    return false;  // the stock resolve, then Fh1ShadowLeaseAfter
+  }
+
+  // `lease`: the destination marked resolved as the copy would, and the textures it made out of
+  // date captured; the lease only when every one of them is a texture it can write.
+  const uint32_t start = resolve_info.copy_dest_extent_start;
+  const uint32_t length = resolve_info.copy_dest_extent_length;
+  if (!shared_memory.RequestRange(start, length)) {
+    plan.stock = true;
+    return false;
+  }
+  std::vector<VulkanTextureCache::Texture*> captured;
+  texture_cache.Fh1BeginLeaseCapture();
+  texture_cache.MarkRangeAsResolved(start, length);
+  texture_cache.Fh1EndLeaseCapture(captured);
+  std::vector<VulkanTextureCache::Texture*> leasable;
+  bool other = false;
+  for (VulkanTextureCache::Texture* texture : captured) {
+    if (sl::TextureTakesLease(Fh1ShadowLease::Facts(texture_cache, *texture), f)) {
+      leasable.push_back(texture);
+    } else {
+      other = true;
+    }
+  }
+  if (leasable.empty() || other) {
+    lease.Refuse(range, leasable.empty() ? sl::Refusal::kNoTexture : sl::Refusal::kOtherTexture);
+    plan.stock = true;
+    return false;  // the stock copy marks the range again: nothing more to invalidate
+  }
+  for (VulkanTextureCache::Texture* texture : leasable) {
+    if (!texture_cache.Fh1MakeUpToDate(*texture)) {
+      lease.Refuse(range, sl::Refusal::kNoTexture);
+      plan.stock = true;
+      return false;  // the stock copy makes the ones made up to date out of date again
+    }
+  }
+  DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
+  Fh1GpuZoneScope gpu_zone(commands, Fh1GpuProfile::kLease);
+  if (!lease.WriteLease(rtc, 0)) {
+    lease.Refuse(range, sl::Refusal::kGpu);
+    plan.stock = true;
+    return false;
+  }
+  for (VulkanTextureCache::Texture* texture : leasable) {
+    lease.CopyToTexture(texture_cache, *texture);
+  }
+  if (lease.poison())
+    lease.Poison(shared_memory, start, length);
+  lease.Leased(range, leasable.front(), start, length, true);
+  lease.LogFirstLease(range, rtc);
+  written_address_out = start;
+  written_length_out = length;
+  rtc.fh1_lease_taken_ = range;
+  return true;
+}
+
+void Fh1ShadowLease::After(VulkanRenderTargetCache& rtc, VulkanTextureCache& texture_cache,
+                           const draw_util::ResolveInfo& copy_info) {
+  Fh1ShadowLease& lease = *this;
+  Plan& plan = plan_;
+  const uint32_t start = copy_info.copy_dest_extent_start;
+  const uint32_t length = copy_info.copy_dest_extent_length;
+  std::vector<VulkanTextureCache::Texture*> captured;
+  if (plan.capture)
+    texture_cache.Fh1EndLeaseCapture(captured);
+  if (plan.range < 0) {
+    lease.OtherResolve(start, length);
+    return;
+  }
+  lease.StockWrote(plan.range, start, length);
+  if (plan.stock)
+    return;
+  DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
+  Fh1GpuZoneScope gpu_zone(commands, Fh1GpuProfile::kLease);
+  if (plan.mode == sl::Mode::kVerify) {
+    auto& r = lease.ranges()[size_t(plan.range)];
+    uint32_t bias = 0;
+    bool write = true;
+    if (lease.perturb() == sl::Perturb::kDepthPlus2) {
+      bias = 2;
+      lease.Perturbed(plan.range);
+    } else if (lease.perturb() == sl::Perturb::kStale && (r.leases & 1) &&
+               lease.buffers_[size_t(plan.range)].size >=
+                   VkDeviceSize(plan.facts.width) * plan.facts.height * 4) {
+      write = false;  // the compare sees the previous lease's texels
+      lease.Perturbed(plan.range);
+    }
+    if (write && !lease.WriteLease(rtc, bias)) {
+      lease.Refuse(plan.range, sl::Refusal::kGpu);
+      return;
+    }
+    ++r.leases;
+    // A lease not compared yet (two resolves of a range before its texture's load: the atlas's
+    // quadrants) is counted as a compare not made; the later one is compared.
+    if (lease.pending_[size_t(plan.range)].valid)
+      lease.CompareSkipped();
+    lease.pending_[size_t(plan.range)] = {true, plan.facts};
+    lease.LogFirstLease(plan.range, rtc);
+    return;
+  }
+  // keep: the textures the copy made out of date that the lease can write.
+  std::vector<VulkanTextureCache::Texture*> leasable;
+  for (VulkanTextureCache::Texture* texture : captured) {
+    if (sl::TextureTakesLease(Fh1ShadowLease::Facts(texture_cache, *texture), plan.facts) &&
+        texture_cache.Fh1MakeUpToDate(*texture)) {
+      leasable.push_back(texture);
+    }
+  }
+  if (leasable.empty()) {
+    lease.Refuse(plan.range, sl::Refusal::kNoTexture);
+    return;
+  }
+  if (!lease.WriteLease(rtc, 0)) {
+    // Up to date without the lease's texels: out of date again, loaded as usual.
+    texture_cache.MarkRangeAsResolved(start, length);
+    lease.Refuse(plan.range, sl::Refusal::kGpu);
+    return;
+  }
+  for (VulkanTextureCache::Texture* texture : leasable) {
+    lease.CopyToTexture(texture_cache, *texture);
+  }
+  lease.Leased(plan.range, leasable.front(), start, length, false);
+  lease.LogFirstLease(plan.range, rtc);
+}
+
+}  // namespace rex::graphics::vulkan

@@ -201,6 +201,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // resolved, so its textures load again as after a copy (old contents). Clears: host RTs only.
   bool Fh1ResolveWithoutCopy(const memory::Memory& memory, VulkanSharedMemory& shared_memory,
                              VulkanTextureCache& texture_cache);
+  // FH1 (1580): the readback path is about to copy the resolve just made back for the CPU: if the
+  // shadow lease skipped its copy to guest memory, the stock resolve runs again now (the host
+  // render target has not changed since), so the CPU gets the real bytes. True when it ran.
+  bool Fh1ShadowLeaseWriteBack(const memory::Memory& memory, VulkanSharedMemory& shared_memory,
+                               VulkanTextureCache& texture_cache);
 
   bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask, const Shader& vertex_shader) override;
@@ -403,6 +408,21 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint64_t update_reuse_updates_ = 0;
   uint64_t update_reuse_hits_ = 0;
   uint64_t update_reuse_mismatches_ = 0;
+
+  // FH1 (1580): the shadow lease's part of Resolve (src/graphics/vulkan/fh1_shadow_lease.cpp).
+  // Before the copy: true when the resolve was leased (`lease` mode: no dump, no copy). Before
+  // the copy's MarkRangeAsResolved (`keep`: the textures it makes out of date are captured), and
+  // after it (`verify` and `keep`: the lease's writes; every mode: the tripwire's count).
+  friend class Fh1ShadowLease;
+  bool Fh1ShadowLeaseBefore(const draw_util::ResolveInfo& resolve_info, bool copy_moved,
+                            bool draw_resolution_scaled, VulkanSharedMemory& shared_memory,
+                            VulkanTextureCache& texture_cache, uint32_t& written_address_out,
+                            uint32_t& written_length_out);
+  void Fh1ShadowLeaseCaptureBegin(VulkanTextureCache& texture_cache);
+  void Fh1ShadowLeaseAfter(VulkanTextureCache& texture_cache,
+                           const draw_util::ResolveInfo& copy_info);
+  int fh1_lease_bypass_ = -1;  // Fh1ShadowLeaseWriteBack's stock resolve: its range
+  int fh1_lease_taken_ = -1;   // the range the last Resolve leased, or -1
 
   // FH1 (0690): see fh1_scene_surface().
   friend class Fh1SceneSurface;

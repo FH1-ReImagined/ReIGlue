@@ -163,6 +163,10 @@ class VulkanTextureCache final : public TextureCache {
   void TexturePackBeginFrame() override;
 
  private:
+  // FH1 (1580): the shadow lease writes and compares textures (src/graphics/vulkan/
+  // fh1_shadow_lease.cpp).
+  friend class Fh1ShadowLease;
+
   enum LoadDescriptorSetIndex {
     kLoadDescriptorSetIndexDestination,
     kLoadDescriptorSetIndexSource,

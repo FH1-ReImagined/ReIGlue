@@ -367,6 +367,26 @@ class TextureCache {
                                 const texture_util::TextureGuestLayout& layout, uint32_t first,
                                 uint32_t end, uint32_t& row_first_out, uint32_t& row_count_out);
 
+  // FH1 (1580, the shadow lease, src/graphics/fh1_shadow_lease.h): the textures that were up to
+  // date and whose base level a resolve's MarkRangeAsResolved made out of date, as 1280 captures
+  // them, for the lease to write (not with 1280 on, which uses the same capture). Begin before the
+  // MarkRangeAsResolved, End after it, on the GPU thread.
+  void Fh1BeginLeaseCapture();
+  void Fh1EndLeaseCapture(std::vector<Texture*>& captured_out);
+  // A captured texture made up to date and watched again (false: its memory was written by the
+  // CPU meanwhile; it stays out of date).
+  bool Fh1MakeUpToDate(Texture& texture) {
+    return texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+  }
+  // Whether texture packs are on or not looked up yet (a replaced texture is not its memory).
+  bool Fh1TexturePacksMayReplace() const { return packs_state_ != 0; }
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT): the texture of this key is destroyed at
+  // the next CompletedSubmissionUpdated after the GPU is done with it, as an eviction would.
+  void Fh1EvictForTest(const TextureKey& key) {
+    fh1_evict_key_ = key;
+    fh1_evict_pending_ = true;
+  }
+
  protected:
   // Rules of data access in load shaders:
   // - Source reading (from the shared memory or the scaled resolve buffer):
@@ -755,6 +775,9 @@ class TextureCache {
     uint32_t row_count;
   };
   std::vector<ResolveTarget> resolve_targets_;
+  // FH1 (1580, test only): Fh1EvictForTest's request.
+  TextureKey fh1_evict_key_{};
+  bool fh1_evict_pending_ = false;
   // Counts for the log.
   uint64_t resolve_into_current_count_ = 0;
   uint64_t resolve_into_current_rows_ = 0;

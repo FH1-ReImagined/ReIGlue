@@ -59,6 +59,7 @@ class Fh1GpuProfileCore {
     kReadback,       // resolves and memexports copied back to the CPU
     kSwap,           // the swap: gamma, the front buffer copy, the HUD masks
     kEffects,        // FH1 additions: ambient occlusion, SMAA, DLSS / FSR 3
+    kLease,          // FH1 1580: the shadow lease's writes, compares and poison fills
 #if REX_PLATFORM_MAC
     kQueryOverflow,  // mixed zones after a submission fills its timestamp pool
     kResolveMirror2x,

@@ -1,0 +1,125 @@
+// FH1 (1580): the shadow lease's Vulkan part (src/graphics/fh1_shadow_lease.h says what it does).
+// Made by the Vulkan command processor when vulkan_shadow_lease is not off; it is then
+// fh1_shadow_lease::active, and the render target cache, the texture cache and the command
+// processor call it at resolves, texture loads and the swap.
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <rex/graphics/vulkan/render_target_cache.h>
+#include <rex/graphics/vulkan/texture_cache.h>
+#include <rex/ui/vulkan/api.h>
+
+#include "../fh1_shadow_lease.h"
+
+namespace rex::graphics::vulkan {
+
+class VulkanCommandProcessor;
+
+class Fh1ShadowLease final : public fh1_shadow_lease::State {
+ public:
+  using Mode = fh1_shadow_lease::Mode;
+  // Null when the switch is off (or set wrongly: a warning says so). With FORZA_TEST_SHADOW_CEILING
+  // on too, the resolves the ceiling skips never reach the lease (it comes first in Resolve).
+  static Fh1ShadowLease* Create(VulkanCommandProcessor& command_processor);
+  ~Fh1ShadowLease() override;
+
+  // At the swap: the compares that are done, the alternation, the minute line.
+  void FrameEnd();
+  // The device was lost: the leases are dropped (and the totals logged).
+  void DeviceLost();
+  // vulkan_readback_resolve "fast" (every resolve copied back for the CPU) for this copy.
+  void set_readback_fast(bool fast) { readback_fast_ = fast; }
+
+  void TextureLoaded(void* texture) override;
+
+ private:
+  friend class VulkanRenderTargetCache;
+  Fh1ShadowLease(VulkanCommandProcessor& command_processor, Mode mode,
+                 const std::vector<uint32_t>& ranges, fh1_shadow_lease::Perturb perturb,
+                 bool poison, uint32_t alternate, uint32_t evict);
+
+  // VulkanRenderTargetCache::Resolve's parts (its Fh1ShadowLease* forward here).
+  bool Before(VulkanRenderTargetCache& render_target_cache,
+              const draw_util::ResolveInfo& resolve_info, bool copy_moved,
+              bool draw_resolution_scaled, VulkanSharedMemory& shared_memory,
+              VulkanTextureCache& texture_cache, uint32_t& written_address_out,
+              uint32_t& written_length_out);
+  void After(VulkanRenderTargetCache& render_target_cache, VulkanTextureCache& texture_cache,
+             const draw_util::ResolveInfo& copy_info);
+
+  // What Fh1ShadowLeaseBefore decided for the resolve being made.
+  struct Plan {
+    int range = -1;      // a listed range, or -1
+    bool stock = false;  // refused: the stock resolve only
+    Mode mode = Mode::kOff;
+    bool capture = false;  // keep: the capture is on around the copy's MarkRangeAsResolved
+    fh1_shadow_lease::ResolveFacts facts;
+    VulkanRenderTargetCache::RenderTarget* render_target = nullptr;
+    uint32_t source_x = 0, source_y = 0;  // the rectangle's origin in the render target's image
+  };
+  Plan plan_;
+
+  // The GPU objects (made at the first lease; false when they cannot be).
+  bool Pipelines(VulkanRenderTargetCache& render_target_cache);
+  bool RangeBuffer(int range, VkDeviceSize size);
+  // The lease pass: the render target's depth over the plan's rectangle into the range's buffer.
+  bool WriteLease(VulkanRenderTargetCache& render_target_cache, uint32_t bias);
+  // The range's buffer into the texture's image at the rectangle.
+  void CopyToTexture(VulkanTextureCache& texture_cache, VulkanTextureCache::Texture& texture);
+  // `lease` with FORZA_TEST_SHADOW_LEASE_POISON=1: the range's memory filled with zeros.
+  void Poison(VulkanSharedMemory& shared_memory, uint32_t start, uint32_t length);
+  // The facts of a texture for TextureTakesLease.
+  static fh1_shadow_lease::TextureFacts Facts(VulkanTextureCache& texture_cache,
+                                              VulkanTextureCache::Texture& texture);
+  void LogFirstLease(int range, VulkanRenderTargetCache& render_target_cache);
+
+  VulkanCommandProcessor& command_processor_;
+  bool readback_fast_ = false;
+  uint32_t evict_ = 0;  // FORZA_TEST_SHADOW_LEASE_EVICT: every n frames
+  bool failed_ = false;
+  VkPipelineLayout lease_layout_ = VK_NULL_HANDLE;
+  VkPipeline lease_pipeline_ = VK_NULL_HANDLE;
+  VkPipelineLayout poison_layout_ = VK_NULL_HANDLE;
+  VkPipeline poison_pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorSetLayout compare_set_layout_ = VK_NULL_HANDLE;
+  VkDescriptorPool compare_pool_ = VK_NULL_HANDLE;
+  VkPipelineLayout compare_layout_ = VK_NULL_HANDLE;
+  VkPipeline compare_pipeline_ = VK_NULL_HANDLE;
+  struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+  };
+  std::vector<Buffer> buffers_;  // one per range
+  std::vector<Buffer> retired_;  // replaced by a larger one (may be in flight): freed at exit
+  // verify: the lease waiting for the texture's next load, per range.
+  struct Pending {
+    bool valid = false;
+    fh1_shadow_lease::ResolveFacts facts;
+  };
+  std::vector<Pending> pending_;
+  std::vector<bool> first_logged_;
+  // The compares' results: a slot each, read back once its submission is done.
+  static constexpr uint32_t kSlots = 64;
+  static constexpr uint32_t kSlotWords = 16;
+  Buffer stats_;
+  uint32_t* stats_mapped_ = nullptr;
+  struct Slot {
+    bool busy = false;
+    uint64_t submission = 0;
+    int range = -1;
+    uint32_t x = 0, y = 0, width = 0, height = 0;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+  };
+  std::array<Slot, kSlots> slots_;
+  uint32_t mismatch_lines_ = 0;
+  uint64_t incomplete_ = 0;  // compares whose groups did not all run (must stay 0)
+  int64_t line_ms_ = 0;
+};
+
+}  // namespace rex::graphics::vulkan

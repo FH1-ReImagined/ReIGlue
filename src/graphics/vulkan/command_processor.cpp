@@ -56,6 +56,7 @@
 #include "../fh1_frame_cost_csv.h"
 #include "../fh1_pass_ledger.h"
 #include "../fh1_shadow_ceiling.h"
+#include "fh1_shadow_lease.h"
 #include "../fh1_test_a2m.h"
 #include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
@@ -1774,6 +1775,8 @@ bool VulkanCommandProcessor::SetupContext() {
   }
   // 0681 (test only): the picture-test aids, when their environment variables are set.
   Fh1TestAidsSetup();
+  // FH1 (1580): the shadow lease, when vulkan_shadow_lease is not off (fh1_shadow_lease.h).
+  fh1_shadow_lease_ = Fh1ShadowLease::Create(*this);
 
   // 16384 is bigger than any single uniform buffer that Xenia needs, but is the
   // minimum maxUniformBufferRange, thus the safe minimum amount.
@@ -3077,6 +3080,10 @@ void Fh1LogDeviceFault(PFN_vkGetDeviceFaultInfoEXT get_fault, VkDevice device) {
 }  // namespace
 
 void VulkanCommandProcessor::Fh1ReportDeviceLost(const char* source) {
+  // FH1 (1580): the shadow lease's leases are dropped.
+  if (fh1_shadow_lease_) {
+    fh1_shadow_lease_->DeviceLost();
+  }
   if (fh1_breadcrumbs_on) {
     Fh1ReportBreadcrumbs(source);
   }
@@ -3326,6 +3333,9 @@ void VulkanCommandProcessor::ShutdownContext() {
   fh1_device_lost_report::Set({});
   fh1_pending_readbacks_.clear();
   Fh1TestAidsShutdown();
+  // FH1 (1580): before the caches, whose textures tell it when they go.
+  delete fh1_shadow_lease_;
+  fh1_shadow_lease_ = nullptr;
   Fh1WorldAoShutdown();
   Fh1ShadowCompareShutdown();
   ShutdownSubmissionThread();
@@ -5426,6 +5436,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   // 0681 (test only) first: the frame's resolve dump is published before 0690's frame end.
   if (fh1_test_aids_) [[unlikely]] {
     Fh1TestAidsSwap();
+  }
+  // FH1 (1580): the shadow lease's compares, alternation and minute line.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    fh1_shadow_lease_->FrameEnd();
   }
   // FH1 (0690, 0691): the scene surface's frame end; the split and VR stereo refuse it.
   if (render_target_cache_ && render_target_cache_->fh1_scene_surface()) {
@@ -8344,6 +8358,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     CaptureHdrScene();
   }
 
+  // FH1 (1580): the shadow lease's tripwire counts memory exports over a leased range.
+  if (fh1_shadow_lease_ && (!memexport_ranges_.empty() || memexport_writes_possible)) [[unlikely]] {
+    for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+      fh1_shadow_lease_->MemExport(memexport_range.base_address_dwords << 2,
+                                   memexport_range.size_bytes);
+    }
+    if (memexport_ranges_.empty())
+      fh1_shadow_lease_->MemExport(0, 0xFFFFFFFFu);
+  }
   // Invalidate textures in memexported memory and watch for changes.
   if (!memexport_ranges_.empty()) {
     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
@@ -8735,6 +8758,10 @@ bool VulkanCommandProcessor::IssueCopy() {
   Fh1GpuZoneScope gpu_zone(deferred_command_buffer_, Fh1GpuProfile::kResolve);
 
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
+  // FH1 (1580): "fast" copies every resolve back for the CPU: the shadow lease stays out of it.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    fh1_shadow_lease_->set_readback_fast(readback_mode == ReadbackResolveMode::kFast);
+  }
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
     const bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
@@ -9880,6 +9907,11 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   // Touch last_used_frame first so active entries retain the existing lifetime.
   if (readback_mode == ReadbackResolveMode::kSome && readback.resolve_cpu_copy_valid) {
     return true;
+  }
+  // FH1 (1580): the CPU gets a copy of this resolve: if the shadow lease skipped its copy to guest
+  // memory, the stock resolve runs again first (fh1_shadow_lease.h).
+  if (fh1_shadow_lease_) [[unlikely]] {
+    render_target_cache_->Fh1ShadowLeaseWriteBack(*memory_, *shared_memory_, *texture_cache_);
   }
   uint32_t write_index = readback.current_index;
   uint32_t readback_size = AlignReadbackBufferSize(written_length);

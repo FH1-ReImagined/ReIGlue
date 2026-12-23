@@ -1,0 +1,338 @@
+// FH1 (1580): the shadow lease's parts without the GPU (src/graphics/fh1_shadow_lease.h): the
+// switches' values, the texel the stock round trip gives, the guards (each field off by itself),
+// where the rectangle is in the render target, which textures the lease writes, and the state:
+// leases, refusals, the tripwire, the reload count, drops, write-backs, the alternation and the
+// lines.
+#include "../src/graphics/fh1_shadow_lease.h"
+
+#include <rex/graphics/xenos.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace sl = rex::graphics::fh1_shadow_lease;
+namespace xenos = rex::graphics::xenos;
+
+static_assert(sl::kDepthFormatD24S8 == uint32_t(xenos::DepthRenderTargetFormat::kD24S8));
+static_assert(sl::kMsaa1X == uint32_t(xenos::MsaaSamples::k1X));
+static_assert(sl::kTextureFormat24_8 == uint32_t(xenos::TextureFormat::k_24_8));
+
+#define CHECK(x)                                                              \
+  do {                                                                        \
+    if (!(x)) {                                                               \
+      std::fprintf(stderr, "shadow lease: FAIL line %d: %s\n", __LINE__, #x); \
+      std::exit(1);                                                           \
+    }                                                                         \
+  } while (false)
+
+namespace {
+
+uint32_t Bits(float f) {
+  uint32_t b;
+  std::memcpy(&b, &f, 4);
+  return b;
+}
+
+// The car cascade's resolve as the game makes it (RB_COPY_CONTROL 00000004, RB_COPY_DEST_BASE
+// 1D295000, RB_COPY_DEST_PITCH 04000400, RB_COPY_DEST_INFO 00000302: endian k8in32, RB_DEPTH_INFO
+// 000002D0 on a 1x surface of pitch 1040), the whole 1024x1024.
+sl::ResolveFacts CarCascade() {
+  sl::ResolveFacts f;
+  f.copies_depth = true;
+  f.depth_format = sl::kDepthFormatD24S8;
+  f.msaa_samples = sl::kMsaa1X;
+  f.dest_endian = 0x302u & 3u;
+  f.dest_pitch = 1024;
+  f.dest_height = 1024;
+  f.dest_base = 0x1D295000u;
+  f.copy_length = 1024u * 1024u * 4u;
+  f.width = 1024;
+  f.height = 1024;
+  return f;
+}
+
+sl::TextureFacts CarTexture() {
+  sl::TextureFacts t;
+  t.format = sl::kTextureFormat24_8;
+  t.width = 1024;
+  t.height = 1024;
+  t.plain_2d = true;
+  t.one_image = true;
+  t.r32_float = true;
+  t.base = 0x1D295000u;
+  t.pitch = 1024;
+  t.endian = uint32_t(xenos::Endian::k8in32);
+  return t;
+}
+
+sl::OwnerFacts ShadowTarget() {
+  sl::OwnerFacts o;
+  o.single = true;
+  o.is_depth = true;
+  o.msaa_samples = sl::kMsaa1X;
+  o.depth_format = sl::kDepthFormatD24S8;
+  o.base_tiles = 720;
+  o.pitch_tiles = 13;
+  o.width = 1040;
+  o.height = 2528;
+  o.surface_base_tiles = 720;
+  o.surface_pitch_tiles = 13;
+  return o;
+}
+
+void Switches() {
+  sl::Mode m;
+  CHECK(sl::ParseMode("off", &m) && m == sl::Mode::kOff);
+  CHECK(sl::ParseMode("", &m) && m == sl::Mode::kOff);
+  CHECK(sl::ParseMode("verify", &m) && m == sl::Mode::kVerify);
+  CHECK(sl::ParseMode("keep", &m) && m == sl::Mode::kKeep);
+  CHECK(sl::ParseMode("lease", &m) && m == sl::Mode::kLease);
+  CHECK(!sl::ParseMode("on", &m) && !sl::ParseMode("Lease", &m) && !sl::ParseMode("lease ", &m));
+  std::vector<uint32_t> r;
+  std::string e;
+  CHECK(sl::ParseRanges(sl::kDefaultRanges, &r, &e) && r.size() == 1 && r[0] == 0x1D295000u);
+  CHECK(sl::ParseRanges("1D6C5000,1d295000, 0x1CE95000 1CA95000", &r, &e) && r.size() == 4 &&
+        r[0] == sl::kMaps[0] && r[1] == sl::kMaps[1] && r[2] == sl::kMaps[2] &&
+        r[3] == sl::kMaps[3]);
+  CHECK(!sl::ParseRanges("", &r, &e) && !sl::ParseRanges(" , ", &r, &e));
+  CHECK(!sl::ParseRanges("1D295001", &r, &e));           // not 4 KB aligned
+  CHECK(!sl::ParseRanges("0", &r, &e));                  // 0
+  CHECK(!sl::ParseRanges("20000000", &r, &e));           // past guest memory
+  CHECK(!sl::ParseRanges("1D29500G", &r, &e));           // not hex
+  CHECK(!sl::ParseRanges("1D295000,1D295000", &r, &e));  // twice
+  CHECK(!sl::ParseRanges("1000 2000 3000 4000 5000 6000 7000 8000 9000", &r, &e));
+  CHECK(sl::ParseRanges("1000 2000 3000 4000 5000 6000 7000 8000", &r, &e) && r.size() == 8);
+  sl::Perturb p;
+  CHECK(sl::ParsePerturb("", &p) && p == sl::Perturb::kNone);
+  CHECK(sl::ParsePerturb("depth+2", &p) && p == sl::Perturb::kDepthPlus2);
+  CHECK(sl::ParsePerturb("stale", &p) && p == sl::Perturb::kStale);
+  CHECK(!sl::ParsePerturb("depth+1", &p));
+}
+
+void Texels() {
+  // d = 0: 0. d = 0xFFFFFF (depth 1): d + 1 = 2^24, so 1.0 exactly.
+  CHECK(sl::StockTexelBits(0.0f) == 0u);
+  CHECK(sl::StockTexelBits(1.0f) == Bits(1.0f));
+  // 0.5 * 16777215 = 8388607.5 rounds to the even 8388608 = 0x800000; d >> 23 = 1.
+  CHECK(sl::StockTexelBits(0.5f) == Bits(float(0x800001) * 0x1p-24f));
+  // Below 0.5 the texel is d * 2^-24 (d >> 23 = 0).
+  CHECK(sl::StockTexelBits(float(1000) / 16777215.0f) == Bits(1000.0f * 0x1p-24f));
+  // The depth+2 perturbation moves the texel; at the top it wraps in the 24 bits.
+  CHECK(sl::StockTexelBits(0.25f, 2) != sl::StockTexelBits(0.25f));
+  CHECK(sl::StockTexelBits(1.0f, 2) == Bits(1.0f * 0x1p-24f));
+  // Not d / (2^24 - 1): sampling the D24 depth straight would be up to 1 ulp off (the plan's
+  // rejected design); the round trip's value is not the host depth.
+  CHECK(sl::StockTexelBits(float(1000) / 16777215.0f) != Bits(float(1000) / 16777215.0f));
+}
+
+void Guards() {
+  CHECK(sl::JudgeResolve(CarCascade()) == sl::Refusal::kCount);
+  struct Case {
+    void (*change)(sl::ResolveFacts&);
+    sl::Refusal expect;
+  };
+  const Case cases[] = {
+      {[](sl::ResolveFacts& f) { f.copies_depth = false; }, sl::Refusal::kShape},
+      {[](sl::ResolveFacts& f) { f.clears = true; }, sl::Refusal::kShape},
+      {[](sl::ResolveFacts& f) { f.depth_format = 1; }, sl::Refusal::kShape},
+      {[](sl::ResolveFacts& f) { f.msaa_samples = 2; }, sl::Refusal::kShape},
+      {[](sl::ResolveFacts& f) { f.dest_array = true; }, sl::Refusal::kShape},
+      {[](sl::ResolveFacts& f) { f.copy_length = 0; }, sl::Refusal::kShape},
+      {[](sl::ResolveFacts& f) { f.width = 0; }, sl::Refusal::kShape},
+      {[](sl::ResolveFacts& f) { f.scaled = true; }, sl::Refusal::kScaled},
+      {[](sl::ResolveFacts& f) { f.fractional = true; }, sl::Refusal::kFractional},
+      {[](sl::ResolveFacts& f) { f.scene_surface = true; }, sl::Refusal::kSceneSurface},
+      {[](sl::ResolveFacts& f) { f.texture_packs = true; }, sl::Refusal::kTexturePacks},
+      {[](sl::ResolveFacts& f) { f.vr_second_eye = true; }, sl::Refusal::kVrSecondEye},
+      {[](sl::ResolveFacts& f) { f.resolve_into_textures = true; },
+       sl::Refusal::kResolveIntoTextures},
+      {[](sl::ResolveFacts& f) { f.readback_every_resolve = true; }, sl::Refusal::kReadbackFast},
+      {[](sl::ResolveFacts& f) { f.x = 8; }, sl::Refusal::kRectangle},
+      {[](sl::ResolveFacts& f) { f.height = 1032; }, sl::Refusal::kRectangle},
+  };
+  for (const Case& c : cases) {
+    sl::ResolveFacts f = CarCascade();
+    c.change(f);
+    CHECK(sl::JudgeResolve(f) == c.expect);
+  }
+  // The atlas's quadrant (512, 512) and a near cascade's 520x520 are inside.
+  sl::ResolveFacts q = CarCascade();
+  q.x = q.y = 512;
+  q.width = q.height = 512;
+  CHECK(sl::JudgeResolve(q) == sl::Refusal::kCount);
+  q.x = q.y = 0;
+  q.width = q.height = 520;
+  CHECK(sl::JudgeResolve(q) == sl::Refusal::kCount);
+  // Every refusal has a name.
+  for (size_t i = 0; i < size_t(sl::Refusal::kCount); ++i) {
+    CHECK(std::strcmp(sl::RefusalName(sl::Refusal(i)), "?") != 0);
+  }
+  CHECK(sl::RangeOf(0x1D295000u, {0x1D6C5000u, 0x1D295000u}) == 1);
+  CHECK(sl::RangeOf(0x1D296000u, {0x1D6C5000u, 0x1D295000u}) == -1);
+}
+
+void Owner() {
+  const sl::ResolveFacts f = CarCascade();
+  uint32_t x = 99, y = 99;
+  CHECK(sl::OwnerOrigin(ShadowTarget(), f, &x, &y) && x == 0 && y == 0);
+  // A surface base further into the render target: its tiles' rows and columns.
+  sl::OwnerFacts o = ShadowTarget();
+  o.surface_base_tiles = 720 + 13 * 2 + 0;
+  CHECK(sl::OwnerOrigin(o, f, &x, &y) && x == 0 && y == 32);
+  // Wrapping past tile 2048.
+  o = ShadowTarget();
+  o.base_tiles = 2040;
+  o.surface_base_tiles = (2040 + 13) & 2047;
+  CHECK(sl::OwnerOrigin(o, f, &x, &y) && x == 0 && y == 16);
+  // A column offset would put 1024 pixels past the 1040 of the pitch.
+  o = ShadowTarget();
+  o.surface_base_tiles = 721;
+  CHECK(!sl::OwnerOrigin(o, f, &x, &y));
+  sl::ResolveFacts small = f;
+  small.width = small.height = 520;
+  CHECK(sl::OwnerOrigin(o, small, &x, &y) && x == 80 && y == 0);
+  struct Case {
+    void (*change)(sl::OwnerFacts&);
+  };
+  const Case cases[] = {
+      {[](sl::OwnerFacts& o) { o.single = false; }},
+      {[](sl::OwnerFacts& o) { o.is_depth = false; }},
+      {[](sl::OwnerFacts& o) { o.msaa_samples = 2; }},
+      {[](sl::OwnerFacts& o) { o.depth_format = 1; }},
+      {[](sl::OwnerFacts& o) { o.pitch_tiles = 26; }},
+      {[](sl::OwnerFacts& o) { o.height = 1000; }},
+      {[](sl::OwnerFacts& o) { o.width = 1000; }},
+  };
+  for (const Case& c : cases) {
+    sl::OwnerFacts t = ShadowTarget();
+    c.change(t);
+    CHECK(!sl::OwnerOrigin(t, f, &x, &y));
+  }
+}
+
+void Textures() {
+  const sl::ResolveFacts f = CarCascade();
+  CHECK(sl::TextureTakesLease(CarTexture(), f));
+  struct Case {
+    void (*change)(sl::TextureFacts&);
+  };
+  const Case cases[] = {
+      {[](sl::TextureFacts& t) { t.format = 23; }},  // k_24_8_FLOAT
+      {[](sl::TextureFacts& t) { t.plain_2d = false; }},
+      {[](sl::TextureFacts& t) { t.scaled = true; }},
+      {[](sl::TextureFacts& t) { t.signed_separate = true; }},
+      {[](sl::TextureFacts& t) { t.one_image = false; }},
+      {[](sl::TextureFacts& t) { t.r32_float = false; }},
+      {[](sl::TextureFacts& t) { t.base = 0x1D296000u; }},
+      {[](sl::TextureFacts& t) { t.pitch = 2048; }},
+      {[](sl::TextureFacts& t) { t.endian = 0; }},
+      {[](sl::TextureFacts& t) { t.width = 512; }},
+      {[](sl::TextureFacts& t) { t.height = 512; }},
+  };
+  for (const Case& c : cases) {
+    sl::TextureFacts t = CarTexture();
+    c.change(t);
+    CHECK(!sl::TextureTakesLease(t, f));
+  }
+  // A quadrant fits a texture whose rectangle it is inside.
+  sl::ResolveFacts q = f;
+  q.x = 512;
+  q.width = 512;
+  CHECK(sl::TextureTakesLease(CarTexture(), q));
+}
+
+void StateCounts() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, other = 0;
+  sl::State s(sl::Mode::kLease, {0x1D295000u, 0x1D6C5000u}, sl::Perturb::kNone, false, 0);
+  CHECK(s.effective_mode() == sl::Mode::kLease);
+  s.Refuse(0, sl::Refusal::kNoTexture);
+  s.Leased(0, &holder, start, length, true);
+  CHECK(s.ranges()[0].stale && s.ranges()[0].holder == &holder && s.ranges()[0].leases == 1);
+  // Another texture over the stale memory, and a resolve and a memory export over it: hits.
+  s.TextureLoading(&other, start + 0x1000, 0x1000, 0, 0);
+  s.OtherResolve(start + length - 4, 8);
+  s.OtherResolve(start + length, 8);  // just after: no hit
+  s.MemExport(0, 0xFFFFFFFFu);
+  s.MemExport(start - 16, 16);  // just before: no hit
+  CHECK(s.trip_loads() == 1 && s.trip_resolves() == 1 && s.trip_memexports() == 1 &&
+        s.tripwire() == 3);
+  // The holder loaded again: a reload after a lease, from stale memory; then not the holder.
+  s.TextureLoading(&holder, start, length, 0, 0);
+  CHECK(s.guest_reloads() == 1 && s.stale_reloads() == 1 && !s.ranges()[0].holder);
+  // A stock resolve of all of it: no longer stale.
+  s.StockWrote(0, start, length);
+  CHECK(!s.ranges()[0].stale);
+  s.TextureLoading(&other, start, length, 0, 0);
+  CHECK(s.tripwire() == 3);
+  // Eviction and device loss drop the lease.
+  s.Leased(0, &holder, start, length, true);
+  s.TextureGone(&other);
+  CHECK(s.drops() == 0);
+  s.TextureGone(&holder);
+  CHECK(s.drops() == 1 && !s.ranges()[0].holder);
+  s.Leased(0, &holder, start, length, true);
+  s.DropAll();
+  CHECK(s.drops() == 2);
+  // A write-back for the CPU: written, not stale.
+  s.WrittenBack(0);
+  CHECK(s.write_backs() == 1 && !s.ranges()[0].stale);
+  // The atlas's quadrants: the stale extent is their union, cleared only by a write over all.
+  s.Leased(1, &holder, 0x1D6C5000u, 0x200000u, true);
+  s.Leased(1, &holder, 0x1D8C5000u, 0x200000u, true);
+  CHECK(s.ranges()[1].extent_start == 0x1D6C5000u && s.ranges()[1].extent_length == 0x400000u);
+  s.StockWrote(1, 0x1D8C5000u, 0x200000u);
+  CHECK(s.ranges()[1].stale);
+  s.StockWrote(1, 0x1D6C5000u, 0x400000u);
+  CHECK(!s.ranges()[1].stale);
+  // The lines carry the counts.
+  const std::string line = s.MinuteLine(60.0);
+  CHECK(line.find("vulkan_shadow_lease lease") != std::string::npos);
+  CHECK(line.find("1D295000: 3 leases") != std::string::npos);
+  CHECK(line.find("no texture 1") != std::string::npos);
+  CHECK(line.find("tripwire 3 (loads 1, resolves 1, memory exports 1)") != std::string::npos);
+  CHECK(line.find("reloads after a lease 1 (1 from stale memory), dropped 2, written back 1") !=
+        std::string::npos);
+  // The next line counts from the last one.
+  const std::string next = s.MinuteLine(60.0);
+  CHECK(next.find("1D295000: 0 leases; stock: none;") != std::string::npos);
+  CHECK(next.find("tripwire 0") != std::string::npos);
+  CHECK(s.TotalLine().find("1D295000: 3 leases") != std::string::npos);
+
+  // verify's counts and line.
+  sl::State v(sl::Mode::kVerify, {0x1D295000u}, sl::Perturb::kStale, false, 0);
+  v.Compared(0, 1024 * 1024, 0);
+  v.Compared(0, 1024 * 1024, 7);
+  v.CompareSkipped();
+  const std::string vl = v.MinuteLine(10.0);
+  CHECK(vl.find("perturbed stale") != std::string::npos);
+  CHECK(vl.find("2 compares of 2097152 texels, 7 differ") != std::string::npos);
+  CHECK(vl.find("compares not made 1") != std::string::npos);
+  // In verify nothing is ever held, so loads count nothing.
+  v.TextureLoading(&holder, start, length, 0, 0);
+  CHECK(v.guest_reloads() == 0 && v.tripwire() == 0);
+
+  // The alternation: stock first, then the mode, every n frames.
+  sl::State a(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 3);
+  CHECK(a.effective_mode() == sl::Mode::kOff);
+  CHECK(!a.FrameEnd() && !a.FrameEnd());
+  CHECK(a.FrameEnd() && a.effective_mode() == sl::Mode::kLease);
+  CHECK(!a.FrameEnd() && !a.FrameEnd());
+  CHECK(a.FrameEnd() && a.effective_mode() == sl::Mode::kOff);
+  CHECK(a.MinuteLine(1.0).find("alternating every 3 frames") != std::string::npos);
+}
+
+}  // namespace
+
+int main() {
+  Switches();
+  Texels();
+  Guards();
+  Owner();
+  Textures();
+  StateCounts();
+  std::printf("shadow lease: all checks passed\n");
+  return 0;
+}

@@ -54,6 +54,11 @@ add_executable(fh1_shadow_ceiling_test fh1_shadow_ceiling_test.cpp)
 target_include_directories(fh1_shadow_ceiling_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.shadow_ceiling COMMAND fh1_shadow_ceiling_test)
 
+# FH1 (1580, #1233): the shadow lease's guards, texels and counts, header only.
+add_executable(fh1_shadow_lease_test fh1_shadow_lease_test.cpp)
+target_include_directories(fh1_shadow_lease_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.shadow_lease COMMAND fh1_shadow_lease_test)
+
 # FH1 (1570, #1235): FORZA_TEST_A2M's values, offsets, lines and counts, header only.
 add_executable(fh1_test_a2m_test fh1_test_a2m_test.cpp)
 target_include_directories(fh1_test_a2m_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
