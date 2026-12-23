@@ -14,6 +14,7 @@
 #include <rex/graphics/command_processor.h>
 
 #include "fh1_frame_cost.h"
+#include "fh1_delta_ceilings.h"
 #include "fh1_pass_ledger.h"
 #include "fh1_scene_marks.h"
 
@@ -210,6 +211,7 @@ struct CommandProcessor::Fh1PassLedger {
   std::vector<LabelEntry> labels = std::vector<LabelEntry>(kLabelRing);
   uint64_t previous_stages[pl::kStageCount] = {};
   bool previous_stages_valid = false;
+  uint64_t delta_draw_serial = 0;  // FH1 (#607, patch 1520): which draws are timed
 
   // The deletion switch (0680, FORZA_TEST_SKIP_PASS): null unless set. Its text, and when the
   // recorder last warned (with the counts then).
@@ -514,8 +516,18 @@ bool CommandProcessor::Fh1LedgerIssueDraw(xenos::PrimitiveType prim_type, uint32
     return done;
   }
   const uint64_t work = Fh1PassLedgerWork();
+  // FH1 (#607, patch 1520): with the change-mask counter, the fast paths' ceilings; 1 draw in 16
+  // timed step by step.
+  bool delta_timed = false;
+  if (l.delta && !copy) {
+    delta_timed = fh1_delta_ceilings::TimedDraw(++l.delta_draw_serial);
+    Fh1PassLedgerDeltaBefore();
+  }
   const uint64_t t0 = Ticks();
-  const bool result = IssueDraw(prim_type, index_count, index_buffer_info, major_mode_explicit);
+  const bool result =
+      l.delta && !copy ? Fh1PassLedgerDeltaIssueDraw(prim_type, index_count, index_buffer_info,
+                                                     major_mode_explicit, delta_timed)
+                       : IssueDraw(prim_type, index_count, index_buffer_info, major_mode_explicit);
   const uint64_t t1 = Ticks();
   pl::Cell& c = l.rec_pending[l.rec_slot];
   if (copy) {
@@ -551,6 +563,7 @@ bool CommandProcessor::Fh1LedgerIssueDraw(xenos::PrimitiveType prim_type, uint32
       std::memcpy(l.previous_stages, stages, sizeof(stages));
       l.previous_stages_valid = true;
     }
+    Fh1PassLedgerDeltaAfter(delta_timed);
   }
   return result;
 }

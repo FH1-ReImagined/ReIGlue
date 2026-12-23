@@ -53,6 +53,7 @@
 #include <rex/platform.h>
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
+#include "../fh1_delta_ceilings.h"
 #include "../fh1_pass_ledger.h"
 #include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
@@ -1050,6 +1051,29 @@ const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeStorageIma
 const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeTextures[2] = {
     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * kLinkedTypeDescriptorPoolSetCount},
     {VK_DESCRIPTOR_TYPE_SAMPLER, kLinkedTypeDescriptorPoolSetCount},
+};
+
+// FH1 (#607, patch 1520): the change-mask counter's ceilings of the per-draw fast paths
+// (fh1_delta_ceilings.h), on the recorder; made at the first draw it counts.
+struct VulkanCommandProcessor::Fh1DeltaState {
+  fh1_delta_ceilings::Window window;
+  std::chrono::steady_clock::time_point window_start{};
+  // The previous counted draw.
+  bool previous_valid = false;
+  uint64_t previous_inputs[fh1_delta_ceilings::kConsumerCount] = {};
+  uint64_t previous_outputs[fh1_delta_ceilings::kConsumerCount] = {};
+  uint32_t previous_fetch[register_groups::kFetchSlots * register_groups::kFetchSlotWords] = {};
+  VkDescriptorSet previous_texture_sets[2] = {};
+  const void* previous_shaders[2] = {};
+  uint64_t previous_submission = 0;
+  // The sampler reuse state and the texture cache's pending slot writes before the draw.
+  SamplerBindingReuse before_reuse[2];
+  uint32_t before_pending_writes = 0;
+  // Per stage: the fetch constants and the sampler bindings' content when its samplers were last
+  // acquired (a reuse miss).
+  bool acquired_valid[2] = {};
+  uint64_t acquired_content[2] = {};
+  uint32_t acquired_fetch[2][register_groups::kFetchSlots * register_groups::kFetchSlotWords] = {};
 };
 
 VulkanCommandProcessor::VulkanCommandProcessor(VulkanGraphicsSystem* graphics_system,
@@ -7198,6 +7222,13 @@ void VulkanCommandProcessor::Fh1SelectNativeHud(bool native_hud) {
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
+  return IssueDrawImpl<false>(prim_type, index_count, index_buffer_info, major_mode_explicit);
+}
+
+template <bool kFh1Timed>
+bool VulkanCommandProcessor::IssueDrawImpl(xenos::PrimitiveType prim_type, uint32_t index_count,
+                                           IndexBufferInfo* index_buffer_info,
+                                           bool major_mode_explicit) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -7468,6 +7499,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     // different for some reason (like a race condition with the guest in index
     // buffer processing in the primitive processor resulting in different host
     // vertex shader types), the bindings will stay the same.
+    const uint64_t fh1_samplers_start = Fh1DeltaNow<kFh1Timed>();  // FH1 (#607, 1520)
     const uint32_t sampler_fetch_writes = texture_cache_->ConsumeSamplerFetchWrites();
     for (auto& state : sampler_reuse_) state.dirty |= sampler_fetch_writes;
     uint32_t samplers_overflowed_count = 0;
@@ -7533,6 +7565,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           anisotropy != REXCVAR_GET(anisotropic_override) ? UINT64_MAX : GetCurrentSubmission();
       reuse_state.anisotropy = anisotropy; reuse_state.dirty = 0;
     }
+    Fh1DeltaStop<kFh1Timed>(fh1_delta_ceilings::kTimeSamplers, fh1_samplers_start);
     if (!samplers_overflowed_count) {
       break;
     }
@@ -7613,10 +7646,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // Set up the render targets - this may perform dispatches and draws.
   {
     Fh1GpuZoneScope zone(deferred_command_buffer_, Fh1GpuProfile::kTransfer);
+    const uint64_t fh1_rt_start = Fh1DeltaNow<kFh1Timed>();  // FH1 (#607, 1520)
     if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                       normalized_color_mask, *vertex_shader)) {
       return draw_fail("render_target_update");
     }
+    Fh1DeltaStop<kFh1Timed>(fh1_delta_ceilings::kTimeRenderTargets, fh1_rt_start);
   }
   // A depth-only draw can precede the first HUD color export. Keep the scene
   // transfer pending until there is a native color attachment to seed.
@@ -7666,6 +7701,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // textures.
   VkPipeline pipeline;
   void* pipeline_handle = nullptr;
+  const uint64_t fh1_pipeline_start = Fh1DeltaNow<kFh1Timed>();  // FH1 (#607, 1520)
   if (!pipeline_cache_->ConfigurePipeline(vertex_shader_translation, pixel_shader_translation,
                                           primitive_processing_result, normalized_depth_control,
                                           normalized_color_mask,
@@ -7673,6 +7709,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                           pipeline, pipeline_layout_provider, &pipeline_handle)) {
     return draw_fail("configure_pipeline");
   }
+  Fh1DeltaStop<kFh1Timed>(fh1_delta_ceilings::kTimePipeline, fh1_pipeline_start);
   bool pipeline_is_placeholder = false;
   // Reload the current handle state to observe async hot-swap completions that
   // may happen between pipeline configuration and binding.
@@ -7764,6 +7801,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // FH1 (0690, test only): the clear view (half pitch, 4x) is drawn on the 1x scene image at twice
   // its coordinates, as at render scale 2 (with half the bounds, so the host viewport stays legal).
   const uint32_t fh1_scene_double = fh1_scene && fh1_scene->clear_view() ? 1 : 0;
+  const uint64_t fh1_dynamic_start = Fh1DeltaNow<kFh1Timed>();  // FH1 (#607, 1520)
   draw_util::GetHostViewportInfo(
       regs, draw_resolution_scale_x << fh1_scene_double,
       draw_resolution_scale_y << fh1_scene_double, false,
@@ -7810,6 +7848,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 
   // Update dynamic graphics pipeline state.
   UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control);
+  Fh1DeltaStop<kFh1Timed>(fh1_delta_ceilings::kTimeDynamic, fh1_dynamic_start);
 
   auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
 
@@ -7866,13 +7905,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
 
   // Update system constants before uploading them.
+  const uint64_t fh1_constants_start = Fh1DeltaNow<kFh1Timed>();  // FH1 (#607, 1520)
   UpdateSystemConstantValues(primitive_polygonal, primitive_processing_result,
                              shader_32bit_index_dma, 0, viewport_info, used_texture_mask,
                              normalized_depth_control, normalized_color_mask);
+  Fh1DeltaStop<kFh1Timed>(fh1_delta_ceilings::kTimeSystemConstants, fh1_constants_start);
 
   // Update uniform buffers and descriptor sets after binding the pipeline with
   // the new layout.
-  if (!UpdateBindings(vertex_shader, pixel_shader)) {
+  if (!UpdateBindingsImpl<kFh1Timed>(vertex_shader, pixel_shader)) {
     return draw_fail("update_bindings");
   }
 
@@ -8457,6 +8498,234 @@ bool VulkanCommandProcessor::Fh1PassLedgerStages(uint64_t* stages) {
 
 uint64_t VulkanCommandProcessor::Fh1PassLedgerWork() {
   return deferred_command_buffer_.Fh1RecordedWords();
+}
+
+// FH1 (#607, patch 1520): the fast paths' ceilings (fh1_delta_ceilings.h).
+void VulkanCommandProcessor::Fh1PassLedgerDeltaBefore() {
+  static_assert(sizeof(fh1_delta_step_ns_) / sizeof(fh1_delta_step_ns_[0]) ==
+                fh1_delta_ceilings::kTimedCount);
+  if (!fh1_delta_) {
+    fh1_delta_ = std::make_unique<Fh1DeltaState>();
+    fh1_delta_->window_start = std::chrono::steady_clock::now();
+    REXGPU_INFO(
+        "FH1 delta ceilings: on (inputs and outputs of the draw setup steps compared per "
+        "draw, 1 draw in {} timed; a line every 10 s; not for timing)",
+        fh1_delta_ceilings::kTimeEvery);
+  }
+  Fh1DeltaState& d = *fh1_delta_;
+  d.before_reuse[0] = sampler_reuse_[0];
+  d.before_reuse[1] = sampler_reuse_[1];
+  d.before_pending_writes = texture_cache_ ? texture_cache_->PeekSamplerFetchWrites() : 0;
+  std::memset(fh1_delta_step_ns_, 0, sizeof(fh1_delta_step_ns_));
+}
+
+bool VulkanCommandProcessor::Fh1PassLedgerDeltaIssueDraw(xenos::PrimitiveType prim_type,
+                                                         uint32_t index_count,
+                                                         IndexBufferInfo* index_buffer_info,
+                                                         bool major_mode_explicit, bool timed) {
+  return timed
+             ? IssueDrawImpl<true>(prim_type, index_count, index_buffer_info, major_mode_explicit)
+             : IssueDrawImpl<false>(prim_type, index_count, index_buffer_info, major_mode_explicit);
+}
+
+void VulkanCommandProcessor::Fh1PassLedgerDeltaAfter(bool timed) {
+  namespace dc = fh1_delta_ceilings;
+  namespace rg = register_groups;
+  if (!fh1_delta_)
+    return;
+  Fh1DeltaState& d = *fh1_delta_;
+  const uint32_t* regs = register_file_->values;
+  const uint32_t* fetch = regs + rg::kFetchFirst;
+  constexpr size_t kFetchBytes = sizeof(d.previous_fetch);
+  const auto* vs = static_cast<const VulkanShader*>(active_vertex_shader_);
+  const auto* ps = static_cast<const VulkanShader*>(active_pixel_shader_);
+  const uint32_t used_textures = (vs ? vs->GetUsedTextureMaskAfterTranslation() : 0) |
+                                 (ps ? ps->GetUsedTextureMaskAfterTranslation() : 0);
+  const uint64_t submission = GetCurrentSubmission();
+
+  // The host inputs.
+  uint64_t extras[dc::kExtraCount] = {};
+  extras[dc::kExtraVertexShader] = uint64_t(uintptr_t(vs));
+  extras[dc::kExtraPixelShader] = uint64_t(uintptr_t(ps));
+  extras[dc::kExtraPrimitive] = regs[XE_GPU_REG_VGT_DRAW_INITIATOR] & 0xFFFF;
+  extras[dc::kExtraSubmission] = dc::Mix(dc::Mix(dc::kSeed, submission), frame_current_);
+  {
+    uint64_t h = dc::kSeed;
+    h = dc::Mix(h, render_target_cache_->depth_float24_convert_in_pixel_shader());
+    const bool dlss = fh1_dlss_ && fh1_dlss_->Evaluating();
+    h = dc::Mix(h, dlss);
+    if (dlss) {
+      uint32_t jitter[2];
+      std::memcpy(&jitter[0], &fh1_dlss_->input().jitter_x, 4);
+      std::memcpy(&jitter[1], &fh1_dlss_->input().jitter_y, 4);
+      h = dc::Mix(h, uint64_t(jitter[0]) << 32 | jitter[1]);
+    }
+    const Fh1SceneSurface* scene = render_target_cache_->fh1_scene_surface();
+    h = dc::Mix(h,
+                scene ? uint64_t(scene->perturbation()) << 1 | uint64_t(scene->clear_view()) : 0);
+    uint32_t eye[4];
+    std::memcpy(eye, fh1_stereo_draw_eye_, sizeof(eye));
+    for (uint32_t e : eye)
+      h = dc::Mix(h, e);
+    h = dc::Mix(h, uint64_t(texture_cache_->draw_resolution_scale_x()) << 32 |
+                       texture_cache_->draw_resolution_scale_y());
+    for (double v :
+         {REXCVAR_GET(forza_ultrawide_hud_x), REXCVAR_GET(forza_ultrawide_hud_y),
+          REXCVAR_GET(forza_ultrawide_hud_offset_x), REXCVAR_GET(forza_ultrawide_hud_offset_y),
+          REXCVAR_GET(forza_ultrawide_hud_edge_shift)}) {
+      uint64_t bits;
+      std::memcpy(&bits, &v, sizeof(bits));
+      h = dc::Mix(h, bits);
+    }
+    extras[dc::kExtraViewportHost] = h;
+  }
+  extras[dc::kExtraRenderTargetCache] = render_target_cache_->fh1_update_state_generation();
+
+  // The inputs and outputs of the four consumers (C1 to C4).
+  uint64_t inputs[dc::kConsumerCount], outputs[dc::kConsumerCount];
+  for (uint32_t c = 0; c < dc::kConsumerCount; ++c) {
+    inputs[c] = dc::HashInputs(*dc::kInputs[c], dc::kExtrasRead[c], regs, used_textures, extras);
+  }
+  // C3: an unclipped draw's extent estimate reads its vertices, which no input covers.
+  if (regs[XE_GPU_REG_PA_CL_CLIP_CNTL] & (1u << 16)) {
+    inputs[dc::kRenderTargets] =
+        dc::Mix(inputs[dc::kRenderTargets], submission ^ ~uint64_t(0) ^ d.window.draws);
+  }
+  {
+    uint64_t h = dc::kSeed;
+    uint32_t words[16];
+    std::memcpy(words, &dynamic_viewport_, sizeof(dynamic_viewport_));
+    for (size_t i = 0; i < sizeof(dynamic_viewport_) / 4; ++i)
+      h = dc::Mix(h, words[i]);
+    std::memcpy(words, &dynamic_scissor_, sizeof(dynamic_scissor_));
+    for (size_t i = 0; i < sizeof(dynamic_scissor_) / 4; ++i)
+      h = dc::Mix(h, words[i]);
+    uint32_t bias[2];
+    std::memcpy(&bias[0], &dynamic_depth_bias_constant_factor_, 4);
+    std::memcpy(&bias[1], &dynamic_depth_bias_slope_factor_, 4);
+    h = dc::Mix(dc::Mix(h, bias[0]), bias[1]);
+    std::memcpy(words, dynamic_blend_constants_, sizeof(dynamic_blend_constants_));
+    for (uint32_t i = 0; i < 4; ++i)
+      h = dc::Mix(h, words[i]);
+    for (uint32_t v : {dynamic_stencil_compare_mask_front_, dynamic_stencil_compare_mask_back_,
+                       dynamic_stencil_write_mask_front_, dynamic_stencil_write_mask_back_,
+                       dynamic_stencil_reference_front_, dynamic_stencil_reference_back_}) {
+      h = dc::Mix(h, v);
+    }
+    outputs[dc::kDynamic] = h;
+  }
+  outputs[dc::kPipeline] = uint64_t(uintptr_t(current_guest_graphics_pipeline_));
+  outputs[dc::kRenderTargets] =
+      dc::Mix(dc::Mix(dc::kSeed, render_target_cache_->last_update_render_pass_key().key),
+              uint64_t(uintptr_t(render_target_cache_->last_update_framebuffer())));
+  {
+    uint64_t h = dc::kSeed;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&system_constants_);
+    for (size_t i = 0; i + 8 <= sizeof(system_constants_); i += 8) {
+      uint64_t v;
+      std::memcpy(&v, bytes + i, 8);
+      h = dc::Mix(h, v);
+    }
+    outputs[dc::kSystemConstants] = h;
+  }
+  const VkDescriptorSet texture_sets[2] = {
+      current_graphics_descriptor_sets_[SpirvShaderTranslator::kDescriptorSetTexturesVertex],
+      current_graphics_descriptor_sets_[SpirvShaderTranslator::kDescriptorSetTexturesPixel]};
+
+  dc::Window& w = d.window;
+  bool inputs_same[dc::kConsumerCount] = {};
+  bool b_same = false, d_would_hit = false;
+  if (d.previous_valid) {
+    ++w.draws;
+    for (uint32_t c = 0; c < dc::kConsumerCount; ++c) {
+      inputs_same[c] = inputs[c] == d.previous_inputs[c];
+      const bool output_same = outputs[c] == d.previous_outputs[c];
+      w.inputs_same[c] += inputs_same[c];
+      w.output_same[c] += output_same;
+      w.inputs_same_output_differs[c] += inputs_same[c] && !output_same;
+    }
+    // Item B.
+    if (used_textures) {
+      ++w.texture_draws;
+      const uint32_t change = dc::FetchChange(d.previous_fetch, fetch, used_textures);
+      const bool written = change & (1u << rg::kTextures | 1u << rg::kSamplers);
+      const bool sets_same = texture_sets[0] == d.previous_texture_sets[0] &&
+                             texture_sets[1] == d.previous_texture_sets[1];
+      ++w.texture_sets[dc::ClassifyTextureSets(sets_same, written)];
+      b_same = !written && vs == d.previous_shaders[0] && ps == d.previous_shaders[1] &&
+               submission == d.previous_submission;
+    }
+  }
+  // Item D, per stage.
+  bool d_missed = false, d_all_misses_would_hit = true;
+  for (uint32_t j = 0; j < 2; ++j) {
+    const VulkanShader* shader = j ? ps : vs;
+    if (!shader || shader->GetSamplerBindingsAfterTranslation().empty())
+      continue;
+    uint64_t content = dc::kSeed;
+    for (const VulkanShader::SamplerBinding& b : shader->GetSamplerBindingsAfterTranslation()) {
+      content = dc::Mix(content, uint64_t(b.fetch_constant) | uint64_t(b.mag_filter) << 8 |
+                                     uint64_t(b.min_filter) << 16 | uint64_t(b.mip_filter) << 24 |
+                                     uint64_t(b.aniso_filter) << 32);
+    }
+    const SamplerBindingReuse& pre = d.before_reuse[j];
+    dc::SamplerInputs in = {};
+    in.reuse_enabled = BindingReuseEnabled();
+    in.same_shader = pre.shader == shader;
+    in.same_cache = pre.cache == texture_cache_.get();
+    in.same_submission = pre.submission == submission;
+    in.same_anisotropy = pre.anisotropy == REXCVAR_GET(anisotropic_override);
+    in.sampled_slots = shader->GetUsedTextureMaskAfterTranslation();
+    in.marked_slots = pre.dirty | d.before_pending_writes;
+    in.same_content = d.acquired_valid[j] && d.acquired_content[j] == content;
+    in.change_since_acquired =
+        d.acquired_valid[j] ? dc::FetchChange(d.acquired_fetch[j], fetch, in.sampled_slots)
+                            : (1u << rg::kTextures | 1u << rg::kSamplers | 1u << rg::kVertexFetch);
+    const dc::SamplerOutcome outcome = dc::ClassifySampler(in);
+    ++w.sampler_stages;
+    ++w.samplers[outcome];
+    if (outcome != dc::kSamplerHit) {
+      d_missed = true;
+      d_all_misses_would_hit = d_all_misses_would_hit && dc::ContentReuseHits(outcome);
+      d.acquired_valid[j] = true;
+      d.acquired_content[j] = content;
+      std::memcpy(d.acquired_fetch[j], fetch, kFetchBytes);
+    }
+  }
+  d_would_hit = d_missed && d_all_misses_would_hit;
+
+  // The sampled steps' times, by inputs unchanged or not.
+  if (timed && d.previous_valid) {
+    ++w.sampled;
+    const bool same[dc::kTimedCount] = {inputs_same[dc::kDynamic],
+                                        inputs_same[dc::kPipeline],
+                                        inputs_same[dc::kRenderTargets],
+                                        inputs_same[dc::kSystemConstants],
+                                        b_same,
+                                        d_would_hit};
+    for (uint32_t t = 0; t < dc::kTimedCount; ++t) {
+      const uint32_t k = same[t] ? 0 : 1;
+      w.time_ns[t][k] += fh1_delta_step_ns_[t];
+      ++w.time_draws[t][k];
+    }
+  }
+
+  d.previous_valid = true;
+  std::memcpy(d.previous_inputs, inputs, sizeof(inputs));
+  std::memcpy(d.previous_outputs, outputs, sizeof(outputs));
+  std::memcpy(d.previous_fetch, fetch, kFetchBytes);
+  d.previous_texture_sets[0] = texture_sets[0];
+  d.previous_texture_sets[1] = texture_sets[1];
+  d.previous_shaders[0] = vs;
+  d.previous_shaders[1] = ps;
+  d.previous_submission = submission;
+
+  const auto now = std::chrono::steady_clock::now();
+  if (now - d.window_start >= std::chrono::seconds(10)) {
+    REXGPU_INFO("FH1 delta ceilings (10 s): {}", w.Line());
+    w = dc::Window();
+    d.window_start = now;
+  }
 }
 
 void VulkanCommandProcessor::Fh1PassLedgerTag(uint32_t tag) {
@@ -12082,8 +12351,9 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   }
 }
 
-bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
-                                            const VulkanShader* pixel_shader) {
+template <bool kFh1Timed>
+bool VulkanCommandProcessor::UpdateBindingsImpl(const VulkanShader* vertex_shader,
+                                                const VulkanShader* pixel_shader) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -12270,6 +12540,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   }
 
   // Textures and samplers.
+  const uint64_t fh1_textures_start = Fh1DeltaNow<kFh1Timed>();  // FH1 (#607, 1520)
   const std::vector<VulkanShader::SamplerBinding>& samplers_vertex =
       vertex_shader->GetSamplerBindingsAfterTranslation();
   const std::vector<VulkanShader::TextureBinding>& textures_vertex =
@@ -12595,6 +12866,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   }
   current_graphics_descriptor_sets_bound_up_to_date_ |= descriptor_sets_needed;
 
+  Fh1DeltaStop<kFh1Timed>(fh1_delta_ceilings::kTimeTextureSets, fh1_textures_start);
   return true;
 }
 

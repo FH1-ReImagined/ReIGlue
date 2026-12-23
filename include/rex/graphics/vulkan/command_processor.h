@@ -652,7 +652,37 @@ class VulkanCommandProcessor : public CommandProcessor {
       bool shader_32bit_index_dma, uint32_t compute_memexport_vertex_count,
       const draw_util::ViewportInfo& viewport_info, uint32_t used_texture_mask,
       reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask);
-  bool UpdateBindings(const VulkanShader* vertex_shader, const VulkanShader* pixel_shader);
+  bool UpdateBindings(const VulkanShader* vertex_shader, const VulkanShader* pixel_shader) {
+    return UpdateBindingsImpl<false>(vertex_shader, pixel_shader);
+  }
+  // FH1 (#607, patch 1520): IssueDraw and UpdateBindings once without and once with their
+  // draw-setup steps timed (kFh1Timed, a draw the change-mask counter samples): the players'
+  // instances have no timing code and no test for it.
+  template <bool kFh1Timed>
+  bool IssueDrawImpl(xenos::PrimitiveType prim_type, uint32_t index_count,
+                     IndexBufferInfo* index_buffer_info, bool major_mode_explicit);
+  template <bool kFh1Timed>
+  bool UpdateBindingsImpl(const VulkanShader* vertex_shader, const VulkanShader* pixel_shader);
+  // The clock of a timed step (0 and nothing added in the untimed instances).
+  template <bool kFh1Timed>
+  static uint64_t Fh1DeltaNow() {
+    if constexpr (kFh1Timed) {
+      return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count());
+    } else {
+      return 0;
+    }
+  }
+  template <bool kFh1Timed>
+  void Fh1DeltaStop(uint32_t step, uint64_t start) {
+    if constexpr (kFh1Timed) {
+      fh1_delta_step_ns_[step] += Fh1DeltaNow<true>() - start;
+    } else {
+      (void)step;
+      (void)start;
+    }
+  }
   // Allocates a descriptor set and fills one or two VkWriteDescriptorSet
   // structure instances (for images and samplers).
   // The descriptor set layout must be the one for the given is_vertex,
@@ -974,6 +1004,15 @@ class VulkanCommandProcessor : public CommandProcessor {
   // choices after a draw, the deferred command buffer's size, the GPU profile's tags.
   bool Fh1PassLedgerStages(uint64_t* stages) override;
   uint64_t Fh1PassLedgerWork() override;
+  // FH1 (#607, patch 1520): the fast paths' ceilings (src/graphics/fh1_delta_ceilings.h).
+  void Fh1PassLedgerDeltaBefore() override;
+  bool Fh1PassLedgerDeltaIssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
+                                   IndexBufferInfo* index_buffer_info, bool major_mode_explicit,
+                                   bool timed) override;
+  void Fh1PassLedgerDeltaAfter(bool timed) override;
+  struct Fh1DeltaState;
+  std::unique_ptr<Fh1DeltaState> fh1_delta_;
+  uint64_t fh1_delta_step_ns_[6] = {};  // fh1_delta_ceilings::kTimedCount
   void Fh1PassLedgerTag(uint32_t tag) override;
   void Fh1PassLedgerStarted() override;
   // FH1 (0680): a draw FORZA_TEST_SKIP_PASS skips, without `copies`: its render targets bound.

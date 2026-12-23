@@ -136,6 +136,9 @@ class TextureCache {
     sampler_fetch_writes_ |= mask;
   }
 
+  // FH1 (#607, patch 1520): the slots written since the last ConsumeSamplerFetchWrites, without
+  // consuming them (the change-mask counter, before a draw).
+  uint32_t PeekSamplerFetchWrites() const { return sampler_fetch_writes_; }
   // Consumed only by the Vulkan sampler acquisition path, on the GPU thread.
   uint32_t ConsumeSamplerFetchWrites() {
     uint32_t written = sampler_fetch_writes_; sampler_fetch_writes_ = 0; return written;

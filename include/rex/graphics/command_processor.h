@@ -490,6 +490,18 @@ class CommandProcessor {
     return false;
   }
   virtual uint64_t Fh1PassLedgerWork() { return 0; }
+  // FH1 (#607, patch 1520): the ceilings of the per-draw fast paths (src/graphics/
+  // fh1_delta_ceilings.h), with the change-mask counter. Before a draw that is not a resolve (what
+  // the draw's own work will consume), the draw itself (`timed`: its draw-setup steps timed),
+  // after it when it recorded commands. The base: an untimed draw, nothing counted.
+  virtual void Fh1PassLedgerDeltaBefore() {}
+  virtual bool Fh1PassLedgerDeltaIssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
+                                           IndexBufferInfo* index_buffer_info,
+                                           bool major_mode_explicit, bool timed) {
+    (void)timed;
+    return IssueDraw(prim_type, index_count, index_buffer_info, major_mode_explicit);
+  }
+  virtual void Fh1PassLedgerDeltaAfter(bool timed) { (void)timed; }
   // The class and segment of the commands recorded from now on, for GPU timestamps (a tag:
   // the segment's serial << 5 | its class slot), and the ledger's names for them.
   virtual void Fh1PassLedgerTag(uint32_t tag) { (void)tag; }

@@ -244,6 +244,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   bool depth_float24_convert_in_pixel_shader() const {
     return depth_float24_convert_in_pixel_shader_;
   }
+  // FH1 (#607, patch 1520): the state generation 0340's reuse is keyed on, for the change-mask
+  // counter.
+  uint64_t fh1_update_state_generation() const { return update_state_generation(); }
 
   bool msaa_2x_attachments_supported() const { return msaa_2x_attachments_supported_; }
   bool msaa_2x_no_attachments_supported() const { return msaa_2x_no_attachments_supported_; }
