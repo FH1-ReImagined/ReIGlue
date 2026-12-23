@@ -8117,6 +8117,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
         continue;
       }
+      // FH1 (1580): the shadow lease's tripwire counts a vertex fetch from a leased range (only a
+      // vertex buffer that is not in sync gets here, not every draw).
+      if (fh1_shadow_lease_) [[unlikely]] {
+        fh1_shadow_lease_->SharedRead(vfetch_constant.address << 2, vfetch_constant.size << 2);
+      }
       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
         REXGPU_ERROR(
             "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
@@ -8760,7 +8765,8 @@ bool VulkanCommandProcessor::IssueCopy() {
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
   // FH1 (1580): "fast" copies every resolve back for the CPU: the shadow lease stays out of it.
   if (fh1_shadow_lease_) [[unlikely]] {
-    fh1_shadow_lease_->set_readback_fast(readback_mode == ReadbackResolveMode::kFast);
+    fh1_shadow_lease_->set_readback_fast(readback_mode == ReadbackResolveMode::kFast ||
+                                         readback_mode == ReadbackResolveMode::kFull);
   }
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
@@ -9137,6 +9143,10 @@ bool VulkanCommandProcessor::Fh1SynchronizeResolve(uint32_t address, uint32_t le
       !texture_cache_->HasScaledResolveRange(address, length)) return true;
   // Resolve storage and the copy shader operate on complete 16-byte quads.
   if ((address | length) & 15u) return false;
+  // FH1 (1580): the UI's mirror of a leased range would copy the memory the lease left.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    fh1_shadow_lease_->Mirrored(address, length);
+  }
   auto& source = *texture_cache_;
   auto& destination = *fh1_other_textures_;
   const auto* vulkan_device = GetVulkanDevice();

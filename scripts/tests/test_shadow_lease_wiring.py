@@ -93,7 +93,6 @@ def test_off_each_place_tests_the_pointer_once():
     assert resolve.count("constboolfh1_lease=fh1_shadow_lease::active!=nullptr;") == 1
     # Before the copy (a lease returns before any dump or copy), around its invalidation.
     before = resolve.index("if(fh1_lease)[[unlikely]]{if(Fh1ShadowLeaseBefore(")
-    assert before < resolve.index("//Copying.") if "//Copying." in resolve else True
     assert before < resolve.index("TryResolveCopyDirectly(")
     assert before < resolve.index("DumpRenderTargets(")
     assert resolve.count("if(fh1_lease)[[unlikely]]{Fh1ShadowLeaseCaptureBegin(texture_cache);}") == 1
@@ -112,7 +111,20 @@ def test_off_each_place_tests_the_pointer_once():
     assert create.count("if(fh1_shadow_lease::active)[[unlikely]]{") == 1
     assert vtc.count("fh1_shadow_lease::active") == 2
     cp = code(VULKAN)
+    # Every use of the pointer in the command processor, so that a new one (per draw) fails here:
+    # made (1), the device-lost report (2), deleted and nulled (2), the swap (2), a vertex buffer
+    # that is not in sync (2), a draw's memory export (3), IssueCopy's readback mode (2), the UI
+    # mirror (2), the readback path's write-back (1).
+    assert cp.count("fh1_shadow_lease_") == 17, cp.count("fh1_shadow_lease_")
     assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
+    assert ("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->SharedRead(vfetch_constant.address"
+            "<<2,vfetch_constant.size<<2);}") in cp
+    sync = body(cp, "boolVulkanCommandProcessor::Fh1SynchronizeResolve(")
+    # The mirror is counted only where it really runs (after the early returns).
+    assert sync.index("returnfalse;") < sync.index("fh1_shadow_lease_->Mirrored(address,length);")
+    pp = code(SRC / "graphics/primitive_processor.cpp")
+    assert pp.count("fh1_shadow_lease::active") == 1
+    assert "lease->SharedRead(guest_index_base,guest_index_buffer_needed_bytes);" in pp
     assert "fh1_shadow_lease_->set_readback_fast(" in body(cp, "boolVulkanCommandProcessor::IssueCopy()")
     readback = body(cp, "boolVulkanCommandProcessor::IssueCopy_ReadbackResolvePath()")
     assert "render_target_cache_->Fh1ShadowLeaseWriteBack(" in readback
@@ -130,16 +142,31 @@ def test_nothing_on_direct3d_12():
             assert "fh1_shadow_lease" not in read(path), path
 
 
-def test_the_lease_shader_has_the_round_trip_arithmetic():
+def raw(text, name):
+    return re.sub(r"\s+", "", re.search(name + r'\[\]\s*=\s*R"glsl\((.*?)\)glsl"', text, re.S).group(1))
+
+
+def test_both_writes_share_the_round_trip_arithmetic():
     text = read(LEASE)
-    shader = re.search(r'kLeaseShader\[\] = R"glsl\((.*?)\)glsl"', text, re.S).group(1)
-    flat = re.sub(r"\s+", "", shader)
+    body = raw(text, "kLeaseBody")
     # The dump (an unsigned conversion of RoundEven(depth * 16777215) into bits 8...31), then the
-    # depth unorm load (>> 8, d + (d >> 23), to float, times 2^-24).
-    assert "uint(roundEven(depth*16777215.0))+pc.misc.x,8,24)" in flat
-    assert "bitfieldInsert(0u," in flat
-    assert "uintd=packed>>8u;" in flat
-    assert "floattexel=float(d+(d>>23u))*uintBitsToFloat(0x33800000u);" in flat
+    # depth unorm load (>> 8, d + (d >> 23), to float, times 2^-24), once, for both writes.
+    assert "floatdepth=texelFetch(xe_depth,pc.rect.xy+ivec2(p),0).x;" in body
+    assert "uintpacked=bitfieldInsert(0u,uint(roundEven(depth*16777215.0))+pc.misc.x,8,24);" in body
+    assert "uintd=packed>>8u;" in body
+    assert "floattexel=float(d+(d>>23u))*uintBitsToFloat(0x33800000u);" in body
+    assert body.endswith("LeaseStore(p,texel);}")
+    # The two writes store that texel and nothing else.
+    assert "texels[p.y*uint(pc.rect.z)+p.x]=floatBitsToUint(texel);" in raw(text, "kLeaseToBuffer")
+    assert "imageStore(xe_texture,ivec2(pc.misc.yz+p),vec4(texel,0.0,0.0,0.0));" in raw(text, "kLeaseToImage")
+    flat = code(LEASE)
+    assert 'std::string(kLeaseHead)+kLeaseToBuffer+kLeaseBody' in flat
+    assert 'std::string(kLeaseHead)+kLeaseToImage+kLeaseBody' in flat
+    # verify compares the write the setting picks.
+    assert "lease->verify_storage_=write!=\"copy\"&&mode==sl::Mode::kVerify;" in flat
+    assert "(verify_storage_?kCompareFromImage:kCompareFromBuffer)" in flat
+    # The counts are made visible to the host after the compare.
+    assert "VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT" in flat
 
 
 def test_the_unit_test_is_registered():

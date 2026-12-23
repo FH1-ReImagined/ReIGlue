@@ -32,8 +32,10 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   void FrameEnd();
   // The device was lost: the leases are dropped (and the totals logged).
   void DeviceLost();
-  // vulkan_readback_resolve "fast" (every resolve copied back for the CPU) for this copy.
+  // readback_resolve `fast` or `full` (every resolve copied back for the CPU) for this copy.
   void set_readback_fast(bool fast) { readback_fast_ = fast; }
+  // The scene/UI split mirrors a resolve into the UI's scaled resolve buffer (its tripwire count).
+  void Mirrored(uint32_t start, uint32_t length) { Mirror(start, length); }
 
   void TextureLoaded(void* texture) override;
   // VulkanTextureCache::CreateTexture: whether this texture gets the storage usage, so that the
@@ -89,7 +91,11 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   // The facts of a texture for TextureTakesLease.
   static fh1_shadow_lease::TextureFacts Facts(VulkanTextureCache& texture_cache,
                                               VulkanTextureCache::Texture& texture);
-  void LogFirstLease(int range, VulkanRenderTargetCache& render_target_cache);
+  void LogFirstLease(int range, VulkanRenderTargetCache& render_target_cache, const char* write);
+  // verify with the storage write: the range's scratch R32_SFLOAT storage image (the texture's
+  // size), written as WriteLeaseStorage writes a texture and read by the compare.
+  bool ScratchImage(int range, uint32_t width, uint32_t height);
+  bool WriteScratchStorage(VulkanRenderTargetCache& render_target_cache, uint32_t bias);
 
   VulkanCommandProcessor& command_processor_;
   bool readback_fast_ = false;
@@ -97,8 +103,13 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   bool failed_ = false;
   VkPipelineLayout lease_layout_ = VK_NULL_HANDLE;
   VkPipeline lease_pipeline_ = VK_NULL_HANDLE;
-  bool storage_ = false;  // vulkan_shadow_lease_write=storage
-  uint32_t bias_ = 0;     // keep/lease with FORZA_TEST_SHADOW_LEASE_PERTURB=depth+2 (test only)
+  bool storage_ = false;         // vulkan_shadow_lease_write=storage, keep and lease
+  bool verify_storage_ = false;  // verify checks the storage write (vulkan_shadow_lease_write)
+  uint64_t trip_frame_ = 0;      // FORZA_TEST_SHADOW_LEASE_TRIP: the frame of the forced hit
+  bool trip_done_ = false;
+  // The last write's kind for the first-lease line ("storage", "copy (...)").
+  const char* last_write_ = "copy";
+  uint32_t bias_ = 0;  // keep/lease with FORZA_TEST_SHADOW_LEASE_PERTURB=depth+2 (test only)
   VkPipelineLayout storage_layout_ = VK_NULL_HANDLE;
   VkPipeline storage_pipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout poison_layout_ = VK_NULL_HANDLE;
@@ -121,6 +132,16 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   };
   std::vector<Pending> pending_;
   std::vector<bool> first_logged_;
+  std::vector<bool> retired_logged_;
+  struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    uint32_t width = 0, height = 0;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  };
+  std::vector<Image> images_;  // verify with the storage write: one per range
+  std::vector<Image> retired_images_;
   // The compares' results: a slot each, read back once its submission is done.
   static constexpr uint32_t kSlots = 64;
   static constexpr uint32_t kSlotWords = 16;

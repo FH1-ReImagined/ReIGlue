@@ -17,10 +17,10 @@ the 0.5 carry and the top, ties of the rounding, random values, 0 and 1), runs
           SDK's own texture_load_depth_unorm shader (its SPIR-V from
           src/graphics/shaders/vulkan_spirv/texture_load_depth_unorm_cs.h) with the constants
           VulkanTextureCache gives it;
-  lease:  the SDK's own lease shaders (src/graphics/vulkan/fh1_shadow_lease.cpp): kLeaseShader into
-          a buffer (vulkan_shadow_lease_write=copy, which the texture cache's copy then puts in
-          the image) and kLeaseStorageShader into an R32_SFLOAT storage image (=storage), read
-          back with a copy;
+  lease:  the SDK's own lease shaders (src/graphics/vulkan/fh1_shadow_lease.cpp, kLeaseHead and
+          kLeaseBody around kLeaseToBuffer or kLeaseToImage): into a buffer
+          (vulkan_shadow_lease_write=copy, which the texture cache's copy then puts in the image)
+          and into an R32_SFLOAT storage image (=storage), read back with a copy;
 
 and compares every texel's 32 bits, for the rectangles the game resolves: the whole 1024x1024 (the
 car cascade), a 512x512 quadrant at (512, 512) (the atlas) and a 520x520 at (0, 0) (the near
@@ -65,11 +65,18 @@ STENCIL = 0x5A
 
 # --- the SDK's shaders ----------------------------------------------------------------------------
 lease_cpp = (args.sdk / "src/graphics/vulkan/fh1_shadow_lease.cpp").read_text()
-for name, file in (("kLeaseShader", "lease.comp"), ("kLeaseStorageShader", "storage.comp")):
-    source = re.search(name + r'\[\] = R"glsl\((.*?)\)glsl"', lease_cpp, re.S)
+
+
+def raw(name):
+    source = re.search(name + r'\[\]\s*=\s*R"glsl\((.*?)\)glsl"', lease_cpp, re.S)
     if not source:
         sys.exit(name + " not found in fh1_shadow_lease.cpp")
-    (temp / file).write_text(source.group(1))
+    return source.group(1)
+
+
+# The two writes as the SDK builds them: kLeaseHead + the write + kLeaseBody.
+(temp / "lease.comp").write_text(raw("kLeaseHead") + raw("kLeaseToBuffer") + raw("kLeaseBody"))
+(temp / "storage.comp").write_text(raw("kLeaseHead") + raw("kLeaseToImage") + raw("kLeaseBody"))
 header = (args.sdk / "src/graphics/shaders/vulkan_spirv/texture_load_depth_unorm_cs.h").read_text()
 body = header[header.index("#endif"):]
 words = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{8})", body[body.index("{"):body.index("}")])]

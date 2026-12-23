@@ -246,39 +246,57 @@ void Textures() {
 void StateCounts() {
   const uint32_t start = 0x1D295000u, length = 0x400000u;
   int holder = 0, other = 0;
-  sl::State s(sl::Mode::kLease, {0x1D295000u, 0x1D6C5000u}, sl::Perturb::kNone, false, 0);
+  sl::State s(sl::Mode::kLease, {0x1D295000u, 0x1D6C5000u, 0x1CE95000u}, sl::Perturb::kNone, false,
+              0);
   CHECK(s.effective_mode() == sl::Mode::kLease);
   s.Refuse(0, sl::Refusal::kNoTexture);
   s.Leased(0, &holder, start, length, true);
   CHECK(s.ranges()[0].stale && s.ranges()[0].holder == &holder && s.ranges()[0].leases == 1);
-  // Another texture over the stale memory, and a resolve and a memory export over it: hits.
+  CHECK(s.Leasable(0) && s.tripwire() == 0);
+  // Accesses just outside the stale memory: no hit.
+  s.OtherResolve(start + length, 8);
+  s.MemExport(start - 16, 16);
+  s.SharedRead(start - 4, 4);
+  s.Mirror(start + length, 16);
+  CHECK(s.tripwire() == 0 && s.Leasable(0));
+  // Another texture over the stale memory: a hit, and the range is no longer leased.
+  s.set_frame(77);
   s.TextureLoading(&other, start + 0x1000, 0x1000, 0, 0);
+  CHECK(s.trip_loads() == 1 && s.tripwire() == 1);
+  CHECK(!s.Leasable(0) && s.ranges()[0].retired && s.ranges()[0].retired_frame == 77);
+  CHECK(s.Leasable(1) && s.Leasable(2));
+  // Each kind of access counts.
   s.OtherResolve(start + length - 4, 8);
-  s.OtherResolve(start + length, 8);  // just after: no hit
   s.MemExport(0, 0xFFFFFFFFu);
-  s.MemExport(start - 16, 16);  // just before: no hit
-  CHECK(s.trip_loads() == 1 && s.trip_resolves() == 1 && s.trip_memexports() == 1 &&
-        s.tripwire() == 3);
-  // The holder loaded again: a reload after a lease, from stale memory; then not the holder.
+  s.SharedRead(start, 64);
+  s.Mirror(start + 16, 16);
+  CHECK(s.trip_resolves() == 1 && s.trip_memexports() == 1 && s.trip_fetches() == 1 &&
+        s.trip_mirrors() == 1 && s.tripwire() == 5);
+  // The holder loaded again from stale memory: a reload after a lease, and a hit.
   s.TextureLoading(&holder, start, length, 0, 0);
-  CHECK(s.guest_reloads() == 1 && s.stale_reloads() == 1 && !s.ranges()[0].holder);
-  // A stock resolve of all of it: no longer stale.
+  CHECK(s.guest_reloads() == 1 && s.stale_reloads() == 1 && s.tripwire() == 6 &&
+        !s.ranges()[0].holder && s.ranges()[0].hits == 6);
+  // A stock resolve of all of it: no longer stale (but still retired).
   s.StockWrote(0, start, length);
-  CHECK(!s.ranges()[0].stale);
+  CHECK(!s.ranges()[0].stale && !s.Leasable(0));
   s.TextureLoading(&other, start, length, 0, 0);
-  CHECK(s.tripwire() == 3);
+  CHECK(s.tripwire() == 6);
   // Eviction and device loss drop the lease.
-  s.Leased(0, &holder, start, length, true);
+  s.Leased(1, &holder, 0x1D6C5000u, 0x200000u, false);
   s.TextureGone(&other);
   CHECK(s.drops() == 0);
   s.TextureGone(&holder);
-  CHECK(s.drops() == 1 && !s.ranges()[0].holder);
-  s.Leased(0, &holder, start, length, true);
+  CHECK(s.drops() == 1 && !s.ranges()[1].holder);
+  s.Leased(1, &holder, 0x1D6C5000u, 0x200000u, false);
   s.DropAll();
   CHECK(s.drops() == 2);
-  // A write-back for the CPU: written, not stale.
-  s.WrittenBack(0);
-  CHECK(s.write_backs() == 1 && !s.ranges()[0].stale);
+  // A write-back for the CPU: written, not stale; one that did not run is a hit.
+  s.Leased(2, &holder, 0x1CE95000u, 0x211000u, true);
+  s.WrittenBack(2, false);
+  CHECK(s.write_backs() == 0 && s.failed_write_backs() == 1 && s.ranges()[2].stale &&
+        !s.Leasable(2) && s.tripwire() == 7);
+  s.WrittenBack(2, true);
+  CHECK(s.write_backs() == 1 && !s.ranges()[2].stale);
   // The atlas's quadrants: the stale extent is their union, cleared only by a write over all.
   s.Leased(1, &holder, 0x1D6C5000u, 0x200000u, true);
   s.Leased(1, &holder, 0x1D8C5000u, 0x200000u, true);
@@ -287,29 +305,39 @@ void StateCounts() {
   CHECK(s.ranges()[1].stale);
   s.StockWrote(1, 0x1D6C5000u, 0x400000u);
   CHECK(!s.ranges()[1].stale);
-  // The lines carry the counts.
-  const std::string line = s.MinuteLine(60.0);
+  // Which write ran, per range.
+  s.Wrote(0, true);
+  s.Wrote(0, false);
+  s.Wrote(0, false);
+  // The line carries the counts.
+  const std::string line = s.TotalLine();
   CHECK(line.find("vulkan_shadow_lease lease") != std::string::npos);
-  CHECK(line.find("1D295000: 3 leases") != std::string::npos);
-  CHECK(line.find("no texture 1") != std::string::npos);
-  CHECK(line.find("tripwire 3 (loads 1, resolves 1, memory exports 1)") != std::string::npos);
-  CHECK(line.find("reloads after a lease 1 (1 from stale memory), dropped 2, written back 1") !=
-        std::string::npos);
-  // The next line counts from the last one.
-  const std::string next = s.MinuteLine(60.0);
-  CHECK(next.find("1D295000: 0 leases; stock: none;") != std::string::npos);
-  CHECK(next.find("tripwire 0") != std::string::npos);
-  CHECK(s.TotalLine().find("1D295000: 3 leases") != std::string::npos);
+  CHECK(line.find("1D295000: 1 leases (written: storage 1, copy 2), NO LONGER LEASED after 6 "
+                  "tripwire hits (kept); stock: no texture 1;") != std::string::npos);
+  CHECK(line.find("tripwire 7 (loads 1, resolves 1, memory exports 1, fetches 1, mirrors 1, stale "
+                  "reloads 1, failed write-backs 1), reloads after a lease 1 (1 from stale "
+                  "memory), dropped 2, written back 1") != std::string::npos);
 
-  // verify's counts and line.
+  // keep and verify: nothing is stale, so nothing is a hit and nothing is retired.
+  sl::State k(sl::Mode::kKeep, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+  k.Leased(0, &holder, start, length, false);
+  k.TextureLoading(&other, start, length, 0, 0);
+  k.TextureLoading(&holder, start, length, 0, 0);
+  CHECK(k.tripwire() == 0 && k.guest_reloads() == 1 && k.Leasable(0));
+
+  // verify's counts and line, and an incomplete compare: FAILED.
   sl::State v(sl::Mode::kVerify, {0x1D295000u}, sl::Perturb::kStale, false, 0);
   v.Compared(0, 1024 * 1024, 0);
   v.Compared(0, 1024 * 1024, 7);
   v.CompareSkipped();
-  const std::string vl = v.MinuteLine(10.0);
+  std::string vl = v.TotalLine();
   CHECK(vl.find("perturbed stale") != std::string::npos);
   CHECK(vl.find("2 compares of 2097152 texels, 7 differ") != std::string::npos);
-  CHECK(vl.find("compares not made 1") != std::string::npos);
+  CHECK(vl.find("compares not made 1, incomplete 0") != std::string::npos);
+  CHECK(vl.find("FAILED") == std::string::npos && !v.verify_failed());
+  v.CompareIncomplete();
+  vl = v.TotalLine();
+  CHECK(v.verify_failed() && vl.find("incomplete 1: FAILED") != std::string::npos);
   // In verify nothing is ever held, so loads count nothing.
   v.TextureLoading(&holder, start, length, 0, 0);
   CHECK(v.guest_reloads() == 0 && v.tripwire() == 0);
@@ -321,7 +349,7 @@ void StateCounts() {
   CHECK(a.FrameEnd() && a.effective_mode() == sl::Mode::kLease);
   CHECK(!a.FrameEnd() && !a.FrameEnd());
   CHECK(a.FrameEnd() && a.effective_mode() == sl::Mode::kOff);
-  CHECK(a.MinuteLine(1.0).find("alternating every 3 frames") != std::string::npos);
+  CHECK(a.TotalLine().find("alternating every 3 frames") != std::string::npos);
 }
 
 }  // namespace

@@ -16,21 +16,36 @@
 // so the texel the mask reads is the same 32 bits. The modes:
 // - `verify`: the stock resolve and the stock load run as always; the lease writes a private
 //   buffer, and right after the texture's next load a GPU pass counts the texels where the
-//   loaded image and the lease differ (a once-a-minute line, and the first differences);
+//   loaded image and the lease differ (a line every 30 s, and the first differences); with
+//   `vulkan_shadow_lease_write=storage` (the default) the lease is the storage write into a
+//   scratch R32_SFLOAT storage image, with `copy` the buffer write: verify checks the write
+//   that keep and lease would use;
 // - `keep`: the stock resolve still writes guest memory; the lease writes the texture and marks it
 //   up to date, so it is not loaded again: exact for any reader of that memory;
 // - `lease`: no dump and no copy; the destination is still marked resolved (its textures out of
 //   date), then the lease writes the texture and marks it up to date. Guest memory keeps what it
-//   held before, so every other access to it is counted (the tripwire): a run with one is not
-//   valid. A readback copy of the range for the CPU (the "some" mode's first copy of a key) makes
-//   the stock resolve run again right away, so the CPU gets the real bytes.
+//   held before, so every other access to it that the code sees is counted (the tripwire): a
+//   texture load over it, another resolve or a memory export over it, a vertex or index fetch
+//   from it, the scene/UI split's mirror of it into the UI's scaled resolve buffer, a reload of
+//   the lease's own texture, a readback copy that could not be written back. After a range's
+//   first hit it is no longer leased for the session (kept: the copy runs again), with a line.
+//   Not seen by the tripwire: other GPU passes that read the shared memory directly (the native
+//   shadow mask compare, the scene surface test aid), a vertex buffer bound before the lease and
+//   still in sync, and the CPU, which only gets guest memory through the readback copy: when the
+//   readback path copies a leased range back (the "some" mode's first copy of a key), the stock
+//   resolve runs again first, so the CPU gets the real bytes. `lease` is a measuring setting for
+//   now: only the car cascade is known to be safe with it (the atlas showed stale loads).
 // A resolve is leased only to an address in `vulkan_shadow_lease_ranges` (default the car
 // cascade, 1D295000; any of the four maps may be listed), and only when every guard below holds;
 // a refusal is the stock resolve, counted by reason.
 //
 // This header is the part without the GPU (tests/fh1_shadow_lease_test.cpp); the Vulkan part is
 // src/graphics/vulkan/fh1_shadow_lease.cpp. Off, `active` stays null and each place that tests
-// it (a resolve, a texture load, a texture's destruction, a memory export) costs one test.
+// it costs one test: a resolve, a texture load and its commit, a texture's creation and
+// destruction, a draw that exports memory, a vertex buffer that is not in sync (not every draw),
+// an index buffer fetched from guest memory, the split's mirror, the readback path and the swap.
+// A device loss drops the leases, but only as a line of the device-lost report (the game stops
+// right after it; the report runs only where the device-lost reporter is registered).
 #pragma once
 
 #include <algorithm>
@@ -208,8 +223,10 @@ struct ResolveFacts {
   bool scene_surface = false;  // the 0690 scene surface test aid is on
   bool texture_packs = false;  // texture packs are on (a replaced texture is not its memory)
   bool vr_second_eye = false;  // VR true stereo's second eye (0396: fh1_keep_uploaded)
-  bool resolve_into_textures = false;   // 1280 is on (it uses the same capture of textures)
-  bool readback_every_resolve = false;  // vulkan_readback_resolve "fast" copies every resolve back
+  bool resolve_into_textures = false;  // 1280 is on (it uses the same capture of textures)
+  // readback_resolve `fast` or `full`, or a readback_resolve_wait_range over the destination:
+  // every resolve copied back for the CPU (a lease would be followed by the stock resolve)
+  bool readback_every_resolve = false;
 };
 
 enum class Refusal : uint8_t {
@@ -220,7 +237,7 @@ enum class Refusal : uint8_t {
   kTexturePacks,         // texture packs on
   kVrSecondEye,          // VR's second eye
   kResolveIntoTextures,  // resolve_into_current_textures on
-  kReadbackFast,         // every resolve is copied back for the CPU
+  kReadbackFast,         // every resolve is copied back (readback fast/full, a wait range)
   kRectangle,            // the rectangle is not inside the destination's pitch and height
   kOwner,                // not one 1x D24S8 host render target owning all of the rectangle
   kNoTexture,            // keep/lease: no up-to-date texture of the range the lease can write
@@ -238,7 +255,7 @@ inline const char* RefusalName(Refusal refusal) {
       "texture packs",
       "VR second eye",
       "resolve into textures",
-      "readback fast",
+      "readback every copy",
       "rectangle",
       "owner",
       "no texture",
@@ -368,6 +385,14 @@ class State {
     uint64_t refusals[kRefusals] = {};
     uint64_t compares = 0, texels = 0, mismatches = 0;
     uint64_t perturbed = 0;  // verify with a perturbation: leases made wrong
+    // Which write ran (the default storage write falls back to the copy for a texture without a
+    // storage view, such as a direct-upload texture on NVIDIA).
+    uint64_t storage_writes = 0, copy_writes = 0;
+    // `lease`: the tripwire's hits over this range. After the first, the range is no longer leased
+    // for the session (it is kept: the copy to guest memory runs again, `retired`).
+    uint64_t hits = 0;
+    bool retired = false;
+    uint64_t retired_frame = 0;
   };
 
   State(Mode mode, const std::vector<uint32_t>& ranges, Perturb perturb, bool poison,
@@ -443,36 +468,50 @@ class State {
 
   // Any other resolve (not a lease) wrote [start, + length): over a stale range, a tripwire hit.
   void OtherResolve(uint32_t start, uint32_t length) {
-    for (const Range& r : ranges_) {
+    for (Range& r : ranges_) {
       if (r.stale && Overlaps(start, length, r.extent_start, r.extent_length))
-        ++trip_resolves_;
+        Hit(r, trip_resolves_);
     }
   }
   // A memory export wrote [start, + length) (length 0xFFFFFFFF: unknown, all of memory).
   void MemExport(uint32_t start, uint32_t length) {
-    for (const Range& r : ranges_) {
+    for (Range& r : ranges_) {
       if (r.stale &&
           (length == 0xFFFFFFFFu || Overlaps(start, length, r.extent_start, r.extent_length))) {
-        ++trip_memexports_;
+        Hit(r, trip_memexports_);
       }
+    }
+  }
+  // A draw fetches vertices or indices from [start, + length) of the shared memory.
+  void SharedRead(uint32_t start, uint32_t length) {
+    for (Range& r : ranges_) {
+      if (r.stale && Overlaps(start, length, r.extent_start, r.extent_length))
+        Hit(r, trip_fetches_);
+    }
+  }
+  // The scene/UI split mirrors the resolve [start, + length) into the UI's scaled resolve buffer.
+  void Mirror(uint32_t start, uint32_t length) {
+    for (Range& r : ranges_) {
+      if (r.stale && Overlaps(start, length, r.extent_start, r.extent_length))
+        Hit(r, trip_mirrors_);
     }
   }
   // A texture is loaded from guest memory ([base_start, + base_length) and its mips). The holder
   // of a lease loaded again is a guest reload (in `lease` mode from memory the lease did not
-  // write); any other texture over a stale range is a tripwire hit.
+  // write: a hit); any other texture over a stale range is a hit.
   void TextureLoading(const void* texture, uint32_t base_start, uint32_t base_length,
                       uint32_t mip_start, uint32_t mip_length) {
     for (Range& r : ranges_) {
       if (r.holder == texture && texture) {
         ++guest_reloads_;
         if (r.stale)
-          ++stale_reloads_;
+          Hit(r, stale_reloads_);
         r.holder = nullptr;
         continue;
       }
       if (r.stale && (Overlaps(base_start, base_length, r.extent_start, r.extent_length) ||
                       Overlaps(mip_start, mip_length, r.extent_start, r.extent_length))) {
-        ++trip_loads_;
+        Hit(r, trip_loads_);
       }
     }
   }
@@ -485,7 +524,8 @@ class State {
       }
     }
   }
-  // The device was lost: every lease is dropped.
+  // The device was lost: every lease is dropped (the game stops right after, so this is only
+  // what the device-lost report says).
   void DropAll() {
     for (Range& r : ranges_) {
       if (r.holder)
@@ -493,10 +533,15 @@ class State {
       r.holder = nullptr;
     }
   }
-  // `lease`: the CPU asked for a copy of a leased range, so the stock resolve ran again.
-  void WrittenBack(int range) {
-    ++write_backs_;
+  // `lease`: the CPU asked for a copy of a leased range, so the stock resolve ran again. When it
+  // did not (`written` false), the CPU's copy is made from the memory the lease left: a hit.
+  void WrittenBack(int range, bool written) {
     Range& r = ranges_[size_t(range)];
+    if (!written) {
+      Hit(r, failed_write_backs_);
+      return;
+    }
+    ++write_backs_;
     r.stale = false;
     r.holder = nullptr;
   }
@@ -509,136 +554,117 @@ class State {
     r.mismatches += mismatches;
   }
   void CompareSkipped() { ++compares_skipped_; }
+  void CompareIncomplete() { ++compares_incomplete_; }
   void Perturbed(int range) { ++ranges_[size_t(range)].perturbed; }
+  void Wrote(int range, bool storage) {
+    Range& r = ranges_[size_t(range)];
+    ++(storage ? r.storage_writes : r.copy_writes);
+  }
+  // Whether the range is still leased in `lease` mode (false after its first hit: then kept).
+  bool Leasable(int range) const { return !ranges_[size_t(range)].retired; }
 
-  // The tripwire's hits so far (0 for a valid `lease` run).
-  uint64_t tripwire() const { return trip_loads_ + trip_resolves_ + trip_memexports_; }
+  // The tripwire's hits so far (0 for a valid `lease` run): every access to memory a lease left
+  // as it was that the code sees, and a reload of a lease's texture from it.
+  uint64_t tripwire() const {
+    return trip_loads_ + trip_resolves_ + trip_memexports_ + trip_fetches_ + trip_mirrors_ +
+           stale_reloads_ + failed_write_backs_;
+  }
   uint64_t trip_loads() const { return trip_loads_; }
   uint64_t trip_resolves() const { return trip_resolves_; }
   uint64_t trip_memexports() const { return trip_memexports_; }
+  uint64_t trip_fetches() const { return trip_fetches_; }
+  uint64_t trip_mirrors() const { return trip_mirrors_; }
+  uint64_t failed_write_backs() const { return failed_write_backs_; }
   uint64_t guest_reloads() const { return guest_reloads_; }
   uint64_t stale_reloads() const { return stale_reloads_; }
   uint64_t drops() const { return drops_; }
   uint64_t write_backs() const { return write_backs_; }
   uint64_t poison_fills() const { return poison_fills_; }
   uint64_t compares_skipped() const { return compares_skipped_; }
+  uint64_t compares_incomplete() const { return compares_incomplete_; }
+  // A run's verdict: false when a compare's results were not all seen (its line says FAILED).
+  bool verify_failed() const { return compares_incomplete_ != 0; }
 
   // Called by the texture cache right after a texture's load is recorded (verify compares it).
   virtual void TextureLoaded(void* /*texture*/) {}
 
-  // The minute line (the counts since the last line, then remembered) and the totals line.
-  std::string MinuteLine(double seconds) { return Line(seconds, true); }
-  std::string TotalLine() {
-    Snapshot zero;
-    Snapshot now = Take();
-    return Format("in all", 0.0, now, zero);
-  }
+  // The frame the hits are counted in (for the range's retired line).
+  void set_frame(uint64_t frame) { frame_ = frame; }
 
- private:
-  struct Snapshot {
-    std::vector<std::array<uint64_t, 4 + kRefusals>> per_range;  // leases, compares, texels,
-                                                                 // mismatches, refusals...
-    uint64_t trip_loads = 0, trip_resolves = 0, trip_memexports = 0, guest_reloads = 0,
-             stale_reloads = 0, drops = 0, write_backs = 0, poison_fills = 0, compares_skipped = 0;
-  };
-  Snapshot Take() const {
-    Snapshot s;
-    for (const Range& r : ranges_) {
-      std::array<uint64_t, 4 + kRefusals> a{};
-      a[0] = r.leases;
-      a[1] = r.compares;
-      a[2] = r.texels;
-      a[3] = r.mismatches;
-      for (size_t i = 0; i < kRefusals; ++i)
-        a[4 + i] = r.refusals[i];
-      s.per_range.push_back(a);
-    }
-    s.trip_loads = trip_loads_;
-    s.trip_resolves = trip_resolves_;
-    s.trip_memexports = trip_memexports_;
-    s.guest_reloads = guest_reloads_;
-    s.stale_reloads = stale_reloads_;
-    s.drops = drops_;
-    s.write_backs = write_backs_;
-    s.poison_fills = poison_fills_;
-    s.compares_skipped = compares_skipped_;
-    return s;
-  }
-  std::string Format(const char* when, double seconds, const Snapshot& now,
-                     const Snapshot& before) const {
+  // The counts since the start.
+  std::string TotalLine() const {
     std::string text = std::string("Shadow lease (vulkan_shadow_lease ") + ModeName(mode_);
     if (perturb_ != Perturb::kNone)
       text += std::string(", perturbed ") + PerturbName(perturb_);
     if (poison_)
       text += ", poison";
-    char part[256];
+    char part[320];
     if (alternate_) {
       std::snprintf(part, sizeof(part), ", alternating every %u frames", alternate_);
       text += part;
     }
-    if (seconds > 0.0) {
-      std::snprintf(part, sizeof(part), "), %s %.1f s:", when, seconds);
-    } else {
-      std::snprintf(part, sizeof(part), "), %s:", when);
-    }
-    text += part;
-    for (size_t i = 0; i < now.per_range.size(); ++i) {
-      const auto& a = now.per_range[i];
-      const auto* b = i < before.per_range.size() ? &before.per_range[i] : nullptr;
-      auto d = [&](size_t k) { return a[k] - (b ? (*b)[k] : 0); };
-      std::snprintf(part, sizeof(part), " %08X: %llu leases", ranges_[i].base,
-                    static_cast<unsigned long long>(d(0)));
+    text += "), in all:";
+    auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    for (const Range& r : ranges_) {
+      std::snprintf(part, sizeof(part), " %08X: %llu leases", r.base, u(r.leases));
       text += part;
       if (mode_ == Mode::kVerify) {
         std::snprintf(part, sizeof(part), ", %llu compares of %llu texels, %llu differ",
-                      static_cast<unsigned long long>(d(1)), static_cast<unsigned long long>(d(2)),
-                      static_cast<unsigned long long>(d(3)));
+                      u(r.compares), u(r.texels), u(r.mismatches));
+        text += part;
+      }
+      if (r.storage_writes || r.copy_writes) {
+        std::snprintf(part, sizeof(part), " (written: storage %llu, copy %llu)",
+                      u(r.storage_writes), u(r.copy_writes));
+        text += part;
+      }
+      if (r.retired) {
+        std::snprintf(part, sizeof(part), ", NO LONGER LEASED after %llu tripwire hits (kept)",
+                      u(r.hits));
         text += part;
       }
       std::string refused;
       for (size_t k = 0; k < kRefusals; ++k) {
-        if (!d(4 + k))
+        if (!r.refusals[k])
           continue;
         std::snprintf(part, sizeof(part), "%s%s %llu", refused.empty() ? "" : ", ",
-                      RefusalName(Refusal(k)), static_cast<unsigned long long>(d(4 + k)));
+                      RefusalName(Refusal(k)), u(r.refusals[k]));
         refused += part;
       }
       text += "; stock: " + (refused.empty() ? std::string("none") : refused) + ";";
     }
-    std::snprintf(
-        part, sizeof(part),
-        " tripwire %llu (loads %llu, resolves %llu, memory exports %llu), reloads after a lease "
-        "%llu (%llu from stale memory), dropped %llu, written back %llu",
-        static_cast<unsigned long long>((now.trip_loads - before.trip_loads) +
-                                        (now.trip_resolves - before.trip_resolves) +
-                                        (now.trip_memexports - before.trip_memexports)),
-        static_cast<unsigned long long>(now.trip_loads - before.trip_loads),
-        static_cast<unsigned long long>(now.trip_resolves - before.trip_resolves),
-        static_cast<unsigned long long>(now.trip_memexports - before.trip_memexports),
-        static_cast<unsigned long long>(now.guest_reloads - before.guest_reloads),
-        static_cast<unsigned long long>(now.stale_reloads - before.stale_reloads),
-        static_cast<unsigned long long>(now.drops - before.drops),
-        static_cast<unsigned long long>(now.write_backs - before.write_backs));
+    std::snprintf(part, sizeof(part),
+                  " tripwire %llu (loads %llu, resolves %llu, memory exports %llu, fetches %llu, "
+                  "mirrors %llu, stale reloads %llu, failed write-backs %llu), reloads after a "
+                  "lease %llu (%llu from stale memory), dropped %llu, written back %llu",
+                  u(tripwire()), u(trip_loads_), u(trip_resolves_), u(trip_memexports_),
+                  u(trip_fetches_), u(trip_mirrors_), u(stale_reloads_), u(failed_write_backs_),
+                  u(guest_reloads_), u(stale_reloads_), u(drops_), u(write_backs_));
     text += part;
     if (poison_) {
-      std::snprintf(part, sizeof(part), ", poison fills %llu",
-                    static_cast<unsigned long long>(now.poison_fills - before.poison_fills));
+      std::snprintf(part, sizeof(part), ", poison fills %llu", u(poison_fills_));
       text += part;
     }
     if (mode_ == Mode::kVerify) {
-      std::snprintf(
-          part, sizeof(part), ", compares not made %llu",
-          static_cast<unsigned long long>(now.compares_skipped - before.compares_skipped));
+      std::snprintf(part, sizeof(part), ", compares not made %llu, incomplete %llu",
+                    u(compares_skipped_), u(compares_incomplete_));
       text += part;
+      if (compares_incomplete_)
+        text += ": FAILED, the results of some compares were not all seen, this run proves nothing";
     }
     return text;
   }
-  std::string Line(double seconds, bool remember) {
-    Snapshot now = Take();
-    std::string text = Format("in the last", seconds, now, line_);
-    if (remember)
-      line_ = now;
-    return text;
+
+ private:
+  // A tripwire hit over `r`: counted, and in `lease` mode the range is retired (kept from its next
+  // resolve on: the copy to guest memory runs again and makes the memory right).
+  void Hit(Range& r, uint64_t& kind) {
+    ++kind;
+    ++r.hits;
+    if (mode_ == Mode::kLease && !r.retired) {
+      r.retired = true;
+      r.retired_frame = frame_;
+    }
   }
 
   Mode mode_;
@@ -647,12 +673,13 @@ class State {
   uint32_t alternate_;
   bool alternate_stock_;
   uint64_t frames_ = 0;
+  uint64_t frame_ = 0;
   std::vector<uint32_t> bases_;
   std::vector<Range> ranges_;
-  uint64_t trip_loads_ = 0, trip_resolves_ = 0, trip_memexports_ = 0;
+  uint64_t trip_loads_ = 0, trip_resolves_ = 0, trip_memexports_ = 0, trip_fetches_ = 0;
+  uint64_t trip_mirrors_ = 0, failed_write_backs_ = 0;
   uint64_t guest_reloads_ = 0, stale_reloads_ = 0, drops_ = 0, write_backs_ = 0;
-  uint64_t poison_fills_ = 0, compares_skipped_ = 0;
-  Snapshot line_;
+  uint64_t poison_fills_ = 0, compares_skipped_ = 0, compares_incomplete_ = 0;
 };
 
 // Set by the Vulkan command processor when the switch is on, before its first draw, and cleared

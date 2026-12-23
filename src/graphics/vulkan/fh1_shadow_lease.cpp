@@ -30,19 +30,23 @@ REXCVAR_DEFINE_STRING(vulkan_shadow_lease, "off", "GPU/Vulkan",
                       "with the arithmetic of the copy and the texture load, instead of the trip "
                       "through guest memory. verify: stock, plus a GPU compare of every lease "
                       "with the loaded texture; keep: the copy to guest memory still runs; lease: "
-                      "no copy to guest memory (other readers are counted)")
+                      "no copy to guest memory (other readers are counted, and a range with one "
+                      "is kept from then on). lease is a measuring setting for now: only the car "
+                      "cascade (the default range) is known to be safe with it")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(vulkan_shadow_lease_write, "storage", "GPU/Vulkan",
-                      "FH1 shadow lease (keep, lease): how the lease writes the texture: storage "
-                      "(the default: the texture gets the storage usage and the lease pass writes "
-                      "it directly) or copy (a buffer, then a copy into the image, as texture "
-                      "loads do)")
+                      "FH1 shadow lease: how the lease writes the texture, and which write verify "
+                      "checks: storage (the texture gets the storage usage and the lease pass "
+                      "writes it directly; the default until the Intel UHD measurement picks one) "
+                      "or copy (a buffer, then a copy into the image, as texture loads do)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(vulkan_shadow_lease_ranges, "1D295000", "GPU/Vulkan",
                       "FH1 shadow lease: the guest addresses of the shadow maps it may lease (hex, "
                       "comma separated; the car cascade by default; the others are 1D6C5000, "
                       "1CE95000 and 1CA95000)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DECLARE(uint64_t, readback_resolve_wait_range);
 
 namespace rex::graphics::vulkan {
 
@@ -56,46 +60,38 @@ int64_t NowMs() {
       .count();
 }
 
-// The lease pass. The host depth as the dump reads it (an image fetch of the render target's
-// depth view, VulkanRenderTargetCache::GetDumpPipeline), converted as the dump does for kD24S8
-// (an unsigned conversion of RoundEven(depth * 16777215), put in bits 8...31), then as
-// texture_load_depth_unorm does with the 32-bit word (the copy's and the texture's byte swaps,
-// both k8in32 by the guard, cancel): >> 8, float(d + (d >> 23)) * 2^-24. pc.misc.x is the
-// depth+2 test perturbation (0 otherwise).
-constexpr char kLeaseShader[] = R"glsl(#version 450
+// The lease pass, one body for both writes. The host depth as the dump reads it (an image fetch
+// of the render target's depth view, VulkanRenderTargetCache::GetDumpPipeline), converted as the
+// dump does for kD24S8 (an unsigned conversion of RoundEven(depth * 16777215), put in bits
+// 8...31), then as texture_load_depth_unorm does with the 32-bit word: the copy swaps its bytes
+// with the copy's endian and the load swaps them back with the texture's, and the guard
+// (TextureTakesLease) requires the two to be equal, so they cancel; then >> 8,
+// float(d + (d >> 23)) * 2^-24. pc.misc.x is the depth+2 test perturbation (0 otherwise).
+// LeaseStore is the write: into a buffer (kLeaseToBuffer, vulkan_shadow_lease_write=copy, and
+// copied into the image after) or into the image itself at the texels' origin pc.misc.yz
+// (kLeaseToImage, storage).
+constexpr char kLeaseHead[] = R"glsl(#version 450
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D xe_depth;
-layout(set = 1, binding = 0) buffer LeaseTexels { uint texels[]; };
-layout(push_constant) uniform Params {
-  ivec4 rect;  // the rectangle's origin in the render target's image, its width and height
-  uvec4 misc;  // x: the depth bias of the depth+2 perturbation
-} pc;
-void main() {
-  uvec2 p = gl_GlobalInvocationID.xy;
-  if (p.x >= uint(pc.rect.z) || p.y >= uint(pc.rect.w)) {
-    return;
-  }
-  float depth = texelFetch(xe_depth, pc.rect.xy + ivec2(p), 0).x;
-  uint packed = bitfieldInsert(0u, uint(roundEven(depth * 16777215.0)) + pc.misc.x, 8, 24);
-  uint d = packed >> 8u;
-  float texel = float(d + (d >> 23u)) * uintBitsToFloat(0x33800000u);
-  texels[p.y * uint(pc.rect.z) + p.x] = floatBitsToUint(texel);
-}
-)glsl";
-
-// The same, written into the texture's image (vulkan_shadow_lease_write=storage) at the
-// rectangle's texels (pc.misc.yz).
-constexpr char kLeaseStorageShader[] = R"glsl(#version 450
-#extension GL_EXT_samplerless_texture_functions : require
-layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0) uniform texture2D xe_depth;
-layout(set = 1, binding = 0, r32f) uniform writeonly image2D xe_texture;
 layout(push_constant) uniform Params {
   ivec4 rect;  // the rectangle's origin in the render target's image, its width and height
   uvec4 misc;  // x: the depth bias of the depth+2 perturbation; y, z: the texels' origin
 } pc;
-void main() {
+)glsl";
+constexpr char kLeaseToBuffer[] =
+    R"glsl(layout(set = 1, binding = 0) buffer LeaseTexels { uint texels[]; };
+void LeaseStore(uvec2 p, float texel) {
+  texels[p.y * uint(pc.rect.z) + p.x] = floatBitsToUint(texel);
+}
+)glsl";
+constexpr char kLeaseToImage[] =
+    R"glsl(layout(set = 1, binding = 0, r32f) uniform writeonly image2D xe_texture;
+void LeaseStore(uvec2 p, float texel) {
+  imageStore(xe_texture, ivec2(pc.misc.yz + p), vec4(texel, 0.0, 0.0, 0.0));
+}
+)glsl";
+constexpr char kLeaseBody[] = R"glsl(void main() {
   uvec2 p = gl_GlobalInvocationID.xy;
   if (p.x >= uint(pc.rect.z) || p.y >= uint(pc.rect.w)) {
     return;
@@ -104,24 +100,37 @@ void main() {
   uint packed = bitfieldInsert(0u, uint(roundEven(depth * 16777215.0)) + pc.misc.x, 8, 24);
   uint d = packed >> 8u;
   float texel = float(d + (d >> 23u)) * uintBitsToFloat(0x33800000u);
-  imageStore(xe_texture, ivec2(pc.misc.yz + p), vec4(texel, 0.0, 0.0, 0.0));
+  LeaseStore(p, texel);
 }
 )glsl";
 
 // verify: the loaded texture against the lease, 32 bits each. stats (16 words a slot): [0] texels
 // that differ, [1] workgroups that ran, [4 + 3k...] the first 4 differences: (y << 16 | x) in the
-// rectangle, the lease's bits, the loaded texture's bits.
-constexpr char kCompareShader[] = R"glsl(#version 450
+// rectangle, the lease's bits, the loaded texture's bits. LeaseRead reads the lease: the copy
+// write's buffer (kCompareFromBuffer) or the storage write's scratch image at the same texels as
+// the texture (kCompareFromImage).
+constexpr char kCompareHead[] = R"glsl(#version 450
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2DArray xe_texture;
-layout(set = 0, binding = 1) readonly buffer LeaseTexels { uint texels[]; };
 layout(set = 0, binding = 2) buffer Stats { uint stats[]; };
 layout(push_constant) uniform Params {
   ivec4 rect;  // the rectangle in the texture: origin, width, height
   uvec4 misc;  // x: the slot's first word
 } pc;
-void main() {
+)glsl";
+constexpr char kCompareFromBuffer[] =
+    R"glsl(layout(set = 0, binding = 1) readonly buffer LeaseTexels { uint texels[]; };
+uint LeaseRead(uvec2 p) {
+  return texels[p.y * uint(pc.rect.z) + p.x];
+}
+)glsl";
+constexpr char kCompareFromImage[] = R"glsl(layout(set = 0, binding = 1) uniform texture2D xe_lease;
+uint LeaseRead(uvec2 p) {
+  return floatBitsToUint(texelFetch(xe_lease, pc.rect.xy + ivec2(p), 0).x);
+}
+)glsl";
+constexpr char kCompareBody[] = R"glsl(void main() {
   uvec2 p = gl_GlobalInvocationID.xy;
   uint base = pc.misc.x;
   if (gl_LocalInvocationIndex == 0u) {
@@ -131,7 +140,7 @@ void main() {
     return;
   }
   uint stock = floatBitsToUint(texelFetch(xe_texture, ivec3(pc.rect.xy + ivec2(p), 0), 0).x);
-  uint mine = texels[p.y * uint(pc.rect.z) + p.x];
+  uint mine = LeaseRead(p);
   if (stock != mine) {
     uint n = atomicAdd(stats[base], 1u);
     if (n < 4u) {
@@ -196,13 +205,29 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   }
   const bool poison = fh1_test_aids::ParseOn(std::getenv("FORZA_TEST_SHADOW_LEASE_POISON")) &&
                       mode == sl::Mode::kLease;
-  uint32_t alternate = 0, evict = 0;
-  if (const char* a = std::getenv("FORZA_TEST_SHADOW_LEASE_ALTERNATE"); a && *a) {
-    alternate = uint32_t(std::strtoul(a, nullptr, 10));
-  }
-  if (const char* e = std::getenv("FORZA_TEST_SHADOW_LEASE_EVICT"); e && *e) {
-    evict = uint32_t(std::strtoul(e, nullptr, 10));
-  }
+  // A plain positive number (frames), else 0 with a warning.
+  auto frames_of = [](const char* name) -> uint32_t {
+    const char* value = std::getenv(name);
+    if (!value || !*value)
+      return 0;
+    uint64_t n = 0;
+    bool ok = true;
+    for (const char* c = value; *c; ++c) {
+      if (*c < '0' || *c > '9' || n > 100000000) {
+        ok = false;
+        break;
+      }
+      n = n * 10 + uint64_t(*c - '0');
+    }
+    if (!ok || !n || n > 100000000) {
+      REXGPU_WARN("{}={}: not a plain positive number of frames; it stays off", name, value);
+      return 0;
+    }
+    return uint32_t(n);
+  };
+  const uint32_t alternate = frames_of("FORZA_TEST_SHADOW_LEASE_ALTERNATE");
+  const uint32_t evict = frames_of("FORZA_TEST_SHADOW_LEASE_EVICT");
+  const uint32_t trip = mode == sl::Mode::kLease ? frames_of("FORZA_TEST_SHADOW_LEASE_TRIP") : 0;
   const std::string write = REXCVAR_GET(vulkan_shadow_lease_write);
   if (write != "copy" && write != "storage") {
     REXGPU_WARN("vulkan_shadow_lease_write={}: not copy or storage; storage", write);
@@ -210,14 +235,16 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   auto* lease =
       new Fh1ShadowLease(command_processor, mode, ranges, perturb, poison, alternate, evict);
   lease->storage_ = write != "copy" && mode != sl::Mode::kVerify;
+  lease->verify_storage_ = write != "copy" && mode == sl::Mode::kVerify;
+  lease->trip_frame_ = trip;
   lease->bias_ = perturb == sl::Perturb::kDepthPlus2 && mode != sl::Mode::kVerify ? 2 : 0;
   std::string list;
   for (uint32_t base : ranges)
     list += fmt::format("{}{:08X}", list.empty() ? "" : ", ", base);
   REXGPU_WARN(
       "Shadow lease on (vulkan_shadow_lease={}, write {}): the sun shadow map resolves to {} are "
-      "written into their k_24_8 textures from the host depth{}{}{}{}{}",
-      sl::ModeName(mode), lease->storage_ ? "storage" : "copy", list,
+      "written into their k_24_8 textures from the host depth{}{}{}{}{}{}",
+      sl::ModeName(mode), write != "copy" ? "storage" : "copy", list,
       mode == sl::Mode::kVerify ? ", and compared with the stock load"
       : mode == sl::Mode::kKeep ? " (the copy to guest memory still runs)"
                                 : " without the copy to guest memory",
@@ -234,7 +261,12 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
       evict ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_EVICT={} (the first range's texture "
                           "evicted every {} frames)",
                           evict, evict)
-            : std::string());
+            : std::string(),
+      (trip ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_TRIP={} (the first lease "
+                          "from that frame on is followed by a reload of its "
+                          "texture from the memory it left: a tripwire hit)",
+                          trip)
+            : std::string()));
   sl::active = lease;
   return lease;
 }
@@ -248,6 +280,8 @@ Fh1ShadowLease::Fh1ShadowLease(VulkanCommandProcessor& command_processor, Mode m
   buffers_.resize(ranges.size());
   pending_.resize(ranges.size());
   first_logged_.resize(ranges.size());
+  retired_logged_.resize(ranges.size());
+  images_.resize(ranges.size());
   line_ms_ = NowMs();
 }
 
@@ -269,6 +303,15 @@ Fh1ShadowLease::~Fh1ShadowLease() {
     f.vkDestroyDescriptorPool(d, compare_pool_, nullptr);
   if (compare_set_layout_)
     f.vkDestroyDescriptorSetLayout(d, compare_set_layout_, nullptr);
+  retired_images_.insert(retired_images_.end(), images_.begin(), images_.end());
+  for (const Image& i : retired_images_) {
+    if (i.view)
+      f.vkDestroyImageView(d, i.view, nullptr);
+    if (i.image)
+      f.vkDestroyImage(d, i.image, nullptr);
+    if (i.memory)
+      f.vkFreeMemory(d, i.memory, nullptr);
+  }
   retired_.insert(retired_.end(), buffers_.begin(), buffers_.end());
   retired_.push_back(stats_);
   for (const Buffer& b : retired_) {
@@ -311,12 +354,14 @@ bool Fh1ShadowLease::Pipelines(VulkanRenderTargetCache& render_target_cache) {
     REXGPU_ERROR("Shadow lease: pipeline layouts");
     return false;
   }
-  // The compare: one set per slot (the texture, the lease, the stats).
+  // The compare: one set per slot (the texture, the lease: the buffer, or with the storage write
+  // the scratch image, sampled; the stats).
   VkDescriptorSetLayoutBinding bindings[3] = {};
   for (uint32_t i = 0; i < 3; ++i) {
     bindings[i].binding = i;
-    bindings[i].descriptorType =
-        i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    bindings[i].descriptorType = (i == 2 || (i == 1 && !verify_storage_))
+                                     ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                                     : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     bindings[i].descriptorCount = 1;
     bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   }
@@ -329,7 +374,7 @@ bool Fh1ShadowLease::Pipelines(VulkanRenderTargetCache& render_target_cache) {
     return false;
   }
   if (mode() == Mode::kVerify) {
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSlots},
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * kSlots},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kSlots}};
     VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool_info.maxSets = kSlots;
@@ -380,11 +425,16 @@ bool Fh1ShadowLease::Pipelines(VulkanRenderTargetCache& render_target_cache) {
                                                    spirv.size() * sizeof(uint32_t));
     return *out != VK_NULL_HANDLE;
   };
-  if (!make_pipeline("lease", kLeaseShader, lease_layout_, &lease_pipeline_) ||
-      !make_pipeline("compare", kCompareShader, compare_layout_, &compare_pipeline_) ||
+  const std::string lease_buffer = std::string(kLeaseHead) + kLeaseToBuffer + kLeaseBody;
+  const std::string lease_image = std::string(kLeaseHead) + kLeaseToImage + kLeaseBody;
+  const std::string compare = std::string(kCompareHead) +
+                              (verify_storage_ ? kCompareFromImage : kCompareFromBuffer) +
+                              kCompareBody;
+  if (!make_pipeline("lease", lease_buffer.c_str(), lease_layout_, &lease_pipeline_) ||
+      !make_pipeline("compare", compare.c_str(), compare_layout_, &compare_pipeline_) ||
       !make_pipeline("poison", kPoisonShader, poison_layout_, &poison_pipeline_) ||
-      (storage_ &&
-       !make_pipeline("lease storage", kLeaseStorageShader, storage_layout_, &storage_pipeline_))) {
+      ((storage_ || verify_storage_) &&
+       !make_pipeline("lease storage", lease_image.c_str(), storage_layout_, &storage_pipeline_))) {
     if (lease_pipeline_) {
       f.vkDestroyPipeline(d, lease_pipeline_, nullptr);
       lease_pipeline_ = VK_NULL_HANDLE;
@@ -569,15 +619,124 @@ bool Fh1ShadowLease::WriteTextures(VulkanRenderTargetCache& render_target_cache,
                                    const std::vector<VulkanTextureCache::Texture*>& textures) {
   bool buffer_written = false;
   for (VulkanTextureCache::Texture* texture : textures) {
-    if (storage_ && WriteLeaseStorage(render_target_cache, texture_cache, *texture))
+    if (storage_ && WriteLeaseStorage(render_target_cache, texture_cache, *texture)) {
+      Wrote(plan_.range, true);
+      last_write_ = "storage";
       continue;
+    }
     if (!buffer_written) {
       if (!WriteLease(render_target_cache, bias_))
         return false;
       buffer_written = true;
     }
     CopyToTexture(texture_cache, *texture);
+    Wrote(plan_.range, false);
+    // The default storage write falls back to the copy for a texture without its view: a
+    // direct-upload texture (NVIDIA), or one made without the storage usage.
+    auto& vt = static_cast<VulkanTextureCache::VulkanTexture&>(*texture);
+    last_write_ = !storage_           ? "copy"
+                  : vt.storage_view() ? "copy (a direct-upload texture: no lease view)"
+                                      : "copy (the texture has no storage usage)";
   }
+  return true;
+}
+
+bool Fh1ShadowLease::ScratchImage(int range, uint32_t width, uint32_t height) {
+  Image& i = images_[size_t(range)];
+  if (i.image && i.width >= width && i.height >= height)
+    return true;
+  if (i.image)
+    retired_images_.push_back(i);  // may be in flight: freed at exit
+  i = {};
+  const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+  VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  info.imageType = VK_IMAGE_TYPE_2D;
+  info.format = VK_FORMAT_R32_SFLOAT;
+  info.extent = {width, height, 1};
+  info.mipLevels = 1;
+  info.arrayLayers = 1;
+  info.samples = VK_SAMPLE_COUNT_1_BIT;
+  info.tiling = VK_IMAGE_TILING_OPTIMAL;
+  // As a leased texture: sampled, with the storage usage the storage write adds.
+  info.usage =
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+  info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if (!ui::vulkan::util::CreateDedicatedAllocationImage(
+          device, info, ui::vulkan::util::MemoryPurpose::kDeviceLocal, i.image, i.memory)) {
+    REXGPU_ERROR("Shadow lease: a {}x{} scratch image", width, height);
+    i = {};
+    return false;
+  }
+  VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  view_info.image = i.image;
+  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_info.format = VK_FORMAT_R32_SFLOAT;
+  view_info.subresourceRange = ui::vulkan::util::InitializeSubresourceRange();
+  if (device->functions().vkCreateImageView(device->device(), &view_info, nullptr, &i.view) !=
+      VK_SUCCESS) {
+    retired_images_.push_back(i);
+    i = {};
+    return false;
+  }
+  i.width = width;
+  i.height = height;
+  return true;
+}
+
+bool Fh1ShadowLease::WriteScratchStorage(VulkanRenderTargetCache& render_target_cache,
+                                         uint32_t bias) {
+  const Plan& p = plan_;
+  const uint32_t w = p.facts.width, h = p.facts.height;
+  if (!Pipelines(render_target_cache) || !storage_pipeline_ ||
+      !ScratchImage(p.range, std::max(p.facts.dest_pitch, p.facts.x + w),
+                    std::max(p.facts.dest_height, p.facts.y + h))) {
+    return false;
+  }
+  Image& i = images_[size_t(p.range)];
+  VkDescriptorSet out = command_processor_.AllocateSingleTransientDescriptor(
+      VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageImageCompute);
+  if (out == VK_NULL_HANDLE)
+    return false;
+  const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+  VkDescriptorImageInfo image_info{VK_NULL_HANDLE, i.view, VK_IMAGE_LAYOUT_GENERAL};
+  VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  write.dstSet = out;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  write.pImageInfo = &image_info;
+  device->functions().vkUpdateDescriptorSets(device->device(), 1, &write, 0, nullptr);
+  auto& rt = *static_cast<VulkanRenderTargetCache::VulkanRenderTarget*>(p.render_target);
+  command_processor_.PushImageMemoryBarrier(
+      rt.image(),
+      ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_DEPTH_BIT |
+                                                   VK_IMAGE_ASPECT_STENCIL_BIT),
+      rt.current_stage_mask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, rt.current_access_mask(),
+      VK_ACCESS_SHADER_READ_BIT, rt.current_layout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  rt.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  // As WriteLeaseStorage takes a texture: from its last use (the compare's read) into the general
+  // layout for the compute write.
+  command_processor_.PushImageMemoryBarrier(
+      i.image, ui::vulkan::util::InitializeSubresourceRange(),
+      i.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                            : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      i.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+      VK_ACCESS_SHADER_WRITE_BIT, i.layout, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
+      VK_QUEUE_FAMILY_IGNORED, false);
+  i.layout = VK_IMAGE_LAYOUT_GENERAL;
+  DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
+  command_processor_.BindExternalComputePipeline(storage_pipeline_);
+  const VkDescriptorSet sets[2] = {rt.GetDescriptorSetTransferSource(), out};
+  commands.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, storage_layout_, 0, 2, sets, 0,
+                                   nullptr);
+  PushConstants constants{{int32_t(p.source_x), int32_t(p.source_y), int32_t(w), int32_t(h)},
+                          {bias, p.facts.x, p.facts.y, 0}};
+  commands.CmdVkPushConstants(storage_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
+                              &constants);
+  command_processor_.SubmitBarriers(true);
+  commands.CmdVkDispatch((w + 7) / 8, (h + 7) / 8, 1);
   return true;
 }
 
@@ -636,7 +795,8 @@ sl::TextureFacts Fh1ShadowLease::Facts(VulkanTextureCache& texture_cache,
   return t;
 }
 
-void Fh1ShadowLease::LogFirstLease(int range, VulkanRenderTargetCache& render_target_cache) {
+void Fh1ShadowLease::LogFirstLease(int range, VulkanRenderTargetCache& render_target_cache,
+                                   const char* write) {
   if (first_logged_[size_t(range)])
     return;
   first_logged_[size_t(range)] = true;
@@ -644,11 +804,12 @@ void Fh1ShadowLease::LogFirstLease(int range, VulkanRenderTargetCache& render_ta
   const auto key = p.render_target->key();
   const VkFormat format = render_target_cache.GetDepthVulkanFormat(key.GetDepthFormat());
   REXGPU_WARN(
-      "Shadow lease ({}): the first lease of {:08X} in frame {}: texels ({}, {}) {}x{} from the "
-      "host depth at ({}, {}) of the 1x render target at tile {} (pitch {} tiles), host format {}",
-      sl::ModeName(p.mode), bases()[size_t(range)], command_processor_.GetCurrentFrame(), p.facts.x,
-      p.facts.y, p.facts.width, p.facts.height, p.source_x, p.source_y, uint32_t(key.base_tiles),
-      uint32_t(key.pitch_tiles_at_32bpp),
+      "Shadow lease ({}, write {}): the first lease of {:08X} in frame {}: texels ({}, {}) {}x{} "
+      "from the host depth at ({}, {}) of the 1x render target at tile {} (pitch {} tiles), host "
+      "format {}",
+      sl::ModeName(p.mode), write, bases()[size_t(range)], command_processor_.GetCurrentFrame(),
+      p.facts.x, p.facts.y, p.facts.width, p.facts.height, p.source_x, p.source_y,
+      uint32_t(key.base_tiles), uint32_t(key.pitch_tiles_at_32bpp),
       format == VK_FORMAT_D24_UNORM_S8_UINT    ? "D24_UNORM_S8_UINT"
       : format == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32_SFLOAT_S8_UINT"
                                                : "other");
@@ -689,7 +850,14 @@ void Fh1ShadowLease::TextureLoaded(void* texture_pointer) {
   const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
   const Buffer& buffer = buffers_[size_t(range)];
   const auto& f = pending.facts;
+  Image& scratch = images_[size_t(range)];
+  if (verify_storage_ && !scratch.view) {
+    CompareSkipped();
+    return;
+  }
   VkDescriptorImageInfo image_info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkDescriptorImageInfo scratch_info{VK_NULL_HANDLE, scratch.view,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   VkDescriptorBufferInfo lease_info{buffer.buffer, 0, VkDeviceSize(f.width) * f.height * 4};
   VkDescriptorBufferInfo stats_info{stats_.buffer, 0, VK_WHOLE_SIZE};
   VkWriteDescriptorSet writes[3] = {};
@@ -698,11 +866,16 @@ void Fh1ShadowLease::TextureLoaded(void* texture_pointer) {
     writes[i].dstSet = slot->set;
     writes[i].dstBinding = i;
     writes[i].descriptorCount = 1;
-    writes[i].descriptorType =
-        i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[i].descriptorType = (i == 2 || (i == 1 && !verify_storage_))
+                                   ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                                   : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
   }
   writes[0].pImageInfo = &image_info;
-  writes[1].pBufferInfo = &lease_info;
+  if (verify_storage_) {
+    writes[1].pImageInfo = &scratch_info;
+  } else {
+    writes[1].pBufferInfo = &lease_info;
+  }
   writes[2].pBufferInfo = &stats_info;
   device->functions().vkUpdateDescriptorSets(device->device(), 3, writes, 0, nullptr);
   DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
@@ -719,9 +892,21 @@ void Fh1ShadowLease::TextureLoaded(void* texture_pointer) {
       vt.image(), ui::vulkan::util::InitializeSubresourceRange(), src_stage,
       dst_stage | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, src_access, dst_access, old_layout,
       new_layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
-  command_processor_.PushBufferMemoryBarrier(
-      buffer.buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+  if (verify_storage_) {
+    // The storage write's image into the sampled layout, as the guest's shaders get a texture.
+    command_processor_.PushImageMemoryBarrier(
+        scratch.image, ui::vulkan::util::InitializeSubresourceRange(),
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, scratch.layout,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        false);
+    scratch.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  } else {
+    command_processor_.PushBufferMemoryBarrier(
+        buffer.buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT);
+  }
   command_processor_.BindExternalComputePipeline(compare_pipeline_);
   commands.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, compare_layout_, 0, 1,
                                    &slot->set, 0, nullptr);
@@ -731,6 +916,12 @@ void Fh1ShadowLease::TextureLoaded(void* texture_pointer) {
                               &constants);
   command_processor_.SubmitBarriers(true);
   commands.CmdVkDispatch((f.width + 7) / 8, (f.height + 7) / 8, 1);
+  // The counts visible to the host once the submission's fence is signalled.
+  command_processor_.PushBufferMemoryBarrier(
+      stats_.buffer, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+  command_processor_.SubmitBarriers(true);
   slot->busy = true;
   slot->submission = command_processor_.GetCurrentSubmission();
   slot->range = range;
@@ -759,8 +950,14 @@ void Fh1ShadowLease::FrameEnd() {
           continue;
         uint32_t* st = stats_mapped_ + i * kSlotWords;
         const uint64_t groups = uint64_t((s.width + 7) / 8) * ((s.height + 7) / 8);
-        if (st[1] != groups)
+        if (st[1] != groups) {
           ++incomplete_;
+          CompareIncomplete();
+          REXGPU_WARN(
+              "Shadow lease (verify): FAILED: a compare of {:08X} ran {} of its {} groups (its "
+              "results were not all seen)",
+              bases()[size_t(s.range)], st[1], groups);
+        }
         Compared(s.range, uint64_t(s.width) * s.height, st[0]);
         if (st[0] && mismatch_lines_ < 20) {
           ++mismatch_lines_;
@@ -780,15 +977,30 @@ void Fh1ShadowLease::FrameEnd() {
       device->functions().vkFlushMappedMemoryRanges(device->device(), 1, &range);
     }
   }
+  set_frame(command_processor_.GetCurrentFrame());
+  // A range retired by a hit: from its next resolve on it is kept (the copy runs again).
+  for (size_t i = 0; i < ranges().size(); ++i) {
+    const Range& r = ranges()[i];
+    if (r.retired && !retired_logged_[i]) {
+      retired_logged_[i] = true;
+      REXGPU_WARN(
+          "Shadow lease: {:08X} is no longer leased: a tripwire hit in frame {} ({} so far); it "
+          "is kept from its next resolve on (the copy to guest memory runs again), for the rest "
+          "of the session",
+          r.base, r.retired_frame, r.hits);
+    }
+  }
   // A tripwire hit or a reload after a lease is logged when it happens (the first 10 of each):
   // it makes a `lease` run invalid.
   if ((tripwire() != logged_tripwire_ || guest_reloads() != logged_reloads_) && trip_lines_ < 10) {
     ++trip_lines_;
     REXGPU_WARN(
-        "Shadow lease: TRIPWIRE in frame {}: {} hits (loads {}, resolves {}, memory exports {}), "
-        "{} reloads after a lease ({} from stale memory) so far",
+        "Shadow lease: TRIPWIRE in frame {}: {} hits (loads {}, resolves {}, memory exports {}, "
+        "fetches {}, mirrors {}, stale reloads {}, failed write-backs {}), {} reloads after a "
+        "lease so far",
         command_processor_.GetCurrentFrame(), tripwire(), trip_loads(), trip_resolves(),
-        trip_memexports(), guest_reloads(), stale_reloads());
+        trip_memexports(), trip_fetches(), trip_mirrors(), stale_reloads(), failed_write_backs(),
+        guest_reloads());
   }
   logged_tripwire_ = tripwire();
   logged_reloads_ = guest_reloads();
@@ -810,14 +1022,14 @@ void Fh1ShadowLease::FrameEnd() {
   // closes, so a line at shutdown is not always written).
   const int64_t now = NowMs();
   if (now - line_ms_ >= 30000) {
-    std::string text = TotalLine();
-    if (incomplete_)
-      text += fmt::format(", INCOMPLETE compares {}", incomplete_);
-    REXGPU_WARN("{} (frame {})", text, command_processor_.GetCurrentFrame());
+    REXGPU_WARN("{} (frame {})", TotalLine(), command_processor_.GetCurrentFrame());
     line_ms_ = now;
   }
 }
 
+// Called from the device-lost report (only where its reporter is registered: breadcrumbs or the
+// fault extension), on the thread that reports the loss, right before the game stops: the leases
+// are dropped, but in practice this is the run's last line.
 void Fh1ShadowLease::DeviceLost() {
   DropAll();
   REXGPU_WARN("Shadow lease: the device was lost, the leases are dropped; {}", TotalLine());
@@ -855,11 +1067,12 @@ bool VulkanRenderTargetCache::Fh1ShadowLeaseWriteBack(const memory::Memory& memo
     return false;
   fh1_lease_taken_ = -1;
   fh1_lease_bypass_ = range;
-  uint32_t address, length;
-  Resolve(memory, shared_memory, texture_cache, address, length);
+  uint32_t address = 0, length = 0;
+  const bool written =
+      Resolve(memory, shared_memory, texture_cache, address, length) && length != 0;
   fh1_lease_bypass_ = -1;
-  static_cast<Fh1ShadowLease*>(sl::active)->WrittenBack(range);
-  return true;
+  static_cast<Fh1ShadowLease*>(sl::active)->WrittenBack(range, written);
+  return written;
 }
 
 bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
@@ -877,11 +1090,15 @@ bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
     plan.stock = true;
     return false;
   }
-  const sl::Mode mode = effective_mode();
+  sl::Mode mode = effective_mode();
   const uint32_t dest_base = rtc.register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
   const int range = sl::RangeOf(dest_base, lease.bases());
   if (range < 0)
     return false;
+  set_frame(command_processor_.GetCurrentFrame());
+  // A range with a tripwire hit is no longer leased: kept (exact for any reader).
+  if (mode == sl::Mode::kLease && !Leasable(range))
+    mode = sl::Mode::kKeep;
   plan.range = range;
   plan.mode = mode;
   plan.stock = true;
@@ -923,7 +1140,13 @@ bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
   f.texture_packs = texture_cache.Fh1TexturePacksMayReplace();
   f.vr_second_eye = shared_memory.fh1_keep_uploaded();
   f.resolve_into_textures = texture_cache.resolves_into_textures();
-  f.readback_every_resolve = lease.readback_fast_;
+  // Every resolve copied back for the CPU (readback fast or full), or the wait range over it
+  // (which makes its copy a full one): the lease would only add work.
+  const uint64_t wait = REXCVAR_GET(readback_resolve_wait_range);
+  f.readback_every_resolve =
+      lease.readback_fast_ ||
+      sl::Overlaps(resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
+                   uint32_t(wait >> 32), uint32_t(wait));
   sl::Refusal refusal = sl::JudgeResolve(f);
   // The copy's own placement of the rectangle in the destination must be the one read above.
   if (refusal == sl::Refusal::kCount) {
@@ -1024,7 +1247,18 @@ bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
   if (lease.poison())
     lease.Poison(shared_memory, start, length);
   lease.Leased(range, leasable.front(), start, length, true);
-  lease.LogFirstLease(range, rtc);
+  lease.LogFirstLease(range, rtc, last_write_);
+  // FORZA_TEST_SHADOW_LEASE_TRIP (test only): the texture just written made out of date again, as
+  // a CPU write into the range would, so the mask loads it from the memory the lease left: a
+  // stale reload, a tripwire hit, and the range retired.
+  if (trip_frame_ && !trip_done_ && command_processor_.GetCurrentFrame() >= trip_frame_) {
+    trip_done_ = true;
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_LEASE_TRIP: {:08X}'s texture made out of date after its lease in "
+        "frame {}",
+        bases()[size_t(range)], command_processor_.GetCurrentFrame());
+    texture_cache.MarkRangeAsResolved(start, length);
+  }
   written_address_out = start;
   written_length_out = length;
   rtc.fh1_lease_taken_ = range;
@@ -1045,8 +1279,14 @@ void Fh1ShadowLease::After(VulkanRenderTargetCache& rtc, VulkanTextureCache& tex
     return;
   }
   lease.StockWrote(plan.range, start, length);
-  if (plan.stock)
+  if (plan.stock) {
+    // verify: the texture now loads from this stock write, not from the last lease.
+    if (lease.pending_[size_t(plan.range)].valid) {
+      lease.pending_[size_t(plan.range)].valid = false;
+      lease.CompareSkipped();
+    }
     return;
+  }
   DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
   Fh1GpuZoneScope gpu_zone(commands, Fh1GpuProfile::kLease);
   if (plan.mode == sl::Mode::kVerify) {
@@ -1057,22 +1297,26 @@ void Fh1ShadowLease::After(VulkanRenderTargetCache& rtc, VulkanTextureCache& tex
       bias = 2;
       lease.Perturbed(plan.range);
     } else if (lease.perturb() == sl::Perturb::kStale && (r.leases & 1) &&
-               lease.buffers_[size_t(plan.range)].size >=
-                   VkDeviceSize(plan.facts.width) * plan.facts.height * 4) {
+               (verify_storage_ ? images_[size_t(plan.range)].image != VK_NULL_HANDLE
+                                : lease.buffers_[size_t(plan.range)].size >=
+                                      VkDeviceSize(plan.facts.width) * plan.facts.height * 4)) {
       write = false;  // the compare sees the previous lease's texels
       lease.Perturbed(plan.range);
     }
-    if (write && !lease.WriteLease(rtc, bias)) {
+    if (write &&
+        !(verify_storage_ ? WriteScratchStorage(rtc, bias) : lease.WriteLease(rtc, bias))) {
       lease.Refuse(plan.range, sl::Refusal::kGpu);
       return;
     }
+    if (write)
+      Wrote(plan.range, verify_storage_);
     ++r.leases;
     // A lease not compared yet (two resolves of a range before its texture's load: the atlas's
     // quadrants) is counted as a compare not made; the later one is compared.
     if (lease.pending_[size_t(plan.range)].valid)
       lease.CompareSkipped();
     lease.pending_[size_t(plan.range)] = {true, plan.facts};
-    lease.LogFirstLease(plan.range, rtc);
+    lease.LogFirstLease(plan.range, rtc, verify_storage_ ? "storage" : "copy");
     return;
   }
   // keep: the textures the copy made out of date that the lease can write.
@@ -1094,7 +1338,7 @@ void Fh1ShadowLease::After(VulkanRenderTargetCache& rtc, VulkanTextureCache& tex
     return;
   }
   lease.Leased(plan.range, leasable.front(), start, length, false);
-  lease.LogFirstLease(plan.range, rtc);
+  lease.LogFirstLease(plan.range, rtc, last_write_);
 }
 
 }  // namespace rex::graphics::vulkan
