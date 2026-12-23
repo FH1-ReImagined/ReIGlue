@@ -240,6 +240,18 @@ struct Counts {
     }
     return n;
   }
+  // The minute line is written when it says something: a view drawn on its owner, or a stock
+  // reason other than the host's settings and stencil writes (those two hold for whole sessions:
+  // the host's is logged once by itself, stencil is the scene's own clears).
+  bool WorthAMinuteLine() const {
+    for (size_t i = 0; i < size_t(Verdict::kCount); ++i) {
+      if (verdicts[i] && i != size_t(Verdict::kNotView) && i != size_t(Verdict::kHost) &&
+          i != size_t(Verdict::kStencil)) {
+        return true;
+      }
+    }
+    return false;
+  }
 };
 
 }  // namespace rex::graphics::fh1_clear_view

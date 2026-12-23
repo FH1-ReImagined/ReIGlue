@@ -332,7 +332,9 @@ REXCVAR_DEFINE_BOOL(
     "render target at twice its coordinates, where that is exact (axis-aligned "
     "rectangles on the half grid, one depth, depth only, a pass-through vertex "
     "shader), instead of a 4x render target of its own: saves an EDRAM transfer "
-    "each way per clear (the sun shadow map's). Off: the 4x view is drawn as before")
+    "each way per clear (the sun shadow map's). Only at draw resolution scale 1 on host render "
+    "targets, without the upscalers' separate scene and HUD or VR; elsewhere, and off, the 4x "
+    "view is drawn as before")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
@@ -7245,23 +7247,40 @@ static_assert(fh1_clear_view::kDepthFormatD24S8 ==
 // FH1 (1510): the host states the clear view's redirect is checked for. Everything else (VR
 // stereo or its layers, a render scale or the fractional raster, the scene/HUD split's caches, the
 // scene surface's routing, pixel shader interlock, an open occlusion query, the native viewport,
-// custom sample positions) keeps the stock 4x view.
+// custom sample positions) keeps the stock 4x view. The settings that hold for a whole session
+// are named once in the log (1590).
 bool VulkanCommandProcessor::Fh1ClearViewHostAllows(const RegisterFile& regs) {
-  if (render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets ||
-      render_target_cache_->draw_resolution_scale_x() != 1 ||
-      render_target_cache_->draw_resolution_scale_y() != 1 ||
-      render_target_cache_->UsesFractionalRaster() || fh1_other_render_targets_ ||
-      active_occlusion_query_.valid || !GetVulkanDevice()->properties().standardSampleLocations) {
+  std::string setting;
+  if (render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
+    setting = "the fsi render target path";
+  } else if (render_target_cache_->draw_resolution_scale_x() != 1 ||
+             render_target_cache_->draw_resolution_scale_y() != 1) {
+    const uint32_t x = render_target_cache_->draw_resolution_scale_x();
+    const uint32_t y = render_target_cache_->draw_resolution_scale_y();
+    setting = x == y ? fmt::format("draw resolution scale {}", x)
+                     : fmt::format("draw resolution scale {}x{}", x, y);
+  } else if (render_target_cache_->UsesFractionalRaster() || fh1_other_render_targets_) {
+    setting = "the upscaler's or anti-aliasing's separate scene and HUD";
+  } else if (!GetVulkanDevice()->properties().standardSampleLocations) {
+    setting = "non-standard sample locations";
+  } else if (Fh1VrLayersWanted() || Fh1StereoWanted()) {
+    setting = "VR";
+  }
+  if (!setting.empty()) {
+    if (!fh1_clear_view_host_logged_) {
+      fh1_clear_view_host_logged_ = true;
+      REXGPU_INFO("Clear views on their 1x owner: not used with {}", setting);
+    }
+    return false;
+  }
+  if (active_occlusion_query_.valid) {
     return false;
   }
   if (const Fh1SceneSurface* scene = render_target_cache_->fh1_scene_surface();
       scene && scene->routed()) {
     return false;
   }
-  if (Fh1NativeEnabled() && Fh1ScreenViewport(regs)) {
-    return false;
-  }
-  return !Fh1VrLayersWanted() && !Fh1StereoWanted();
+  return !(Fh1NativeEnabled() && Fh1ScreenViewport(regs));
 }
 
 fh1_clear_view::Verdict VulkanCommandProcessor::Fh1ClearViewVerdict(
@@ -7769,7 +7788,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   } fh1_clear_view_scope;
   fh1_clear_view::Verdict fh1_clear_view_verdict = fh1_clear_view::Verdict::kNotView;
-  // Switched off (the default), the draw is main's: nothing is read or counted.
+  // Switched off, the draw is main's: nothing is read or counted.
   if (is_rasterization_done && REXCVAR_GET(vulkan_clear_view_on_owner)) {
     fh1_clear_view_verdict =
         Fh1ClearViewVerdict(regs, *vertex_shader, pixel_shader != nullptr, normalized_color_mask,
@@ -11272,7 +11291,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
             fh1_raster_readbacks_logged_ = fh1_raster_readbacks_;
           }
           // FH1 (1510): the minute's clear views and where each was drawn.
-          if (const uint64_t clear_views = fh1_clear_view_counts_.candidates()) {
+          if (const uint64_t clear_views = fh1_clear_view_counts_.candidates();
+              clear_views && fh1_clear_view_counts_.WorthAMinuteLine()) {
             std::string stock;
             for (size_t v = 0; v < size_t(fh1_clear_view::Verdict::kCount); ++v) {
               const uint64_t n = fh1_clear_view_counts_.verdicts[v];

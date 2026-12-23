@@ -6,6 +6,7 @@
 #include <rex/graphics/fh1_clear_view.h>
 
 #include <cmath>
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -228,6 +229,22 @@ void Doubling() {
   c.verdicts[size_t(cv::Verdict::kNotView)] = 100;
   c.verdicts[size_t(cv::Verdict::kStencil)] = 2;
   CHECK(c.candidates() == 7);
+  // The minute line: written for a view on its owner or a reason worth seeing, not for the host's
+  // settings or stencil alone (1590).
+  CHECK(c.WorthAMinuteLine());
+  cv::Counts host_only;
+  host_only.verdicts[size_t(cv::Verdict::kHost)] = 40;
+  host_only.verdicts[size_t(cv::Verdict::kStencil)] = 60;
+  host_only.verdicts[size_t(cv::Verdict::kNotView)] = 1000;
+  CHECK(host_only.candidates() == 100 && !host_only.WorthAMinuteLine());
+  CHECK(!cv::Counts().WorthAMinuteLine());
+  for (cv::Verdict v :
+       {cv::Verdict::kOnOwner, cv::Verdict::kColor, cv::Verdict::kState, cv::Verdict::kVertices,
+        cv::Verdict::kGrid, cv::Verdict::kShape, cv::Verdict::kDepth, cv::Verdict::kOwner}) {
+    cv::Counts one = host_only;
+    one.verdicts[size_t(v)] = 1;
+    CHECK(one.WorthAMinuteLine());
+  }
   for (size_t i = 0; i < size_t(cv::Verdict::kCount); ++i) {
     CHECK(cv::VerdictName(cv::Verdict(i))[0] != '?');
   }

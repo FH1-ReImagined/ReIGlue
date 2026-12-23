@@ -79,9 +79,20 @@ def test_counts_and_minute_line_only_for_views():
     assert "++fh1_clear_view_counts_.verdicts[" in count
     assert body.count("++fh1_clear_view_counts_") == 1
     # The minute line only when a view was counted; there is no "switched off" verdict.
-    assert "if(constuint64_tclear_views=fh1_clear_view_counts_.candidates())" in source
+    assert (
+        "if(constuint64_tclear_views=fh1_clear_view_counts_.candidates();"
+        "clear_views&&fh1_clear_view_counts_.WorthAMinuteLine())" in source
+    )
     assert "kOff" not in squash(HEADER.read_text())
     assert "switchedoff" not in squash(HEADER.read_text())
+
+
+def test_host_setting_logged_once():
+    body = squash(function_body(CP.read_text(), "VulkanCommandProcessor::Fh1ClearViewHostAllows"))
+    once = block_after(body, "if(!fh1_clear_view_host_logged_)")
+    assert "fh1_clear_view_host_logged_=true;" in once
+    assert 'REXGPU_INFO("Clearviewsontheir1xowner:notusedwith{}",setting);' in once
+    assert body.count("REXGPU_INFO(") == 1
 
 
 def test_lookahead_asks_only_with_the_switch_on():
