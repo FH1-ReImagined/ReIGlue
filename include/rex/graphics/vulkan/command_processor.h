@@ -607,6 +607,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool Fh1TakeSpareReadback(ReadbackBuffer& readback, uint32_t index, uint32_t size);
   void Fh1GiveBackReadback(ReadbackBuffer& readback, uint32_t index, uint64_t submission);
   void Fh1DestroySpareReadbacks(uint64_t older_than_frame);
+  // 1500 (FH1 #1182): the buffer `index` of `readback` destroyed, once the GPU is done with the
+  // last copy into it, and its slot emptied.
+  void Fh1DestroyReadback(ReadbackBuffer& readback, uint32_t index);
+  uint64_t readback_buffers_destroyed_late_ = 0;
   static constexpr uint64_t kSpareReadbackMaxBytes = 64 * 1024 * 1024;
   static constexpr uint64_t kSpareReadbackAgeFrames = 600;
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
