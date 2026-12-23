@@ -54,6 +54,7 @@
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
 #include "../fh1_pass_ledger.h"
+#include "../fh1_shadow_ceiling.h"
 #include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
 #if REX_PLATFORM_MAC
@@ -63,7 +64,9 @@
 #include <unistd.h>
 #endif
 #include "fh1_readback_history.h"
+#include "../fh1_readback_release.h"
 REXCVAR_DECLARE(bool, vulkan_render_target_update_reuse_verify);
+REXCVAR_DECLARE(bool, half_pixel_offset);
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
 REXCVAR_DECLARE(int32_t, forza_native_width);
 REXCVAR_DECLARE(int32_t, forza_native_height);
@@ -81,6 +84,7 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/fh1_clear_view_shader.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/util/fh1_jitter.h>
 #include <rex/graphics/vulkan/fh1_dlss.h>
@@ -312,6 +316,17 @@ REXCVAR_DEFINE_BOOL(gpu_shader_translation_memo_verify, false, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
                     "Use VK_KHR_dynamic_rendering for Vulkan GPU emulation when supported by the "
                     "device (falls back to render passes otherwise)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// FH1 (1510, #1221): rex/graphics/fh1_clear_view.h. Read at every draw the classifier looks at.
+// Off by default until it has run on Windows and Intel (D24_UNORM_S8_UINT host depth).
+REXCVAR_DEFINE_BOOL(
+    vulkan_clear_view_on_owner, false, "GPU/Vulkan",
+    "Draw Direct3D's half-pitch 4x clear view of a 1x D24S8 depth buffer on that 1x "
+    "render target at twice its coordinates, where that is exact (axis-aligned "
+    "rectangles on the half grid, one depth, depth only, a pass-through vertex "
+    "shader), instead of a 4x render target of its own: saves an EDRAM transfer "
+    "each way per clear (the sun shadow map's). Off by default for now")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
@@ -7194,6 +7209,111 @@ void VulkanCommandProcessor::Fh1SelectNativeHud(bool native_hud) {
   current_graphics_descriptor_sets_bound_up_to_date_ = 0;
 }
 
+// FH1 (1510): what fh1_clear_view.h's constants stand for.
+static_assert(fh1_clear_view::kMsaa4X == uint32_t(xenos::MsaaSamples::k4X));
+static_assert(fh1_clear_view::kMsaa1X == uint32_t(xenos::MsaaSamples::k1X));
+static_assert(fh1_clear_view::kPrimitiveRectangleList ==
+              uint32_t(xenos::PrimitiveType::kRectangleList));
+static_assert(fh1_clear_view::kCompareAlways == uint32_t(xenos::CompareFunction::kAlways));
+static_assert(fh1_clear_view::kDepthFormatD24S8 ==
+              uint32_t(xenos::DepthRenderTargetFormat::kD24S8));
+
+// FH1 (1510): the host states the clear view's redirect is checked for. Everything else (VR
+// stereo or its layers, a render scale or the fractional raster, the scene/HUD split's caches, the
+// scene surface's routing, pixel shader interlock, an open occlusion query, the native viewport,
+// custom sample positions) keeps the stock 4x view.
+bool VulkanCommandProcessor::Fh1ClearViewHostAllows(const RegisterFile& regs) {
+  if (render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets ||
+      render_target_cache_->draw_resolution_scale_x() != 1 ||
+      render_target_cache_->draw_resolution_scale_y() != 1 ||
+      render_target_cache_->UsesFractionalRaster() || fh1_other_render_targets_ ||
+      active_occlusion_query_.valid || !GetVulkanDevice()->properties().standardSampleLocations) {
+    return false;
+  }
+  if (const Fh1SceneSurface* scene = render_target_cache_->fh1_scene_surface();
+      scene && scene->routed()) {
+    return false;
+  }
+  if (Fh1NativeEnabled() && Fh1ScreenViewport(regs)) {
+    return false;
+  }
+  return !Fh1VrLayersWanted() && !Fh1StereoWanted();
+}
+
+fh1_clear_view::Verdict VulkanCommandProcessor::Fh1ClearViewVerdict(
+    const RegisterFile& regs, const Shader& vertex_shader, bool pixel_shader,
+    uint32_t normalized_color_mask, reg::RB_DEPTHCONTROL normalized_depth_control,
+    bool with_vertices) {
+  using fh1_clear_view::Verdict;
+  // Most draws stop here: one register and the normalized depth state (1x/2x, or no ALWAYS write).
+  const auto surface = regs.Get<reg::RB_SURFACE_INFO>();
+  if (surface.msaa_samples != xenos::MsaaSamples::k4X || !normalized_depth_control.z_write_enable ||
+      normalized_depth_control.zfunc != xenos::CompareFunction::kAlways) {
+    return Verdict::kNotView;
+  }
+  // The registers first (the shader's walk only for a draw they take).
+  fh1_clear_view::Fields f = fh1_clear_view::FieldsFromRegisters(
+      regs, normalized_depth_control, normalized_color_mask, pixel_shader,
+      vertex_shader.memexport_eM_written() != 0, true);
+  Verdict verdict = fh1_clear_view::CheckFields(f);
+  if (verdict != Verdict::kOnOwner) {
+    return verdict;
+  }
+  // The microcode walk once per vertex shader (the clear views use one or two).
+  if (vertex_shader.ucode_data_hash() != fh1_clear_view_shader_hash_ ||
+      !fh1_clear_view_shader_walked_) {
+    fh1_clear_view_shader_hash_ = vertex_shader.ucode_data_hash();
+    fh1_clear_view_shader_walked_ = true;
+    fh1_clear_view_shader_from_fetch_ = fh1_clear_view::PositionFromFetch(vertex_shader);
+  }
+  f.position_from_fetch = fh1_clear_view_shader_from_fetch_;
+  verdict = fh1_clear_view::CheckFields(f);
+  if (verdict != Verdict::kOnOwner) {
+    return verdict;
+  }
+  if (!Fh1ClearViewHostAllows(regs)) {
+    return Verdict::kHost;
+  }
+  if (!with_vertices) {
+    return verdict;
+  }
+  fh1_clear_view::Vertex vertices[fh1_clear_view::kMaxVertices];
+  uint32_t count = 0;
+  if (!render_target_cache_->Fh1VertexPositions(vertex_shader, vertices,
+                                                fh1_clear_view::kMaxVertices, count)) {
+    return Verdict::kVertices;
+  }
+  // The host viewport's reach in window coordinates (fh1_clear_view::Reach), less the offsets the
+  // draw adds (GetHostViewportInfo).
+  float offset_x, offset_y;
+  fh1_clear_view::ReachOffsets(regs, REXCVAR_GET(half_pixel_offset), offset_x, offset_y);
+  const auto& max_viewport = GetVulkanDevice()->properties().maxViewportDimensions;
+  verdict = fh1_clear_view::CheckVertices(vertices, count,
+                                          fh1_clear_view::Reach(max_viewport[0]) - offset_x,
+                                          fh1_clear_view::Reach(max_viewport[1]) - offset_y);
+  // Once per verdict a session: what was seen (the rectangles and the depth as the CPU ran them).
+  const uint32_t bit = uint32_t(1) << uint32_t(verdict);
+  if (!(fh1_clear_view_logged_ & bit)) {
+    fh1_clear_view_logged_ |= bit;
+    std::string rectangles;
+    for (uint32_t i = 0; i < count && i < 12; ++i) {
+      rectangles +=
+          fmt::format("{}({}, {})", i % 3 ? " " : (i ? "; " : ""), vertices[i].x, vertices[i].y);
+    }
+    REXGPU_INFO(
+        "Clear view on its 1x owner: the classifier's first \"{}\" at frame {} (4x pitch {}, "
+        "depth at tile {} format {}, vertex shader {:016X}, {} vertices: {}{}; z {} w {}, "
+        "pixel centre {})",
+        fh1_clear_view::VerdictName(verdict), frame_current_, surface.surface_pitch,
+        regs.Get<reg::RB_DEPTH_INFO>().depth_base,
+        uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_format), vertex_shader.ucode_data_hash(),
+        count, rectangles, count > 12 ? " ..." : "", count ? vertices[0].z : 0.0f,
+        count && vertices[0].has_w ? vertices[0].w : 1.0f,
+        uint32_t(regs.Get<reg::PA_SU_VTX_CNTL>().pix_center));
+  }
+  return verdict;
+}
+
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
@@ -7609,12 +7729,48 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
 
   const VulkanPipelineCache::PipelineLayoutProvider* pipeline_layout_provider;
+  // FH1 (1510, #1221): Direct3D's clear view on its 1x owner, asked of Update for this draw only
+  // (the request and Update's answer are cleared when the draw is recorded or fails).
+  struct Fh1ClearViewScope {
+    VulkanRenderTargetCache* cache = nullptr;
+    ~Fh1ClearViewScope() {
+      if (cache) {
+        cache->Fh1RequestClearViewOnOwner(false);
+      }
+    }
+  } fh1_clear_view_scope;
+  fh1_clear_view::Verdict fh1_clear_view_verdict = fh1_clear_view::Verdict::kNotView;
+  // Switched off (the default), the draw is main's: nothing is read or counted.
+  if (is_rasterization_done && REXCVAR_GET(vulkan_clear_view_on_owner)) {
+    fh1_clear_view_verdict =
+        Fh1ClearViewVerdict(regs, *vertex_shader, pixel_shader != nullptr, normalized_color_mask,
+                            normalized_depth_control, true);
+    if (fh1_clear_view_verdict == fh1_clear_view::Verdict::kOnOwner) {
+      fh1_clear_view_scope.cache = render_target_cache_.get();
+      render_target_cache_->Fh1RequestClearViewOnOwner(true);
+    }
+  }
   // Set up the render targets - this may perform dispatches and draws.
   {
     Fh1GpuZoneScope zone(deferred_command_buffer_, Fh1GpuProfile::kTransfer);
     if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                       normalized_color_mask, *vertex_shader)) {
       return draw_fail("render_target_update");
+    }
+  }
+  const bool fh1_clear_view_on_owner = render_target_cache_->Fh1ClearViewOnOwner();
+  if (fh1_clear_view_verdict != fh1_clear_view::Verdict::kNotView) {
+    if (fh1_clear_view_verdict == fh1_clear_view::Verdict::kOnOwner && !fh1_clear_view_on_owner) {
+      fh1_clear_view_verdict = fh1_clear_view::Verdict::kOwner;
+    }
+    ++fh1_clear_view_counts_.verdicts[size_t(fh1_clear_view_verdict)];
+    if (fh1_clear_view_on_owner && !fh1_clear_view_on_owner_total_++) {
+      REXGPU_INFO(
+          "Clear views on their 1x owner (vulkan_clear_view_on_owner): active from frame {}, the "
+          "first one 4x pitch {} at depth tile {}; the 4x <- 1x and 1x <- 4x transfers of each "
+          "are gone",
+          frame_current_, regs.Get<reg::RB_SURFACE_INFO>().surface_pitch,
+          regs.Get<reg::RB_DEPTH_INFO>().depth_base);
     }
   }
   // A depth-only draw can precede the first HUD color export. Keep the scene
@@ -7762,12 +7918,20 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // directly to pixel address and to things like ps_param_gen.
   // FH1 (0690, test only): the clear view (half pitch, 4x) is drawn on the 1x scene image at twice
   // its coordinates, as at render scale 2 (with half the bounds, so the host viewport stays legal).
-  const uint32_t fh1_scene_double = fh1_scene && fh1_scene->clear_view() ? 1 : 0;
+  // 1510: the same for a clear view drawn on its 1x owner (fh1_clear_view.h), with the device's
+  // full bounds (kBoundsShift 0: at scale 2 the host extent is still at most the bound, and the
+  // classifier refused vertices past fh1_clear_view::Reach).
+  const uint32_t fh1_scene_double =
+      (fh1_scene && fh1_scene->clear_view()) || fh1_clear_view_on_owner
+          ? fh1_clear_view::kScaleShift
+          : 0;
+  const uint32_t fh1_bounds_shift =
+      fh1_clear_view_on_owner ? fh1_clear_view::kBoundsShift : fh1_scene_double;
   draw_util::GetHostViewportInfo(
       regs, draw_resolution_scale_x << fh1_scene_double,
       draw_resolution_scale_y << fh1_scene_double, false,
-      device_properties.maxViewportDimensions[0] >> fh1_scene_double,
-      device_properties.maxViewportDimensions[1] >> fh1_scene_double, true,
+      device_properties.maxViewportDimensions[0] >> fh1_bounds_shift,
+      device_properties.maxViewportDimensions[1] >> fh1_bounds_shift, true,
       normalized_depth_control,
       host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader(),
       host_render_targets_used, pixel_shader && pixel_shader->writes_depth(), viewport_info);
@@ -8222,11 +8386,16 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
   PushBufferMemoryBarrier(readback_buffer, 0, total_size, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_ACCESS_HOST_READ_BIT);
+  const uint64_t copy_submission = GetCurrentSubmission();
 
   if (!AwaitAllQueueOperationsCompletion()) {
     REXGPU_ERROR("Failed to await completion of Vulkan memexport readback");
-    dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
-    dfn.vkFreeMemory(device, readback_memory, nullptr);
+    // 1500 (FH1 #1182): its copy may still be recorded or in flight.
+    ReadbackBuffer unfinished;
+    unfinished.buffers[0] = readback_buffer;
+    unfinished.memories[0] = readback_memory;
+    unfinished.submission_written[0] = copy_submission;
+    Fh1DestroyReadback(unfinished, 0);
     return true;
   }
 
@@ -8577,6 +8746,9 @@ struct VulkanCommandProcessor::Fh1TestAids {
   int64_t warned_ms = 0;
   uint64_t warned_draws = 0;
   uint64_t warned_resolves = 0;
+  // 1550: FORZA_TEST_SHADOW_CEILING (fh1_shadow_ceiling.h), and when its minute line was written.
+  std::unique_ptr<fh1_shadow_ceiling::Ceiling> ceiling;
+  int64_t ceiling_line_ms = 0;
 };
 
 void VulkanCommandProcessor::Fh1TestAidsSetup() {
@@ -8594,10 +8766,31 @@ void VulkanCommandProcessor::Fh1TestAidsSetup() {
         "FORZA_TEST_DUMP_RESOLVE={}: not a guest address (hex, e.g. 1DAC5000); it stays off",
         dump_value);
   }
-  if (!live && !dump) return;
+  // 1550: FORZA_TEST_SHADOW_CEILING=1, the sun shadow maps' resolves and reloads switched off.
+  const char* ceiling_value = std::getenv("FORZA_TEST_SHADOW_CEILING");
+  const bool ceiling = ta::ParseOn(ceiling_value);
+  if (ceiling_value && *ceiling_value && !ceiling && std::strcmp(ceiling_value, "0") != 0) {
+    REXGPU_WARN("FORZA_TEST_SHADOW_CEILING={}: only 1 turns it on; it stays off", ceiling_value);
+  }
+  if (!live && !dump && !ceiling) return;
   auto* aids = new Fh1TestAids;
   aids->photo_live = live;
   aids->warned_ms = Fh1NowMs();
+  if (ceiling) {
+    aids->ceiling = std::make_unique<fh1_shadow_ceiling::Ceiling>();
+    aids->ceiling_line_ms = aids->warned_ms;
+    fh1_shadow_ceiling::active = aids->ceiling.get();
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_CEILING=1: TEST SWITCH ON, never for play, the picture is wrong by "
+        "design: the sun shadow maps' resolves (1x D24S8 depth, no clear, 1024x1024 at {:08X}, "
+        "{:08X}, {:08X} and {:08X}) do nothing after each map's first {} (let through), and their "
+        "k_24_8 textures are then not loaded again, so the shadows stay as drawn in the first "
+        "frames. For timing only; a line at the first skipped resolve, a count once a minute and "
+        "at shutdown",
+        fh1_shadow_ceiling::kMapBases[0], fh1_shadow_ceiling::kMapBases[1],
+        fh1_shadow_ceiling::kMapBases[2], fh1_shadow_ceiling::kMapBases[3],
+        fh1_shadow_ceiling::kStockResolves);
+  }
   if (dump) {
     aids->dump = std::make_unique<ta::ResolveDump>(address);
     const char* dir = std::getenv("FORZA_FRAMEDUMP_DIR");
@@ -8626,6 +8819,10 @@ void VulkanCommandProcessor::Fh1TestAidsSetup() {
 void VulkanCommandProcessor::Fh1TestAidsShutdown() {
   if (!fh1_test_aids_) return;
   Fh1TestAids& a = *fh1_test_aids_;
+  if (a.ceiling) {
+    fh1_shadow_ceiling::active = nullptr;
+    REXGPU_WARN("{}", a.ceiling->LastLine(double(Fh1NowMs() - a.ceiling_line_ms) * 1e-3));
+  }
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -8805,8 +9002,19 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
     a.copies.clear();
     a.resolves = 0;
   }
-  // A warning every 10 s while a switch is set.
   const int64_t now = Fh1NowMs();
+  // 1550: FORZA_TEST_SHADOW_CEILING's first skipped resolve, and what it skipped once a minute.
+  if (a.ceiling && a.ceiling->TakeFirstSkip()) {
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_CEILING=1: first shadow map resolve skipped in frame {} ({} resolves "
+        "let through before it)",
+        frame_current_, a.ceiling->let_through_total());
+  }
+  if (a.ceiling && now - a.ceiling_line_ms >= 60000) {
+    REXGPU_WARN("{}", a.ceiling->MinuteLine(double(now - a.ceiling_line_ms) * 1e-3));
+    a.ceiling_line_ms = now;
+  }
+  // A warning every 10 s while a switch is set.
   if (now - a.warned_ms < 10000) return;
   if (a.photo_live) {
     REXGPU_WARN(
@@ -9266,9 +9474,6 @@ bool VulkanCommandProcessor::Fh1TakeSpareReadback(ReadbackBuffer& readback, uint
 void VulkanCommandProcessor::Fh1GiveBackReadback(ReadbackBuffer& readback, uint32_t index,
                                                  uint64_t submission) {
   if (readback.memories[index] == VK_NULL_HANDLE) return;
-  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
   if (readback.buffers[index] != VK_NULL_HANDLE && readback.mapped_data[index] &&
       fh1_spare_readback_bytes_ + readback.sizes[index] <= kSpareReadbackMaxBytes) {
     Fh1SpareReadback& spare = fh1_spare_readbacks_.emplace_back();
@@ -9276,18 +9481,57 @@ void VulkanCommandProcessor::Fh1GiveBackReadback(ReadbackBuffer& readback, uint3
     spare.memory = readback.memories[index];
     spare.mapping = readback.mapped_data[index];
     spare.size = readback.sizes[index];
-    spare.submission = submission;
+    // The slot may have a newer copy than the landing that gives it back ("some" set to "fast").
+    spare.submission = std::max(submission, readback.submission_written[index]);
     spare.frame = frame_current_;
     fh1_spare_readback_bytes_ += spare.size;
   } else {
+    Fh1DestroyReadback(readback, index);
+    return;
+  }
+  readback.buffers[index] = VK_NULL_HANDLE;
+  readback.memories[index] = VK_NULL_HANDLE;
+  readback.mapped_data[index] = nullptr;
+  readback.sizes[index] = 0;
+  readback.submission_written[index] = 0;
+  readback.written_size[index] = 0;
+}
+
+void VulkanCommandProcessor::Fh1DestroyReadback(ReadbackBuffer& readback, uint32_t index) {
+  if (readback.buffers[index] != VK_NULL_HANDLE || readback.memories[index] != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+    const VkDevice device = vulkan_device->device();
     fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
     fh1_frame_cost::Timer cost_timer(cost.readback_free_ms);
-    ++cost.readback_buffers_freed;
-    if (readback.mapped_data[index]) dfn.vkUnmapMemory(device, readback.memories[index]);
-    if (readback.buffers[index] != VK_NULL_HANDLE) {
-      dfn.vkDestroyBuffer(device, readback.buffers[index], nullptr);
+    if (readback.memories[index] != VK_NULL_HANDLE) ++cost.readback_buffers_freed;
+    if (readback.mapped_data[index] && readback.memories[index] != VK_NULL_HANDLE) {
+      dfn.vkUnmapMemory(device, readback.memories[index]);
     }
-    dfn.vkFreeMemory(device, readback.memories[index], nullptr);
+    // 1500 (FH1 #1182): past kMaxReadbackBuffers keys a buffer goes whatever its age, and its copy
+    // may still be in flight: destroyed when that submission is done.
+    const uint64_t destroy_after = fh1_readback_release::ReleaseAfterSubmission(
+        readback.submission_written[index], submission_completed_);
+    if (destroy_after) {
+      if (!readback_buffers_destroyed_late_++) {
+        REXGPU_INFO("Vulkan: a readback buffer let go with its copy in flight is destroyed after "
+                    "submission {} ({} done)",
+                    destroy_after, submission_completed_);
+      }
+      if (readback.buffers[index] != VK_NULL_HANDLE) {
+        destroy_buffers_.emplace_back(destroy_after, readback.buffers[index]);
+      }
+      if (readback.memories[index] != VK_NULL_HANDLE) {
+        destroy_memory_.emplace_back(destroy_after, readback.memories[index]);
+      }
+    } else {
+      if (readback.buffers[index] != VK_NULL_HANDLE) {
+        dfn.vkDestroyBuffer(device, readback.buffers[index], nullptr);
+      }
+      if (readback.memories[index] != VK_NULL_HANDLE) {
+        dfn.vkFreeMemory(device, readback.memories[index], nullptr);
+      }
+    }
   }
   readback.buffers[index] = VK_NULL_HANDLE;
   readback.memories[index] = VK_NULL_HANDLE;
@@ -9818,6 +10062,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   PushBufferMemoryBarrier(readback.buffers[write_index], 0, written_length,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+  readback.submission_written[write_index] = GetCurrentSubmission();
 
   bool use_delayed_sync =
       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
@@ -9915,10 +10160,6 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
   const uint64_t eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
                                             ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
                                             : 0;
-  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
-  fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
   for (auto it = buffer_map.begin(); it != buffer_map.end();) {
     ReadbackBuffer& readback = it->second;
     bool evict =
@@ -9933,25 +10174,7 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
       // current submission ("fast" copies every resolve, up to the last frame).
       for (uint32_t i = 0; i < 2; ++i) Fh1GiveBackReadback(readback, i, GetCurrentSubmission());
     }
-    fh1_frame_cost::Timer cost_timer(cost.readback_free_ms);
-    for (uint32_t i = 0; i < 2; ++i) {
-      if (readback.memories[i] != VK_NULL_HANDLE) ++cost.readback_buffers_freed;
-      if (readback.mapped_data[i] && readback.memories[i] != VK_NULL_HANDLE) {
-        dfn.vkUnmapMemory(device, readback.memories[i]);
-      }
-      if (readback.buffers[i] != VK_NULL_HANDLE) {
-        dfn.vkDestroyBuffer(device, readback.buffers[i], nullptr);
-      }
-      if (readback.memories[i] != VK_NULL_HANDLE) {
-        dfn.vkFreeMemory(device, readback.memories[i], nullptr);
-      }
-      readback.buffers[i] = VK_NULL_HANDLE;
-      readback.memories[i] = VK_NULL_HANDLE;
-      readback.mapped_data[i] = nullptr;
-      readback.sizes[i] = 0;
-      readback.submission_written[i] = 0;
-      readback.written_size[i] = 0;
-    }
+    for (uint32_t i = 0; i < 2; ++i) Fh1DestroyReadback(readback, i);
     it = buffer_map.erase(it);
   }
 }
@@ -10988,6 +11211,22 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
                         fh1_raster_readbacks_);
             fh1_raster_readbacks_logged_ = fh1_raster_readbacks_;
           }
+          // FH1 (1510): the minute's clear views and where each was drawn.
+          if (const uint64_t clear_views = fh1_clear_view_counts_.candidates()) {
+            std::string stock;
+            for (size_t v = 0; v < size_t(fh1_clear_view::Verdict::kCount); ++v) {
+              const uint64_t n = fh1_clear_view_counts_.verdicts[v];
+              if (n && v != size_t(fh1_clear_view::Verdict::kOnOwner) &&
+                  v != size_t(fh1_clear_view::Verdict::kNotView)) {
+                stock += fmt::format("{}{} {}", stock.empty() ? "" : ", ",
+                                     fh1_clear_view::VerdictName(fh1_clear_view::Verdict(v)), n);
+              }
+            }
+            REXGPU_INFO("Clear views: {} of {} in the last minute drawn on their 1x owner{}{}",
+                        fh1_clear_view_counts_.verdicts[size_t(fh1_clear_view::Verdict::kOnOwner)],
+                        clear_views, stock.empty() ? "" : "; stock: ", stock);
+          }
+          fh1_clear_view_counts_ = fh1_clear_view::Counts();
           // FH1 (#45): how many draws kept the previous render target setup, once a minute.
           for (VulkanRenderTargetCache* rt_cache :
                {render_target_cache_.get(), fh1_other_render_targets_.get()}) {
@@ -11311,13 +11550,12 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   scissor.offset[1] *= draw_resolution_scale_y;
   scissor.extent[0] *= draw_resolution_scale_x;
   scissor.extent[1] *= draw_resolution_scale_y;
-  // FH1 (0690, test only): the clear view on the scene image at twice its coordinates.
+  // FH1 (0690, test only): the clear view on the scene image at twice its coordinates; 1510: the
+  // same for a clear view drawn on its 1x owner (fh1_clear_view.h).
   if (const Fh1SceneSurface* fh1_scene = render_target_cache_->fh1_scene_surface();
-      fh1_scene && fh1_scene->clear_view()) {
-    scissor.offset[0] *= 2;
-    scissor.offset[1] *= 2;
-    scissor.extent[0] *= 2;
-    scissor.extent[1] *= 2;
+      (fh1_scene && fh1_scene->clear_view()) || render_target_cache_->Fh1ClearViewOnOwner()) {
+    fh1_clear_view::DoubleScissor(scissor.offset[0], scissor.extent[0]);
+    fh1_clear_view::DoubleScissor(scissor.offset[1], scissor.extent[1]);
   }
   if (render_target_cache_->UsesFractionalRaster()) {
   scissor.offset[0] = uint32_t(float(scissor.offset[0]) * render_target_cache_->raster_scale_x());

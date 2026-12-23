@@ -10,6 +10,7 @@
  */
 
 #include "../fh1_frame_cost.h"
+#include "../fh1_shadow_ceiling.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -1372,6 +1373,28 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     }
   }
 
+  // FH1 (1550, test only, FORZA_TEST_SHADOW_CEILING): a sun shadow map's resolve does nothing,
+  // no dump, no copy, no invalidation (fh1_shadow_ceiling.h). Null unless the switch is on.
+  if (fh1_shadow_ceiling::Ceiling* const ceiling = fh1_shadow_ceiling::active) [[unlikely]] {
+    fh1_shadow_ceiling::ResolveFacts facts;
+    facts.copies_depth = resolve_info.IsCopyingDepth();
+    facts.clears = resolve_info.rb_copy_control.depth_clear_enable ||
+                   resolve_info.rb_copy_control.color_clear_enable;
+    facts.depth_format = uint32_t(resolve_info.depth_edram_info.format);
+    facts.msaa_samples = uint32_t(resolve_info.depth_edram_info.msaa_samples);
+    // The registers as the guest set them (ResolveInfo's format is already k_24_8 for depth).
+    facts.dest_format = uint32_t(register_file().Get<reg::RB_COPY_DEST_INFO>().copy_dest_format);
+    const auto dest_pitch = register_file().Get<reg::RB_COPY_DEST_PITCH>();
+    facts.dest_pitch = dest_pitch.copy_dest_pitch;
+    facts.dest_height = dest_pitch.copy_dest_height;
+    facts.dest_base = register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
+    facts.copy_length = resolve_info.copy_dest_extent_length;
+    facts.scaled = draw_resolution_scaled;
+    if (ceiling->Resolve(facts)) {
+      return true;
+    }
+  }
+
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -1753,6 +1776,7 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
     ++update_reuse_hits_;
     if (!REXCVAR_GET(vulkan_render_target_update_reuse_verify)) {
       ClearLastUpdateTransfers();
+      Fh1SetClearViewOnOwner(update_reuse_clear_view_on_owner_);
       return true;
     }
   }
@@ -1798,6 +1822,7 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
   }
   update_reuse_inputs_ = inputs;
   update_reuse_generation_ = update_state_generation();
+  update_reuse_clear_view_on_owner_ = Fh1ClearViewOnOwner();
   update_reuse_valid_ = true;
   return true;
 }
@@ -1820,8 +1845,10 @@ bool VulkanRenderTargetCache::UpdateFull(bool is_rasterization_done,
 
   RenderPassKey render_pass_key;
   // Needed even with the fragment shader interlock render backend for passing
-  // the sample count to the pipeline cache.
-  render_pass_key.msaa_samples = rb_surface_info.msaa_samples;
+  // the sample count to the pipeline cache. FH1 (1510): 1x for a clear view on its 1x owner (its
+  // pitch in tiles below is the owner's too).
+  render_pass_key.msaa_samples =
+      Fh1ClearViewOnOwner() ? xenos::MsaaSamples::k1X : rb_surface_info.msaa_samples;
 
   switch (GetPath()) {
     case Path::kHostRenderTargets: {
@@ -1947,7 +1974,8 @@ bool VulkanRenderTargetCache::PredictRenderPassKey(BindingPrediction& prediction
                                                    bool is_rasterization_done,
                                                    reg::RB_DEPTHCONTROL normalized_depth_control,
                                                    uint32_t normalized_color_mask,
-                                                   RenderPassKey& key_out) const {
+                                                   RenderPassKey& key_out,
+                                                   bool clear_view_on_owner) const {
   // FH1 (0690, test only): a walked draw the scene image would take. It binds the image, which is
   // in no key; Update resets the accumulated bindings when the routing stops, so the stock draw
   // after the scope accumulates from none.
@@ -1956,12 +1984,31 @@ bool VulkanRenderTargetCache::PredictRenderPassKey(BindingPrediction& prediction
     prediction = BindingPrediction();
     return true;
   }
+  // FH1 (1510): a clear view goes to its 1x owner as Update decides it, when the 1x key owns its
+  // first tile now and the 4x key does not (the walk keeps no ownership map: a guess, costing at
+  // most a pipeline built for nothing).
+  if (clear_view_on_owner) {
+    const auto& regs = register_file();
+    RenderTargetKey view_key;
+    view_key.base_tiles = regs.Get<reg::RB_DEPTH_INFO>().depth_base;
+    view_key.pitch_tiles_at_32bpp = ((regs.Get<reg::RB_SURFACE_INFO>().surface_pitch << 1) +
+                                     (xenos::kEdramTileWidthSamples - 1)) /
+                                    xenos::kEdramTileWidthSamples;
+    view_key.msaa_samples = xenos::MsaaSamples::k4X;
+    view_key.is_depth = 1;
+    view_key.resource_format = uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_format);
+    RenderTargetKey owner_key = view_key;
+    owner_key.msaa_samples = xenos::MsaaSamples::k1X;
+    clear_view_on_owner = !Fh1OwnsAnyOf(view_key, 0, 1) && Fh1OwnsAnyOf(owner_key, 0, 1);
+  }
   if (!PredictUpdate(prediction, is_rasterization_done, normalized_depth_control,
-                     normalized_color_mask)) {
+                     normalized_color_mask, clear_view_on_owner)) {
     return false;
   }
   RenderPassKey render_pass_key;
-  render_pass_key.msaa_samples = register_file().Get<reg::RB_SURFACE_INFO>().msaa_samples;
+  render_pass_key.msaa_samples = clear_view_on_owner
+                                     ? xenos::MsaaSamples::k1X
+                                     : register_file().Get<reg::RB_SURFACE_INFO>().msaa_samples;
   if (GetPath() == Path::kHostRenderTargets) {
     for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
       if (!prediction.accumulated_keys[i]) {

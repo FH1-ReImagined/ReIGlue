@@ -28,6 +28,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/fh1_clear_view.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
@@ -606,6 +607,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool Fh1TakeSpareReadback(ReadbackBuffer& readback, uint32_t index, uint32_t size);
   void Fh1GiveBackReadback(ReadbackBuffer& readback, uint32_t index, uint64_t submission);
   void Fh1DestroySpareReadbacks(uint64_t older_than_frame);
+  // 1500 (FH1 #1182): the buffer `index` of `readback` destroyed, once the GPU is done with the
+  // last copy into it, and its slot emptied.
+  void Fh1DestroyReadback(ReadbackBuffer& readback, uint32_t index);
+  uint64_t readback_buffers_destroyed_late_ = 0;
   static constexpr uint64_t kSpareReadbackMaxBytes = 64 * 1024 * 1024;
   static constexpr uint64_t kSpareReadbackAgeFrames = 600;
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
@@ -834,11 +839,26 @@ class VulkanCommandProcessor : public CommandProcessor {
                          uint32_t written_length);
   bool Fh1SynchronizeResolve(uint32_t address, uint32_t length);
   void Fh1NoteResolve(uint32_t address, uint32_t length);
+  // FH1 (1510, #1221): Direct3D's clear view drawn on its 1x owner (rex/graphics/fh1_clear_view.h).
+  // The verdict for the draw being recorded, from its registers, the host state and (with
+  // with_vertices) the CPU's run of its vertex shader; the counts for the minute line.
+  fh1_clear_view::Verdict Fh1ClearViewVerdict(const RegisterFile& regs, const Shader& vertex_shader,
+                                              bool pixel_shader, uint32_t normalized_color_mask,
+                                              reg::RB_DEPTHCONTROL normalized_depth_control,
+                                              bool with_vertices);
+  bool Fh1ClearViewHostAllows(const RegisterFile& regs);
+  fh1_clear_view::Counts fh1_clear_view_counts_;
+  uint64_t fh1_clear_view_on_owner_total_ = 0;
+  uint32_t fh1_clear_view_logged_ = 0;  // verdicts already logged once (bits)
+  uint64_t fh1_clear_view_shader_hash_ = 0;  // the last vertex shader walked
+  bool fh1_clear_view_shader_walked_ = false;
+  bool fh1_clear_view_shader_from_fetch_ = false;
   // FH1 (#380): ambient occlusion in the world's sun shadow mask (fh1_world_ao.cpp).
   struct Fh1WorldAo;
   Fh1WorldAo* fh1_world_ao_ = nullptr;
   // 0681 (test only): the picture-test aids FORZA_TEST_PHOTO_LIVE and FORZA_TEST_DUMP_RESOLVE
-  // (src/graphics/fh1_test_aids.h); their state is fh1_test_aids_, the class's last member.
+  // (src/graphics/fh1_test_aids.h), and 1550's FORZA_TEST_SHADOW_CEILING
+  // (src/graphics/fh1_shadow_ceiling.h); their state is fh1_test_aids_, the class's last member.
   struct Fh1TestAids;
   void Fh1TestAidsSetup();
   void Fh1TestAidsShutdown();
