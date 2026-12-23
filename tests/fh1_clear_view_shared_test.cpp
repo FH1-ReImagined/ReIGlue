@@ -125,6 +125,27 @@ std::vector<uint32_t> Microcode(const VFetch& fetch, const std::vector<Alu>& alu
   return ucode;
 }
 
+// Two fetches, each in an exec of its own: vfetch r1, r0.x; max rN, r1, r1; vfetch r2, r0.x;
+// max oPos, r2, r2 (N = 0 rewrites the index the second fetch reads).
+std::vector<uint32_t> TwoFetches(uint32_t moved_to) {
+  std::vector<uint32_t> ucode(3 * 6, 0);
+  PackCf(Exec(1, 2, 1, 0b01), Exec(1, 3, 1, 0), ucode.data());
+  PackCf(Exec(1, 4, 1, 0b01), Exec(2 /* exece */, 5, 1, 0), &ucode[3]);
+  VFetch first;
+  first.Encode(&ucode[6]);
+  Alu move;
+  move.export_data = false;
+  move.dest = moved_to;
+  move.Encode(&ucode[9]);
+  VFetch second;
+  second.dst = 2;
+  second.Encode(&ucode[12]);
+  Alu position;
+  position.src1 = position.src2 = 2;
+  position.Encode(&ucode[15]);
+  return ucode;
+}
+
 std::unique_ptr<Shader> MakeShader(const std::vector<uint32_t>& ucode, uint64_t hash) {
   auto shader = std::make_unique<Shader>(xenos::ShaderType::kVertex, hash, ucode.data(),
                                          ucode.size(), std::endian::native);
@@ -222,10 +243,12 @@ void PassThrough() {
     refused.push_back(v);
   }
   {
-    Variant v{"scalar op writing the position", VFetch(), {Alu()}};
-    v.alus[0].write_mask = 0b0111;
-    v.alus[0].scalar_opcode = kScalarAdds;
-    v.alus[0].scalar_write_mask = 0b1000;
+    // A good max oPos, r1, r1, then an instruction whose only write is a scalar one to oPos.z.
+    Variant v{"scalar op writing the position", VFetch(), {Alu(), Alu()}};
+    v.alus[1].src1 = v.alus[1].src2 = 0;
+    v.alus[1].write_mask = 0;
+    v.alus[1].scalar_opcode = kScalarAdds;
+    v.alus[1].scalar_write_mask = 0b0100;
     refused.push_back(v);
   }
   {
@@ -265,6 +288,20 @@ void PassThrough() {
     auto variant = MakeShader(Microcode(v.fetch, v.alus, v.first_cf), 2);
     CHECK(!cv::PositionFromFetch(*variant));
   }
+  // The second fetch's index r0.x was rewritten before it: refused; the same moved to r3: taken.
+  current_case = "second fetch after r0 was written";
+  {
+    auto shader = MakeShader(TwoFetches(0), 8);
+    const std::string& text = shader->ucode_disassembly();
+    CHECK(text.find("max r0, r1, r1") != std::string::npos);
+    CHECK(text.find("vfetch_full r2.xyz1, r0.x") != std::string::npos);
+    CHECK(!cv::PositionFromFetch(*shader));
+    if (failures) {
+      std::fprintf(stderr, "%s\n", text.c_str());
+    }
+  }
+  current_case = "second fetch, r0 untouched";
+  CHECK(cv::PositionFromFetch(*MakeShader(TwoFetches(3), 9)));
   // A co-issued scalar write to another register leaves the moved one fetched.
   current_case = "co-issued scalar write elsewhere";
   {
@@ -576,6 +613,19 @@ void FieldsAndOffsets() {
   CHECK(!fill(PM::kDualMode, PT::kTriangles, PT::kTriangles, false).non_solid_fill);
   CHECK(!fill(PM::kDisabled, PT::kPoints, PT::kPoints, false).non_solid_fill);
   CHECK(fill(PM::kDisabled, PT::kTriangles, PT::kTriangles, true).poly_offset);
+  {
+    reg::PA_SU_SC_MODE_CNTL m = {};
+    m.poly_offset_back_enable = 1;
+    regs.values[XE_GPU_REG_PA_SU_SC_MODE_CNTL] = m.value;
+    CHECK(cv::FieldsFromRegisters(regs, DepthAlways(), 0, false, false, true).poly_offset);
+    m = {};
+    m.poly_offset_para_enable = 1;
+    regs.values[XE_GPU_REG_PA_SU_SC_MODE_CNTL] = m.value;
+    CHECK(cv::FieldsFromRegisters(regs, DepthAlways(), 0, false, false, true).poly_offset);
+    m = {};
+    regs.values[XE_GPU_REG_PA_SU_SC_MODE_CNTL] = m.value;
+    CHECK(!cv::FieldsFromRegisters(regs, DepthAlways(), 0, false, false, true).poly_offset);
+  }
   CHECK(cv::CheckFields(fill(PM::kDualMode, PT::kLines, PT::kLines, false)) == cv::Verdict::kState);
 
   current_case = "offsets off the reach";

@@ -87,6 +87,7 @@ def test_counts_and_minute_line_only_for_views():
 def test_lookahead_asks_only_with_the_switch_on():
     text = squash(LOOKAHEAD.read_text())
     assert text.count("Fh1ClearViewVerdict(") == 1
-    call = text.index("Fh1ClearViewVerdict(")
-    guard = text.rindex("REXCVAR_GET(vulkan_clear_view_on_owner)&&", 0, call)
-    assert call - guard < 80, "the switch must be tested right before the lookahead asks"
+    assert (
+        "constboolclear_view_on_owner=is_rasterization_done&&REXCVAR_GET(vulkan_clear_view_on_owner)"
+        "&&cp.Fh1ClearViewVerdict(" in text
+    ), "the lookahead must test the switch (not negated) right before it asks"
