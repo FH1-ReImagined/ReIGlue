@@ -15,6 +15,7 @@
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
 #include "../fh1_test_a2m.h"
+#include "../fh1_test_dxbc_switch.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -29,6 +30,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/util/fh1_hud.h>
 REXCVAR_DECLARE(bool, forza_present_16_9);
+REXCVAR_DECLARE(bool, dxbc_switch);  // dxbc_translator.cpp (1600's start line)
 REXCVAR_DECLARE(double, forza_ultrawide_hud_edge_shift);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_x);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_y);
@@ -1081,6 +1083,30 @@ bool D3D12CommandProcessor::SetupContext() {
     rex::FlushLogging();
     std::fflush(nullptr);
     std::_Exit(kShaderPrebuildRefusedExitCode);
+  }
+  // 1600 (test only): FORZA_TEST_DXBC_SWITCH=off|on:<hash>[,<hash>...] (fh1_test_dxbc_switch.h),
+  // read once, before any guest shader is translated.
+  {
+    const char* dxbc_switch_value = std::getenv("FORZA_TEST_DXBC_SWITCH");
+    fh1_test_dxbc_switch::Choice dxbc_switch_choice;
+    switch (fh1_test_dxbc_switch::Parse(dxbc_switch_value, &dxbc_switch_choice)) {
+      case fh1_test_dxbc_switch::Parsed::kSet:
+        if (!fh1_test_dxbc_switch::active) {
+          fh1_test_dxbc_switch::storage = std::move(dxbc_switch_choice);
+          fh1_test_dxbc_switch::active = &fh1_test_dxbc_switch::storage;
+          REXGPU_WARN("{}", fh1_test_dxbc_switch::StartLine(fh1_test_dxbc_switch::storage,
+                                                            REXCVAR_GET(dxbc_switch)));
+        }
+        break;
+      case fh1_test_dxbc_switch::Parsed::kJunk:
+        REXGPU_WARN(
+            "FORZA_TEST_DXBC_SWITCH={}: only off:<hash>[,<hash>...] or on:<hash>[,<hash>...] "
+            "(guest shader hashes, hex) turn it on; it stays off",
+            dxbc_switch_value);
+        break;
+      default:
+        break;
+    }
   }
   if (!CommandProcessor::SetupContext()) {
     REXGPU_ERROR("Failed to initialize base command processor context");
