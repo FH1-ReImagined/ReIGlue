@@ -43,6 +43,11 @@ add_executable(fh1_test_aids_test fh1_test_aids_test.cpp)
 target_include_directories(fh1_test_aids_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.test_aids COMMAND fh1_test_aids_test)
 
+# FH1 (1550, #1233): FORZA_TEST_SHADOW_CEILING's rules and counts, header only.
+add_executable(fh1_shadow_ceiling_test fh1_shadow_ceiling_test.cpp)
+target_include_directories(fh1_shadow_ceiling_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.shadow_ceiling COMMAND fh1_shadow_ceiling_test)
+
 # FH1 (1200, #995): which occlusion query events end a query in a tiled frame, header only.
 add_executable(occlusion_query_ends_test occlusion_query_ends_test.cpp)
 target_include_directories(occlusion_query_ends_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
