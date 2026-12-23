@@ -864,11 +864,15 @@ bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
   const sl::Mode mode = effective_mode();
   const uint32_t dest_base = rtc.register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
   const int range = sl::RangeOf(dest_base, lease.bases());
-  if (range < 0 || mode == sl::Mode::kOff)
+  if (range < 0)
     return false;
   plan.range = range;
   plan.mode = mode;
   plan.stock = true;
+  // The stock periods of FORZA_TEST_SHADOW_LEASE_ALTERNATE: a stock resolve of the range (its
+  // memory written again), not a refusal.
+  if (mode == sl::Mode::kOff)
+    return false;
   sl::ResolveFacts& f = plan.facts;
   f.copies_depth = resolve_info.IsCopyingDepth();
   f.clears = resolve_info.rb_copy_control.depth_clear_enable ||
