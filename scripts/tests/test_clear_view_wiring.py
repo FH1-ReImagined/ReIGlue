@@ -1,8 +1,8 @@
-"""Source checks for the clear view on its 1x owner switched off (patch 1510, FH1 #1221).
+"""Source checks for the clear view on its 1x owner switched off (patches 1510 and 1590, FH1 #1221).
 
-With vulkan_clear_view_on_owner off (its default) a draw must be main's: the classifier is not
-called, nothing is counted, so the minute line is not written; the pipeline lookahead asks only
-with the switch on. These read the Vulkan command processor's sources (a device would be needed
+The switch vulkan_clear_view_on_owner is on by default (1590). Switched off, a draw must be
+drawn as before 1510: the classifier is not called, nothing is counted, so the minute line is not
+written; the pipeline lookahead asks only with the switch on. These read the Vulkan command processor's sources (a device would be needed
 to run them).
 
 Run with: python -m pytest scripts/tests/test_clear_view_wiring.py
@@ -52,8 +52,8 @@ def block_after(text, head):
     raise AssertionError(head)
 
 
-def test_default_off():
-    assert "REXCVAR_DEFINE_BOOL(vulkan_clear_view_on_owner,false," in squash(CP.read_text())
+def test_default_on():
+    assert "REXCVAR_DEFINE_BOOL(vulkan_clear_view_on_owner,true," in squash(CP.read_text())
 
 
 def test_issue_draw_asks_only_with_the_switch_on():

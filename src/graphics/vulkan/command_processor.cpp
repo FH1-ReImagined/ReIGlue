@@ -323,14 +323,16 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // FH1 (1510, #1221): rex/graphics/fh1_clear_view.h. Read at every draw the classifier looks at.
-// Off by default until it has run on Windows and Intel (D24_UNORM_S8_UINT host depth).
+// On by default since 1590 (#1221): measured on an Intel UHD and a GeForce GTX 1650 Ti on Windows
+// (D24_UNORM_S8_UINT host depth) and a Radeon RX 9060 XT on Linux (D32_SFLOAT_S8_UINT); off draws
+// as before.
 REXCVAR_DEFINE_BOOL(
-    vulkan_clear_view_on_owner, false, "GPU/Vulkan",
+    vulkan_clear_view_on_owner, true, "GPU/Vulkan",
     "Draw Direct3D's half-pitch 4x clear view of a 1x D24S8 depth buffer on that 1x "
     "render target at twice its coordinates, where that is exact (axis-aligned "
     "rectangles on the half grid, one depth, depth only, a pass-through vertex "
     "shader), instead of a 4x render target of its own: saves an EDRAM transfer "
-    "each way per clear (the sun shadow map's). Off by default for now")
+    "each way per clear (the sun shadow map's). Off: the 4x view is drawn as before")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
