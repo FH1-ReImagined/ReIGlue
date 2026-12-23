@@ -32,6 +32,8 @@ cv::Fields ShadowClearView() {
   f.z_enable = true;
   f.z_write = true;
   f.z_function = cv::kCompareAlways;
+  f.depth_format = cv::kDepthFormatD24S8;
+  f.position_from_fetch = true;
   return f;
 }
 
@@ -81,6 +83,15 @@ void Fields() {
   CHECK(cv::CheckFields(f) == cv::Verdict::kState);
   f = ShadowClearView();
   f.memexport = true;
+  CHECK(cv::CheckFields(f) == cv::Verdict::kState);
+  f = ShadowClearView();
+  f.non_solid_fill = true;  // dual mode with a point or line polymode: wireframe
+  CHECK(cv::CheckFields(f) == cv::Verdict::kState);
+  f = ShadowClearView();
+  f.depth_format = 1;  // D24FS8: not drawn in a test yet
+  CHECK(cv::CheckFields(f) == cv::Verdict::kState);
+  f = ShadowClearView();
+  f.position_from_fetch = false;  // a computed position
   CHECK(cv::CheckFields(f) == cv::Verdict::kState);
   f = ShadowClearView();
   f.surface_pitch = 4096;  // 1x 8192: the limit
@@ -188,6 +199,26 @@ void Vertices() {
   CHECK(cv::CheckVertices(v, cv::kMaxVertices + 3) == cv::Verdict::kVertices);
 }
 
+void Reach() {
+  // The host viewport without clipping reaches min(8192, bound / 2) window coordinates with the
+  // device's full bound (kBoundsShift 0): the whole 1x target at the Vulkan minimum of 4096.
+  CHECK(cv::kBoundsShift == 0);
+  CHECK(cv::Reach(16384) == 8192.0f);
+  CHECK(cv::Reach(32768) == 8192.0f);
+  CHECK(cv::Reach(8192) == 4096.0f);
+  CHECK(cv::Reach(4096) == 2048.0f);
+  cv::Vertex v[3];
+  Rectangle(v, 0, 0, 520, 1264);
+  CHECK(cv::CheckVertices(v, 3, cv::Reach(4096) - 0.5f, cv::Reach(4096) - 0.5f) ==
+        cv::Verdict::kOnOwner);
+  Rectangle(v, 0, 0, 520, 2048);  // at the reach less the half-pixel offset: past it
+  CHECK(cv::CheckVertices(v, 3, cv::Reach(4096) - 0.5f, cv::Reach(4096) - 0.5f) ==
+        cv::Verdict::kGrid);
+  Rectangle(v, 0, 0, 520, 2047.5f);  // exactly at it
+  CHECK(cv::CheckVertices(v, 3, cv::Reach(4096) - 0.5f, cv::Reach(4096) - 0.5f) ==
+        cv::Verdict::kOnOwner);
+}
+
 void Doubling() {
   uint32_t offset = 3, extent = 517;
   cv::DoubleScissor(offset, extent);
@@ -207,6 +238,7 @@ void Doubling() {
 int main() {
   Fields();
   Vertices();
+  Reach();
   Doubling();
   std::printf("clear view: all checks passed\n");
   return 0;

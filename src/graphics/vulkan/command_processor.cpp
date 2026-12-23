@@ -65,6 +65,7 @@
 #include "fh1_readback_history.h"
 #include "../fh1_readback_release.h"
 REXCVAR_DECLARE(bool, vulkan_render_target_update_reuse_verify);
+REXCVAR_DECLARE(bool, half_pixel_offset);
 REXCVAR_DECLARE(bool, gpu_device_lost_breadcrumbs);
 REXCVAR_DECLARE(int32_t, forza_native_width);
 REXCVAR_DECLARE(int32_t, forza_native_height);
@@ -82,6 +83,7 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/fh1_clear_view_shader.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/util/fh1_jitter.h>
 #include <rex/graphics/vulkan/fh1_dlss.h>
@@ -316,12 +318,14 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // FH1 (1510, #1221): rex/graphics/fh1_clear_view.h. Read at every draw the classifier looks at.
-REXCVAR_DEFINE_BOOL(vulkan_clear_view_on_owner, true, "GPU/Vulkan",
-                    "Draw Direct3D's half-pitch 4x clear view of a 1x depth buffer on that 1x "
-                    "render target at twice its coordinates, where that is exact (axis-aligned "
-                    "rectangles on the half grid, one depth, depth only), instead of a 4x render "
-                    "target of its own: saves an EDRAM transfer each way per clear (the sun "
-                    "shadow map's)")
+// Off by default until it has run on Windows and Intel (D24_UNORM_S8_UINT host depth).
+REXCVAR_DEFINE_BOOL(
+    vulkan_clear_view_on_owner, false, "GPU/Vulkan",
+    "Draw Direct3D's half-pitch 4x clear view of a 1x D24S8 depth buffer on that 1x "
+    "render target at twice its coordinates, where that is exact (axis-aligned "
+    "rectangles on the half grid, one depth, depth only, a pass-through vertex "
+    "shader), instead of a 4x render target of its own: saves an EDRAM transfer "
+    "each way per clear (the sun shadow map's). Off by default for now")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
@@ -7259,7 +7263,19 @@ fh1_clear_view::Verdict VulkanCommandProcessor::Fh1ClearViewVerdict(
   const auto mode = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
   f.poly_offset =
       mode.poly_offset_front_enable || mode.poly_offset_back_enable || mode.poly_offset_para_enable;
+  f.non_solid_fill = mode.poly_mode == xenos::PolygonModeEnable::kDualMode &&
+                     (mode.polymode_front_ptype != xenos::PolygonType::kTriangles ||
+                      mode.polymode_back_ptype != xenos::PolygonType::kTriangles);
   f.memexport = vertex_shader.memexport_eM_written() != 0;
+  f.depth_format = uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_format);
+  // The microcode walk once per vertex shader (the clear views use one or two).
+  if (vertex_shader.ucode_data_hash() != fh1_clear_view_shader_hash_ ||
+      !fh1_clear_view_shader_walked_) {
+    fh1_clear_view_shader_hash_ = vertex_shader.ucode_data_hash();
+    fh1_clear_view_shader_walked_ = true;
+    fh1_clear_view_shader_from_fetch_ = fh1_clear_view::PositionFromFetch(vertex_shader);
+  }
+  f.position_from_fetch = fh1_clear_view_shader_from_fetch_;
   Verdict verdict = fh1_clear_view::CheckFields(f);
   if (verdict != Verdict::kOnOwner) {
     return verdict;
@@ -7276,7 +7292,22 @@ fh1_clear_view::Verdict VulkanCommandProcessor::Fh1ClearViewVerdict(
                                                 fh1_clear_view::kMaxVertices, count)) {
     return Verdict::kVertices;
   }
-  verdict = fh1_clear_view::CheckVertices(vertices, count);
+  // The host viewport's reach in window coordinates (fh1_clear_view::Reach), less the offsets the
+  // draw adds (GetHostViewportInfo).
+  float offset_x = 0.0f, offset_y = 0.0f;
+  if (mode.vtx_window_offset_enable) {
+    offset_x += float(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_x_offset);
+    offset_y += float(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset);
+  }
+  if (REXCVAR_GET(half_pixel_offset) &&
+      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero) {
+    offset_x += 0.5f;
+    offset_y += 0.5f;
+  }
+  const auto& max_viewport = GetVulkanDevice()->properties().maxViewportDimensions;
+  verdict = fh1_clear_view::CheckVertices(vertices, count,
+                                          fh1_clear_view::Reach(max_viewport[0]) - offset_x,
+                                          fh1_clear_view::Reach(max_viewport[1]) - offset_y);
   // Once per verdict a session: what was seen (the rectangles and the depth as the CPU ran them).
   const uint32_t bit = uint32_t(1) << uint32_t(verdict);
   if (!(fh1_clear_view_logged_ & bit)) {
@@ -7906,16 +7937,20 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // directly to pixel address and to things like ps_param_gen.
   // FH1 (0690, test only): the clear view (half pitch, 4x) is drawn on the 1x scene image at twice
   // its coordinates, as at render scale 2 (with half the bounds, so the host viewport stays legal).
-  // 1510: the same for a clear view drawn on its 1x owner (fh1_clear_view.h).
+  // 1510: the same for a clear view drawn on its 1x owner (fh1_clear_view.h), with the device's
+  // full bounds (kBoundsShift 0: at scale 2 the host extent is still at most the bound, and the
+  // classifier refused vertices past fh1_clear_view::Reach).
   const uint32_t fh1_scene_double =
       (fh1_scene && fh1_scene->clear_view()) || fh1_clear_view_on_owner
           ? fh1_clear_view::kScaleShift
           : 0;
+  const uint32_t fh1_bounds_shift =
+      fh1_clear_view_on_owner ? fh1_clear_view::kBoundsShift : fh1_scene_double;
   draw_util::GetHostViewportInfo(
       regs, draw_resolution_scale_x << fh1_scene_double,
       draw_resolution_scale_y << fh1_scene_double, false,
-      device_properties.maxViewportDimensions[0] >> fh1_scene_double,
-      device_properties.maxViewportDimensions[1] >> fh1_scene_double, true,
+      device_properties.maxViewportDimensions[0] >> fh1_bounds_shift,
+      device_properties.maxViewportDimensions[1] >> fh1_bounds_shift, true,
       normalized_depth_control,
       host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader(),
       host_render_targets_used, pixel_shader && pixel_shader->writes_depth(), viewport_info);

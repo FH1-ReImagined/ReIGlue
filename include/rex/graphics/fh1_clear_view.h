@@ -1,9 +1,10 @@
 #pragma once
 // FH1 #1221 (patch 1510): Direct3D's clear view drawn on its 1x owner (Vulkan, host render
 // targets). The parts without SDK types, for tests/fh1_clear_view_test.cpp and
-// scripts/check_clear_view_on_owner.py (which compiles this header); the plugin side is in
-// src/graphics/vulkan/command_processor.cpp (the classifier's inputs, the doubled viewport and
-// scissor), render_target_cache.cpp (the render pass's sample count) and the shared
+// scripts/check_clear_view_on_owner.py (which compiles this header; tests/
+// fh1_clear_view_shared_test.cpp covers the shared parts with the SDK's sources); the plugin side
+// is in src/graphics/vulkan/command_processor.cpp (the classifier's inputs, the doubled viewport
+// and scissor), render_target_cache.cpp (the render pass's sample count) and the shared
 // pipeline/render_target/cache.cpp (the 1x key where it owns some of the range, as after
 // Direct3D's 1x rectangles, and the 4x key none: a real 4x surface keeps its clears).
 //
@@ -28,10 +29,17 @@
 //   edge) with all coordinates on the half grid, and the scissor doubled (it is in whole 4x
 //   pixels).
 // - Depth: one z for every vertex (window-space z, no viewport transform, no polygon offset), so
-//   every sample and every pixel interpolates the same value; w is 1.
-// - Nothing else written: depth only (no colour, no pixel shader, stencil off), z ALWAYS.
+//   every sample and every pixel interpolates the same value; w is 1. The vertices are the CPU's
+//   run of the vertex shader, taken only from a shader whose position comes straight from 32-bit
+//   float vertex fetches (fh1_clear_view_shader.h), so they are the GPU's bit for bit.
+// - Solid fill (no dual-mode point or line polymode, which draws a wireframe).
+// - The host viewport reaches every vertex (Reach): the doubled draw passes the device's whole
+//   viewport bound.
+// - Nothing else written: depth only (no colour, no pixel shader, stencil off), z ALWAYS, on a
+//   D24S8 depth buffer (no float24 view has been drawn in a test).
 // Anything else is drawn as before (stock). So are draws the host cannot treat this way: see
-// the guards in VulkanCommandProcessor::Fh1ClearViewCandidate.
+// the guards in VulkanCommandProcessor::Fh1ClearViewHostAllows. Off by default
+// (vulkan_clear_view_on_owner) until it has run on Windows and Intel (D24_UNORM_S8_UINT).
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -42,6 +50,7 @@ namespace rex::graphics::fh1_clear_view {
 constexpr uint32_t kMsaa1X = 0, kMsaa4X = 2;
 constexpr uint32_t kPrimitiveRectangleList = 8;
 constexpr uint32_t kCompareAlways = 7;
+constexpr uint32_t kDepthFormatD24S8 = 0;
 // The largest 1x pitch a host render target takes here (twice the view's).
 constexpr uint32_t kMaxPitch1x = 8192;
 // The most vertices looked at (16 rectangles); a longer list is drawn as before.
@@ -62,7 +71,12 @@ struct Fields {
   uint32_t color_mask = 0;    // the normalized colour mask, all four render targets
   bool pixel_shader = false;  // the draw runs a guest pixel shader
   bool poly_offset = false;   // PA_SU_SC_MODE_CNTL poly_offset_front/back/para_enable
-  bool memexport = false;     // the vertex shader exports to memory
+  bool non_solid_fill = false;  // PA_SU_SC_MODE_CNTL dual mode with a point or line polymode
+  bool memexport = false;       // the vertex shader exports to memory
+  uint32_t depth_format = 0;    // RB_DEPTH_INFO: D24S8 only (no float24 view drawn in a test)
+  // The vertex shader exports a position that comes straight from 32-bit float vertex fetches
+  // (Fh1PositionFromFetch), so the CPU's run gives the GPU's x, y and z bit for bit.
+  bool position_from_fetch = false;
 };
 
 enum class Verdict : uint8_t {
@@ -70,10 +84,11 @@ enum class Verdict : uint8_t {
   kNotView,   // not a 4x window-space rectangle list writing depth with ALWAYS: not counted
   kStencil,   // stencil test or writes on
   kColor,     // writes colour or runs a pixel shader
-  kState,     // a viewport transform, polygon offset, memory export or a pitch past the limit
+  kState,     // a viewport transform, polygon offset, wireframe fill, memory export, a depth format
+              // other than D24S8, a computed position, or a pitch past the limit
   kHost,      // a host state it is not checked for (VR stereo, render scale, the split, ...)
   kVertices,  // the vertices could not be read on the CPU, or too many, or killed
-  kGrid,      // a coordinate off the half grid of the 4x pixels, or out of range
+  kGrid,      // a coordinate off the half grid of the 4x pixels, or past the host viewport's reach
   kShape,     // not axis-aligned rectangles
   kDepth,     // z not one value in 0...1, or w not 1
   kOwner,     // the 1x key owns none of the range, or the 4x key some (a real 4x surface)
@@ -130,7 +145,8 @@ inline Verdict CheckFields(const Fields& f) {
   if (f.color_mask || f.pixel_shader) {
     return Verdict::kColor;
   }
-  if ((f.vte & kVteWindowSpaceMask) != kVteWindowSpace || f.poly_offset || f.memexport ||
+  if ((f.vte & kVteWindowSpaceMask) != kVteWindowSpace || f.poly_offset || f.non_solid_fill ||
+      f.memexport || f.depth_format != kDepthFormatD24S8 || !f.position_from_fetch ||
       !f.surface_pitch || f.surface_pitch * 2 > kMaxPitch1x) {
     return Verdict::kState;
   }
@@ -152,8 +168,28 @@ inline bool OnHalfGrid(float v) {
   return twice == std::floor(twice);
 }
 
-// The window-space rectangle list's vertices, in order (3 a rectangle).
-inline Verdict CheckVertices(const Vertex* v, uint32_t count) {
+// The doubling: the host viewport as at a render scale twice the draw's, and the scissor, in
+// whole 4x pixels, doubled. Without clipping, GetHostViewportInfo's host viewport reaches window
+// coordinate min(8192, bound / scale) (its xy_max_unscaled) with bound the device's
+// maxViewportDimensions shifted right by kBoundsShift; stock reaches min(8192, bound). At scale 2
+// with the full bound the host extent is still at most the bound, so the bound is not halved
+// (0690's scene image halves it; its scene is 1280x720), and a vertex past Reach is refused.
+constexpr uint32_t kScaleShift = 1;
+constexpr uint32_t kBoundsShift = 0;
+inline float Reach(uint32_t max_viewport_dimension) {
+  uint32_t reach = (max_viewport_dimension >> kBoundsShift) >> kScaleShift;
+  return float(reach < 8192 ? reach : 8192);
+}
+inline void DoubleScissor(uint32_t& offset, uint32_t& extent) {
+  offset <<= kScaleShift;
+  extent <<= kScaleShift;
+}
+
+// The window-space rectangle list's vertices, in order (3 a rectangle). reach_x and reach_y: the
+// host viewport's Reach less the window and half-pixel offsets the draw adds (a vertex at or
+// below it covers nothing stock covers past it).
+inline Verdict CheckVertices(const Vertex* v, uint32_t count, float reach_x = kMaxCoordinate,
+                             float reach_y = kMaxCoordinate) {
   if (!count || count % 3 || count > kMaxVertices) {
     return Verdict::kVertices;
   }
@@ -163,7 +199,7 @@ inline Verdict CheckVertices(const Vertex* v, uint32_t count) {
     }
   }
   for (uint32_t i = 0; i < count; ++i) {
-    if (!OnHalfGrid(v[i].x) || !OnHalfGrid(v[i].y)) {
+    if (!OnHalfGrid(v[i].x) || !OnHalfGrid(v[i].y) || v[i].x > reach_x || v[i].y > reach_y) {
       return Verdict::kGrid;
     }
   }
@@ -192,14 +228,6 @@ inline Verdict CheckVertices(const Vertex* v, uint32_t count) {
     }
   }
   return Verdict::kOnOwner;
-}
-
-// The doubling: the host viewport as at a render scale twice the draw's (with half its bounds,
-// so the host viewport stays inside the device's), and the scissor, in whole 4x pixels, doubled.
-constexpr uint32_t kScaleShift = 1;
-inline void DoubleScissor(uint32_t& offset, uint32_t& extent) {
-  offset <<= kScaleShift;
-  extent <<= kScaleShift;
 }
 
 // The draws counted (the minute line).

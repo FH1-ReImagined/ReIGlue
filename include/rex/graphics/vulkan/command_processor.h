@@ -850,6 +850,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   fh1_clear_view::Counts fh1_clear_view_counts_;
   uint64_t fh1_clear_view_on_owner_total_ = 0;
   uint32_t fh1_clear_view_logged_ = 0;  // verdicts already logged once (bits)
+  uint64_t fh1_clear_view_shader_hash_ = 0;  // the last vertex shader walked
+  bool fh1_clear_view_shader_walked_ = false;
+  bool fh1_clear_view_shader_from_fetch_ = false;
   // FH1 (#380): ambient occlusion in the world's sun shadow mask (fh1_world_ao.cpp).
   struct Fh1WorldAo;
   Fh1WorldAo* fh1_world_ao_ = nullptr;

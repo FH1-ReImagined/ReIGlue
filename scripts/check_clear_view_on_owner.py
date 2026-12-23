@@ -11,14 +11,16 @@ depth and stencil of sample i + 2j of 4x pixel (x, y) (VulkanRenderTargetCache::
 with the plugin's arithmetic and compares the 1x result:
 
   stock:    a 4x D/S image of the view's size (520x1264, the sun shadow map's), the rectangles as
-            the plugin draws them (GetHostViewportInfo for a draw without clipping: ndc_scale
-            2 / 8192, ndc_offset (-4096 + offset) * 2 / 8192 with offset 0.5 for Direct3D pixel
-            centres, a 8192x8192 host viewport, x * ndc_scale + ndc_offset * w with no
+            the plugin draws them (GetHostViewportInfo for a draw without clipping, at the
+            device's maxViewportDimensions and at the Vulkan minimum 4096: ndc_scale 2 / E,
+            ndc_offset (-E / 2 + offset) * 2 / E with E = min(8192, bound) and offset 0.5 for
+            Direct3D pixel centres, an E x E host viewport, x * ndc_scale + ndc_offset * w with no
             contraction, the rectangle list as the plugin expands it: a strip mirrored across the
             longest edge), the guest scissor; then every sample put at its 1x pixel as above;
   owner:    a 1x image twice the size, the same vertices with the viewport of render scale 2 and
-            half the bounds (ndc_scale 2 / 4096, a 8192x8192 host viewport) and the scissor doubled
-            by rex/graphics/fh1_clear_view.h's DoubleScissor;
+            the bound shifted by fh1_clear_view.h's kBoundsShift (E = min(8192, bound / 2), a
+            2E x 2E host viewport) and the scissor doubled by its DoubleScissor; the classifier is
+            given its Reach less the half-pixel offset;
 
 both images first cleared to the same background (depth 0.25, stencil 0x5A), so every pixel and
 every bit is compared: the covered ones (the clear's depth), the uncovered ones and the stencil
@@ -34,8 +36,11 @@ is given to the SDK's classifier (fh1_clear_view.h's CheckVertices, compiled her
 The run passes when every shape the classifier takes is exact in every state, and the comparison
 sees the difference in at least one shape it refuses (otherwise it could not see one at all).
 
-The transfer's sample order and its being a copy are read from the SDK, not run here: the game
-run's before/after resolves of the shadow map check the real transfers end to end.
+A hand-run model check: only CheckVertices, Reach, kBoundsShift and DoubleScissor come from the
+SDK. The vertex transform, the rectangle expansion, the viewport without clipping and the 4x -> 1x
+transfer's sample order are Python copies of the plugin's code (VulkanRenderTargetCache's transfer
+shader, PipelineGeometryShader::kRectangleList, GetHostViewportInfo); a change there is not seen
+here. The game run's before/after resolves of the shadow map check the real transfers end to end.
 
 --control samples (the 1x pixel taken from sample j + 2i, a transposed transfer) must make it fail
 on the shapes with odd 1x edges: it prints "CONTROL SEEN" and exits 0 when it does, 1 when not.
@@ -81,8 +86,10 @@ int main() {
   char kind;
   while (std::scanf(" %c", &kind) == 1) {
     if (kind == 'S') {
-      unsigned id, n;
-      std::scanf("%u %u", &id, &n);
+      unsigned id, n, reach_bits;
+      std::scanf("%u %u %x", &id, &n, &reach_bits);
+      float reach;
+      std::memcpy(&reach, &reach_bits, 4);
       cv::Vertex vs[64];
       for (unsigned i = 0; i < n && i < 64; ++i) {
         unsigned x, y, z;
@@ -93,7 +100,11 @@ int main() {
         vs[i].w = 1.0f;
         vs[i].has_xy = vs[i].has_z = vs[i].has_w = true;
       }
-      std::printf("%u %s\n", id, cv::VerdictName(cv::CheckVertices(vs, n)));
+      std::printf("%u %s\n", id, cv::VerdictName(cv::CheckVertices(vs, n, reach, reach)));
+    } else if (kind == 'B') {
+      unsigned bound;
+      std::scanf("%u", &bound);
+      std::printf("%u %u %.1f\n", cv::kBoundsShift, cv::kScaleShift, cv::Reach(bound));
     } else if (kind == 'C') {
       unsigned offset, extent;
       std::scanf("%u %u", &offset, &extent);
@@ -132,6 +143,7 @@ SHAPES = [
     ("odd and even edges, z 1/3", rect(3.5, 7, 301, 400.5, 1.0 / 3.0), False),
     ("one 1x column", rect(10, 10, 10.5, 400, 0.6), False),
     ("one 1x row near the bottom", rect(0, 1262.5, 520, 1263, 0.9), False),
+    ("rows 1000-1264 (past 1024, a 4096 bound's old reach)", rect(0, 1000, 520, 1264, 0.4), False),
     ("two rectangles", rect(0, 0, 100, 50, 1.0) + rect(100, 0, 200, 50.5, 1.0), False),
     ("corners in another order", [(300.5, 9.0, 0.8), (17.0, 9.0, 0.8), (300.5, 1000.5, 0.8)], False),
     ("corners, right angle last", [(17.0, 9.0, 0.8), (300.5, 1000.5, 0.8), (300.5, 9.0, 0.8)], False),
@@ -141,14 +153,16 @@ SHAPES = [
     ("slanted", [(0.0, 0.0, 1.0), (100.0, 10.0, 1.0), (-10.0, 100.0, 1.0)], True),
     ("sloped depth", [(0.0, 0.0, 0.2), (100.0, 0.0, 0.4), (0.0, 100.0, 0.6)], True),
 ]
-lines = []
-for i, (name, verts, _) in enumerate(SHAPES):
-    lines.append("S %d %d %s" % (i, len(verts), " ".join("%08x %08x %08x" % (f32bits(x), f32bits(y), f32bits(z)) for x, y, z in verts)))
-verdicts = {}
-for line in harness(lines):
-    if line.strip():
-        i, verdict = line.split(" ", 1)
-        verdicts[int(i)] = verdict
+def verdicts_for(reach):
+    lines = []
+    for i, (name, verts, _) in enumerate(SHAPES):
+        lines.append("S %d %d %08x %s" % (i, len(verts), f32bits(reach), " ".join("%08x %08x %08x" % (f32bits(x), f32bits(y), f32bits(z)) for x, y, z in verts)))
+    verdicts = {}
+    for line in harness(lines):
+        if line.strip():
+            i, verdict = line.split(" ", 1)
+            verdicts[int(i)] = verdict
+    return verdicts
 
 SCISSORS = [("full", (0, 0, W4, H4)), ("inner", (13, 21, 387, 979))]  # x, y, width, height (4x pixels)
 doubled = {}
@@ -169,6 +183,13 @@ dev = v.vkCreateDevice(phy, v.VkDeviceCreateInfo(queueCreateInfoCount=1, pQueueC
 q = v.vkGetDeviceQueue(dev, family, 0)
 mem_props = v.vkGetPhysicalDeviceMemoryProperties(phy)
 MAX_VIEWPORT = min(props.limits.maxViewportDimensions[0], props.limits.maxViewportDimensions[1])
+# The device's bound and the Vulkan minimum (4096): the redirect's host viewport must still reach
+# every row of the view at the smallest bound a device may have.
+BOUNDS = sorted({MAX_VIEWPORT, 4096}, reverse=True)
+BOUNDS_SHIFT, SCALE_SHIFT, _ = harness(["B 4096"])[0].split()
+BOUNDS_SHIFT, SCALE_SHIFT = int(BOUNDS_SHIFT), int(SCALE_SHIFT)
+REACH = {b: float(harness(["B %d" % b])[0].split()[2]) for b in BOUNDS}
+print("bounds:", ", ".join("%d (reach %.0f)" % (b, REACH[b]) for b in BOUNDS), "bounds shift", BOUNDS_SHIFT, flush=True)
 
 
 def memory_type(bits, flags):
@@ -330,7 +351,7 @@ def strip(verts):
     return out
 
 
-def render(fmt, samples, verts, pixel_centre, scissor, scale):
+def render(fmt, samples, verts, pixel_centre, scissor, scale, bound):
     """One clear drawn on a fresh image of `samples` (1: twice the view's size): every sample's
     depth bits and stencil, (height, width, samples, 2) uint32."""
     width, height = W4 * (2 if samples == 1 else 1), H4 * (2 if samples == 1 else 1)
@@ -348,7 +369,7 @@ def render(fmt, samples, verts, pixel_centre, scissor, scale):
     render_pass, pipeline = draw_pipeline(fmt, samples)
     framebuffer = v.vkCreateFramebuffer(dev, v.VkFramebufferCreateInfo(renderPass=render_pass, attachmentCount=1, pAttachments=[views[0]], width=width, height=height, layers=1), None)
     # GetHostViewportInfo without clipping, at render scale `scale` with the bounds divided by it.
-    x_max = MAX_VIEWPORT >> (scale - 1)
+    x_max = bound >> (BOUNDS_SHIFT if scale > 1 else 0)
     extent_unscaled = min(8192, x_max // scale)
     offset_add = 0.5 if pixel_centre == "d3d" else 0.0
     ndc_scale = np.float32(2.0) / np.float32(extent_unscaled)
@@ -414,21 +435,22 @@ def stock_to_1x(s4):
 centres = ["d3d"] if args.quick else ["d3d", "opengl"]
 failures, refused_inexact, accepted, results = [], 0, 0, []
 for fmt_name, fmt in FORMATS:
-    empty = render(fmt, 1, [], "d3d", (0, 0, 2 * W4, 2 * H4), 2)
+    empty = render(fmt, 1, [], "d3d", (0, 0, 2 * W4, 2 * H4), 2, MAX_VIEWPORT)
     background = (int(empty[0, 0, 0, 0]), int(empty[0, 0, 0, 1]))
     assert np.all(empty[:, :, 0, 0] == background[0]) and background[1] == BACKGROUND_STENCIL
-    for centre in centres:
+    for bound, centre in [(b, c) for b in BOUNDS for c in centres]:
+        verdicts = verdicts_for(REACH[bound] - (0.5 if centre == "d3d" else 0.0))
         for scissor_name, scissor in SCISSORS:
             for i, (name, verts, expect_inexact) in enumerate(SHAPES):
-                stock = stock_to_1x(render(fmt, 4, verts, centre, scissor, 1))
-                owner = render(fmt, 1, verts, centre, doubled[scissor_name], 2)[:, :, 0, :]
+                stock = stock_to_1x(render(fmt, 4, verts, centre, scissor, 1, bound))
+                owner = render(fmt, 1, verts, centre, doubled[scissor_name], 2, bound)[:, :, 0, :]
                 differ = int(np.count_nonzero(np.any(stock != owner, axis=2)))
                 covered = int(np.count_nonzero(owner[:, :, 0] != np.uint32(background[0])))
                 stencil_kept = bool(np.all(owner[:, :, 1] == BACKGROUND_STENCIL) and np.all(stock[:, :, 1] == BACKGROUND_STENCIL))
                 takes = verdicts[i] == "on owner"
                 exact = differ == 0 and stencil_kept
-                line = "%-19s %-6s %-5s %-34s classifier %-9s %s (%d of %d 1x pixels differ, %d covered%s)" % (
-                    fmt_name, centre, scissor_name, name, verdicts[i], "exact" if exact else "NOT EXACT", differ, stock.shape[0] * stock.shape[1], covered,
+                line = "%-19s %5d %-6s %-5s %-34s classifier %-9s %s (%d of %d 1x pixels differ, %d covered%s)" % (
+                    fmt_name, bound, centre, scissor_name, name, verdicts[i], "exact" if exact else "NOT EXACT", differ, stock.shape[0] * stock.shape[1], covered,
                     "" if stencil_kept else ", stencil changed")
                 print(line, flush=True)
                 if takes:
