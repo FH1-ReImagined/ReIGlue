@@ -98,6 +98,7 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   VkPipelineLayout lease_layout_ = VK_NULL_HANDLE;
   VkPipeline lease_pipeline_ = VK_NULL_HANDLE;
   bool storage_ = false;  // vulkan_shadow_lease_write=storage
+  uint32_t bias_ = 0;     // keep/lease with FORZA_TEST_SHADOW_LEASE_PERTURB=depth+2 (test only)
   VkPipelineLayout storage_layout_ = VK_NULL_HANDLE;
   VkPipeline storage_pipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout poison_layout_ = VK_NULL_HANDLE;

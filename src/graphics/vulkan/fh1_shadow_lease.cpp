@@ -184,9 +184,11 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   // Test aids (never for play).
   sl::Perturb perturb = sl::Perturb::kNone;
   if (const char* p = std::getenv("FORZA_TEST_SHADOW_LEASE_PERTURB"); p && *p) {
-    if (!sl::ParsePerturb(p, &perturb) || mode != sl::Mode::kVerify) {
+    // depth+2 in every mode (keep and lease: the picture test must then see it), stale in verify.
+    if (!sl::ParsePerturb(p, &perturb) ||
+        (perturb == sl::Perturb::kStale && mode != sl::Mode::kVerify)) {
       REXGPU_WARN(
-          "FORZA_TEST_SHADOW_LEASE_PERTURB={}: only depth+2 or stale, and only with verify; no "
+          "FORZA_TEST_SHADOW_LEASE_PERTURB={}: only depth+2, or stale with verify; no "
           "perturbation",
           p);
       perturb = sl::Perturb::kNone;
@@ -208,6 +210,7 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   auto* lease =
       new Fh1ShadowLease(command_processor, mode, ranges, perturb, poison, alternate, evict);
   lease->storage_ = write != "copy" && mode != sl::Mode::kVerify;
+  lease->bias_ = perturb == sl::Perturb::kDepthPlus2 && mode != sl::Mode::kVerify ? 2 : 0;
   std::string list;
   for (uint32_t base : ranges)
     list += fmt::format("{}{:08X}", list.empty() ? "" : ", ", base);
@@ -553,7 +556,7 @@ bool Fh1ShadowLease::WriteLeaseStorage(VulkanRenderTargetCache& render_target_ca
                                    nullptr);
   const uint32_t w = p.facts.width, h = p.facts.height;
   PushConstants constants{{int32_t(p.source_x), int32_t(p.source_y), int32_t(w), int32_t(h)},
-                          {0, p.facts.x, p.facts.y, 0}};
+                          {bias_, p.facts.x, p.facts.y, 0}};
   commands.CmdVkPushConstants(storage_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants),
                               &constants);
   command_processor_.SubmitBarriers(true);
@@ -569,7 +572,7 @@ bool Fh1ShadowLease::WriteTextures(VulkanRenderTargetCache& render_target_cache,
     if (storage_ && WriteLeaseStorage(render_target_cache, texture_cache, *texture))
       continue;
     if (!buffer_written) {
-      if (!WriteLease(render_target_cache, 0))
+      if (!WriteLease(render_target_cache, bias_))
         return false;
       buffer_written = true;
     }
