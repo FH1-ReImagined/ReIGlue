@@ -25,6 +25,7 @@
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
+#include <rex/graphics/d3d12/fh1_readback_repeat.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/pipeline_cache.h>
 #include <rex/graphics/d3d12/primitive_processor.h>
@@ -384,6 +385,9 @@ class D3D12CommandProcessor : public CommandProcessor {
     uint32_t written_size[2] = {0, 0};
     uint32_t current_index = 0;
     uint64_t last_used_frame = 0;
+    // 1540 (FH1 #1229): resolve readback only, whether "some" has this key's resolve in guest
+    // memory and skipped its later copies (fh1_readback_repeat.h).
+    fh1_readback_repeat::KeyState repeat;
   };
   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
   // 1450 (FH1 #1093): d3d12_readback_release, a test switch for what happens to a readback
@@ -679,6 +683,10 @@ class D3D12CommandProcessor : public CommandProcessor {
   size_t readback_buffers_high_water_ = 0;
   size_t memexport_readback_buffers_high_water_ = 0;
   uint64_t readback_buffers_evicted_in_flight_ = 0;
+  // 1540 (FH1 #1229): resolve readback copies recorded and skipped (d3d12_readback_skip_repeats),
+  // for the log line.
+  uint64_t readback_copies_recorded_ = 0;
+  uint64_t readback_copies_skipped_ = 0;
   // 1450 (FH1 #1093): d3d12_readback_release and its delay, read once in SetupContext.
   ReadbackReleaseMode readback_release_mode_ = ReadbackReleaseMode::kNormal;
   uint64_t readback_release_delay_ = 0;

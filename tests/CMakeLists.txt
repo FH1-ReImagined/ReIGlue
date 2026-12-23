@@ -54,6 +54,12 @@ add_executable(d3d12_readback_lifetime_test d3d12_readback_lifetime_test.cpp)
 target_include_directories(d3d12_readback_lifetime_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/d3d12)
 add_test(NAME d3d12.readback_lifetime COMMAND d3d12_readback_lifetime_test)
 
+# FH1 (1540, #1229): which resolves Direct3D 12 copies back with readback_resolve = some, header
+# only.
+add_executable(d3d12_readback_repeat_test d3d12_readback_repeat_test.cpp)
+target_include_directories(d3d12_readback_repeat_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME d3d12.readback_repeat COMMAND d3d12_readback_repeat_test)
+
 # FH1 (1350, #1131): the device-lost report's draws after the unfinished one and the driver's
 # fault report in words, and taking VK_EXT_device_fault back out of the device creation, header
 # only.

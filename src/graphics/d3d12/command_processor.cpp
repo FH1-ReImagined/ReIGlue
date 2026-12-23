@@ -60,6 +60,14 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_resolve, false, "GPU/D3D12",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// 1540 (FH1 #1229): Vulkan's 0065 on Direct3D 12.
+REXCVAR_DEFINE_BOOL(d3d12_readback_skip_repeats, true, "GPU/D3D12",
+                    "readback_resolve = some: once a resolve is in guest memory, its later "
+                    "resolves (until it is unused for 60 frames) are not copied into a host "
+                    "readback buffer, as some never reads those copies (as on Vulkan). Off: every "
+                    "resolve is copied on the GPU, as before, for comparisons")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_box_filter, true, "GPU/D3D12",
                     "With draw resolution scaling, an unsigned 8:8:8:8 or 2:10:10:10 color copy to "
                     "guest memory gives each guest pixel the average of its host pixels (a photo, "
@@ -3280,6 +3288,29 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   ReadbackBuffer& rb = readback_buffers_[resolve_key];
   rb.last_used_frame = frame_current_;
 
+  ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
+  if (readback_mode != ReadbackResolveMode::kFull &&
+      IsReadbackWaitRange(written_address, written_length)) {
+    readback_mode = ReadbackResolveMode::kFull;  // 0411
+  }
+  // 1540 (FH1 #1229): "some" reads a key's copy only on its first resolve (and after it was
+  // evicted, 60 frames unused), so once that copy is in guest memory the later ones are never
+  // read: not recorded, as on Vulkan since 0065 (fh1_readback_repeat.h). last_used_frame is set
+  // above, so the key keeps its lifetime.
+  const bool some_mode = readback_mode == ReadbackResolveMode::kSome;
+  const fh1_readback_repeat::Step repeat_step =
+      fh1_readback_repeat::Decide(rb.repeat, some_mode, REXCVAR_GET(d3d12_readback_skip_repeats));
+  if (repeat_step == fh1_readback_repeat::Step::kSkip) {
+    fh1_readback_repeat::Apply(rb.repeat, repeat_step);
+    if (fh1_readback_lifetime::IsLogStep(++readback_copies_skipped_)) {
+      REXGPU_INFO(
+          "D3D12: readback_resolve some: {} resolve copies skipped so far (their keys are in "
+          "guest memory already), {} recorded (d3d12_readback_skip_repeats)",
+          readback_copies_skipped_, readback_copies_recorded_);
+    }
+    return true;
+  }
+
   uint32_t write_index = rb.current_index;
   uint32_t size = AlignReadbackBufferSize(written_length);
 
@@ -3489,12 +3520,10 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   }
   // 1390 (FH1 #1093): the submission with the copy, for EvictOldReadbackBuffers.
   rb.submission_written[write_index] = submission_current_;
+  // 1540: the slots hold this key's latest copies again.
+  fh1_readback_repeat::Apply(rb.repeat, repeat_step);
+  ++readback_copies_recorded_;
 
-  ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
-  if (readback_mode != ReadbackResolveMode::kFull &&
-      IsReadbackWaitRange(written_address, written_length)) {
-    readback_mode = ReadbackResolveMode::kFull;  // 0411
-  }
   bool use_delayed_sync =
       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
   uint32_t read_index = write_index;
@@ -3504,9 +3533,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     return true;
   }
 
+  // 1540: after skipped copies the other slot is older than the previous resolve ("fast" after a
+  // switch from "some"): wait and read this copy, as on a miss.
   bool is_cache_miss = false;
-  if (use_delayed_sync && (!rb.buffers[read_index] || written_length > rb.sizes[read_index] ||
-                           !rb.mapped_data[read_index])) {
+  if (use_delayed_sync &&
+      (repeat_step == fh1_readback_repeat::Step::kCopyFresh || !rb.buffers[read_index] ||
+       written_length > rb.sizes[read_index] || !rb.mapped_data[read_index])) {
     is_cache_miss = true;
     read_index = write_index;
     if (!AwaitAllQueueOperationsCompletion()) {
@@ -3520,6 +3552,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint8_t* destination = memory_->TranslatePhysical(written_address);
     if (destination) {
       std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
+      // 1540: this key is in guest memory now.
+      fh1_readback_repeat::CopiedToGuest(rb.repeat);
     }
   }
 
