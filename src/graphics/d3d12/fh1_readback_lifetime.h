@@ -11,16 +11,12 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "../fh1_readback_release.h"
+
 namespace rex::graphics::d3d12::fh1_readback_lifetime {
 
-// The submission whose completion the release of a buffer last written by
-// `last_written_submission` (0: never written) waits for, or 0 to release it now.
-// `completed_submission` is the newest submission the GPU has finished. Submissions count from 1,
-// the open one included, so a buffer written in the open submission waits for it.
-constexpr uint64_t ReleaseAfterSubmission(uint64_t last_written_submission,
-                                          uint64_t completed_submission) {
-  return last_written_submission > completed_submission ? last_written_submission : 0;
-}
+// The rule itself, shared with Vulkan (1500).
+using fh1_readback_release::ReleaseAfterSubmission;
 
 // Keeps in `high_water` the most keys a map held; true the first time that passes `cap` (to log
 // once).

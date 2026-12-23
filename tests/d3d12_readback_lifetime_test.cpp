@@ -1,8 +1,10 @@
 // FH1 (#1093, patch 1390): when a Direct3D 12 readback buffer that leaves its map may be
 // released (src/graphics/d3d12/fh1_readback_lifetime.h, header only, no GPU).
+// 1500: Vulkan has the same rule (src/graphics/fh1_readback_release.h).
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../fh1_readback_release.h"
 #include "fh1_readback_lifetime.h"
 
 #include <cassert>
@@ -31,6 +33,12 @@ int main() {
   assert(t::ReleaseAfterSubmission(46, 41) == 46);
   // Nothing finished yet (the first frames).
   assert(t::ReleaseAfterSubmission(1, 0) == 1);
+
+  // 1500: the same rule under the name the Vulkan command processor uses.
+  namespace shared = rex::graphics::fh1_readback_release;
+  static_assert(shared::ReleaseAfterSubmission(0, 41) == 0);
+  assert(shared::ReleaseAfterSubmission(41, 41) == 0);
+  assert(shared::ReleaseAfterSubmission(42, 41) == 42);
 
   // The high-water mark: the most keys, never lowered.
   size_t high = 0;
