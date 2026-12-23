@@ -308,6 +308,8 @@ class CommandProcessor {
   // Whether the written range meets readback_resolve_wait_range: a range a game reads on the CPU
   // right after resolving to it, which "some" and "fast" copy back as "full" does (0411).
   bool IsReadbackWaitRange(uint32_t written_address, uint32_t written_length) const;
+  // readback_resolve_wait_range itself ((address << 32) | length, 0: none).
+  uint64_t GetReadbackWaitRange() const;
   // Shared memexport readback enable state with backend legacy-flag override support.
   bool IsReadbackMemexportEnabled(bool legacy_backend_flag) const;
 

@@ -17,9 +17,28 @@
 // (kCopyFresh), which is newer than what "fast" would have read before. "full" (and a range in
 // readback_resolve_wait_range) always waits and reads the new copy.
 //
+// THE INVARIANT (with d3d12_readback_skip_repeats on): guest memory never gets older bytes of a
+// resolve than the path before 1540 gave it.
+// 1. For any order of modes, the resolves copied into guest memory are the old path's: the skip
+//    leaves out only copies "some" never reads (Decide, tested against a model of the old path).
+// 2. The mode of a resolve is decided when the GPU thread reaches it, but the game sets and
+//    releases readback_resolve_wait_range on its own thread, when it issues the commands: a
+//    resolve the game issued while the range covered it can reach the GPU thread after the
+//    release, and is then "some" (not copied: its key was copied under the range already), so
+//    guest memory keeps an earlier frame. That is the likely cause of FH1 #1229's bad photos (on
+//    an Intel UHD at 6 fps the first saved photo was the shutter's "TAKING PHOTO" frame in 3 of 7
+//    sessions with the switch on, 0 of 6 off): the old path had the same rule, but its extra GPU
+//    work changed which resolves came before the release. So a released range stays
+//    in force for kWaitRangeLingerFrames more frames of the GPU thread (WaitRangeLinger): more
+//    than the frames the game can have queued. That only adds copies (they wait for the GPU, as
+//    the range's own do), never removes one; ranges are set only while a picture is being made, so
+//    a frame without a wait range (the benchmark: 88 resolves a frame skipped) pays nothing.
+//
 // Header only, no Direct3D 12 types (tests/d3d12_readback_repeat_test.cpp).
 
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace rex::graphics::d3d12::fh1_readback_repeat {
 
@@ -59,6 +78,109 @@ constexpr void Apply(KeyState& key, Step step) {
 // readback_resolve_wait_range, followed by "some" never copied again before 1540 either).
 constexpr void CopiedToGuest(KeyState& key) {
   key.in_guest_memory = true;
+}
+
+// A readback_resolve_wait_range value: (address << 32) | length in bytes, 0 for none.
+constexpr bool RangeOverlaps(uint64_t range, uint32_t address, uint32_t length) {
+  const uint64_t start = range >> 32, range_length = uint32_t(range);
+  return range_length && length && address < start + range_length &&
+         start < uint64_t(address) + length;
+}
+
+// How many frames of the GPU thread a released wait range stays in force (invariant 2): the
+// game queues at most a few frames ahead of the GPU thread (Direct3D 12 keeps three in flight).
+constexpr uint64_t kWaitRangeLingerFrames = 8;
+
+// The wait range as the GPU thread saw it at its last resolve, and the one released last.
+struct WaitRangeLinger {
+  uint64_t seen = 0;
+  uint64_t released = 0;
+  uint64_t until_frame = 0;  // `released` covers the resolves of frames before this one
+};
+
+// Notes the range in force now (`current`) at the GPU thread's `frame`, and returns whether a
+// released range still covers [address, address + length). Called for every resolve readback,
+// so a release is seen at the first resolve after it.
+constexpr bool Lingers(WaitRangeLinger& linger, uint64_t current, uint64_t frame, uint32_t address,
+                       uint32_t length) {
+  if (current != linger.seen) {
+    if (linger.seen) {
+      linger.released = linger.seen;
+      linger.until_frame = frame + kWaitRangeLingerFrames;
+    }
+    linger.seen = current;
+  }
+  return linger.released && frame < linger.until_frame &&
+         RangeOverlaps(linger.released, address, length);
+}
+
+// FORZA_TEST_D3D12_READBACK_LOG (a test aid, read once): "all", or a guest physical range
+// "<address hex>+<length>" (length hex with 0x, else decimal), whose resolve readbacks get one
+// log line each, at most kKeyLogLines a session. Anything else (or nothing): off.
+constexpr uint32_t kKeyLogLines = 4000;
+struct KeyLogFilter {
+  bool on = false;
+  bool all = false;
+  uint64_t range = 0;  // as readback_resolve_wait_range
+};
+
+inline bool ParseNumber(std::string_view text, int base, uint64_t& value) {
+  if (text.empty() || text.size() > 16)
+    return false;
+  value = 0;
+  for (char c : text) {
+    int digit;
+    if (c >= '0' && c <= '9') {
+      digit = c - '0';
+    } else if (base == 16 && c >= 'a' && c <= 'f') {
+      digit = c - 'a' + 10;
+    } else if (base == 16 && c >= 'A' && c <= 'F') {
+      digit = c - 'A' + 10;
+    } else {
+      return false;
+    }
+    if (digit >= base)
+      return false;
+    value = value * uint64_t(base) + uint64_t(digit);
+  }
+  return true;
+}
+
+inline KeyLogFilter ParseKeyLogFilter(const char* value) {
+  KeyLogFilter filter;
+  if (!value)
+    return filter;
+  const std::string_view text(value);
+  if (text == "all") {
+    filter.on = filter.all = true;
+    return filter;
+  }
+  const size_t plus = text.find('+');
+  if (plus == std::string_view::npos)
+    return filter;
+  std::string_view address_text = text.substr(0, plus), length_text = text.substr(plus + 1);
+  if (address_text.size() > 2 && address_text[0] == '0' &&
+      (address_text[1] == 'x' || address_text[1] == 'X')) {
+    address_text.remove_prefix(2);
+  }
+  int length_base = 10;
+  if (length_text.size() > 2 && length_text[0] == '0' &&
+      (length_text[1] == 'x' || length_text[1] == 'X')) {
+    length_text.remove_prefix(2);
+    length_base = 16;
+  }
+  uint64_t address = 0, length = 0;
+  if (!ParseNumber(address_text, 16, address) || !ParseNumber(length_text, length_base, length) ||
+      address > 0x1FFFFFFF || !length || length > 0x20000000) {
+    return filter;
+  }
+  filter.on = true;
+  filter.range = (address << 32) | length;
+  return filter;
+}
+
+constexpr bool KeyLogWants(const KeyLogFilter& filter, uint32_t address, uint32_t length) {
+  return filter.on && (filter.all || RangeOverlaps(filter.range, address, length));
 }
 
 }  // namespace rex::graphics::d3d12::fh1_readback_repeat

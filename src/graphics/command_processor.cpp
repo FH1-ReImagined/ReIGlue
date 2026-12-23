@@ -291,6 +291,10 @@ ReadbackResolveMode CommandProcessor::GetReadbackResolveMode(
                                          : ReadbackResolveMode::kDisabled;
 }
 
+uint64_t CommandProcessor::GetReadbackWaitRange() const {
+  return REXCVAR_GET(readback_resolve_wait_range);
+}
+
 // 0411 (#552): "some" copies a range back only when its key is new, and "fast" a frame late;
 // a range the game resolves every frame and now and then reads on the CPU needs the wait.
 bool CommandProcessor::IsReadbackWaitRange(uint32_t written_address,

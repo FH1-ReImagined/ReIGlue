@@ -393,6 +393,37 @@ class D3D12CommandProcessor : public CommandProcessor {
   // 1540 (FH1 #1229): the resolve readback counts' log line, when `step` (a count reached 1 or a
   // power of two) or, with fh1_gpu_profile on, every 600 frames.
   void LogReadbackCounts(bool step);
+  // 1540 (test aid): FORZA_TEST_D3D12_READBACK_LOG, one line per resolve readback of the range
+  // it names (fh1_readback_repeat.h), written when IssueCopy_ReadbackResolvePath leaves.
+  struct ReadbackKeyLogEntry {
+    uint64_t key = 0;
+    uint32_t address = 0;
+    uint32_t length = 0;
+    uint32_t source = 0;  // copy_src_select: 0-3 color, 4 depth
+    uint32_t format = 0;
+    ReadbackResolveMode mode_asked = ReadbackResolveMode::kDisabled;
+    ReadbackResolveMode mode = ReadbackResolveMode::kDisabled;
+    const char* promotion = "";
+    bool in_guest_before = false;
+    const char* step = "copy";
+    bool gpu_copy = false;
+    const char* guest = "no";
+  };
+  class ReadbackKeyLogScope {
+   public:
+    explicit ReadbackKeyLogScope(D3D12CommandProcessor* processor) : processor_(processor) {}
+    ~ReadbackKeyLogScope() {
+      if (processor_)
+        processor_->LogReadbackKey(entry);
+    }
+    ReadbackKeyLogScope(const ReadbackKeyLogScope&) = delete;
+    ReadbackKeyLogScope& operator=(const ReadbackKeyLogScope&) = delete;
+    ReadbackKeyLogEntry entry;
+
+   private:
+    D3D12CommandProcessor* processor_;
+  };
+  void LogReadbackKey(const ReadbackKeyLogEntry& entry);
   // 1450 (FH1 #1093): d3d12_readback_release, a test switch for what happens to a readback
   // buffer that leaves its map or its slot. kNormal: released once its last copy is done (1390).
   // kKeep: never destroyed while the device lives; handed out again for the same size. kLate:
@@ -693,6 +724,14 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t readback_copies_skipped_ = 0;
   uint64_t readback_copies_to_guest_ = 0;
   uint64_t readback_counts_logged_frame_ = 0;
+  // 1540 (FH1 #1229): resolves made "full" by a released wait range (invariant 2 of
+  // fh1_readback_repeat.h), and that range.
+  uint64_t readback_copies_lingered_ = 0;
+  fh1_readback_repeat::WaitRangeLinger readback_wait_linger_;
+  // FORZA_TEST_D3D12_READBACK_LOG, read once in SetupContext, and its lines so far.
+  fh1_readback_repeat::KeyLogFilter readback_key_log_;
+  uint32_t readback_key_log_lines_ = 0;
+  uint64_t readback_key_log_dropped_ = 0;
   // 1450 (FH1 #1093): d3d12_readback_release and its delay, read once in SetupContext.
   ReadbackReleaseMode readback_release_mode_ = ReadbackReleaseMode::kNormal;
   uint64_t readback_release_delay_ = 0;

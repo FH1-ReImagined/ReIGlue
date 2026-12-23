@@ -94,7 +94,7 @@ def test_mode_worked_out_once_before_the_readback():
     flat = resolve_body()
     assert flat.count("GetReadbackResolveMode(") == 1
     assert flat.count("IsReadbackWaitRange(written_address,written_length)") == 1
-    mode = at(flat, "ReadbackResolveModereadback_mode=GetReadbackResolveMode(")
+    mode = at(flat, "constReadbackResolveModereadback_mode_asked=GetReadbackResolveMode(")
     wait_range = at(flat, "IsReadbackWaitRange(written_address,written_length)")
     decide = at(flat, "fh1_readback_repeat::Decide(rb.repeat,some_mode,")
     assert mode < wait_range < decide
@@ -148,7 +148,8 @@ def test_recorded_copy_fresh_read_and_guest_mark():
         "uint8_t*destination=memory_->TranslatePhysical(written_address);if(destination){"
         "std::memcpy(destination,static_cast<uint8_t*>(rb.mapped_data[read_index]),"
         "written_length);fh1_readback_repeat::CopiedToGuest(rb.repeat);"
-        "LogReadbackCounts(fh1_readback_lifetime::IsLogStep(++readback_copies_to_guest_));}}"
+        "LogReadbackCounts(fh1_readback_lifetime::IsLogStep(++readback_copies_to_guest_));"
+        'key_log.entry.guest=is_cache_miss?"yes(miss)":"yes";}}'
     )
     mark = at(flat, guest)
     assert flat.count("CopiedToGuest(") == 1
@@ -174,7 +175,9 @@ def test_counts_line_logs_all_three_counts():
     for count in ("readback_copies_to_guest_", "readback_copies_recorded_", "readback_copies_skipped_"):
         assert count in log, count
     flat = resolve_body()
-    assert "++readback_copies_recorded_;LogReadbackCounts(false);" in flat
+    assert (
+        "++readback_copies_recorded_;key_log.entry.gpu_copy=true;LogReadbackCounts(false);" in flat
+    )
 
 
 def test_key_state_lives_and_dies_with_the_entry():
@@ -188,3 +191,51 @@ def test_key_state_lives_and_dies_with_the_entry():
     assert "it=buffer_map.erase(it);" in evict
     rule = squash(read(RULE))
     assert "boolin_guest_memory=false;" in rule and "boolcopy_skipped=false;" in rule
+
+
+def test_released_wait_range_lingers_only_with_the_switch():
+    """Invariant 2 of fh1_readback_repeat.h: every resolve notes the wait range (so a release is
+    seen at once), and a released range makes a resolve full only with the switch on, only when
+    it is not full already, and is counted."""
+    flat = resolve_body()
+    note = at(
+        flat,
+        "constboolwait_range_lingers=fh1_readback_repeat::Lingers(readback_wait_linger_,"
+        "GetReadbackWaitRange(),frame_current_,written_address,written_length);",
+    )
+    promote = at(
+        flat,
+        "if(readback_mode!=ReadbackResolveMode::kFull){if(IsReadbackWaitRange(written_address,"
+        'written_length)){readback_mode=ReadbackResolveMode::kFull;promotion="waitrange";}'
+        "elseif(skip_repeats&&wait_range_lingers){readback_mode=ReadbackResolveMode::kFull;"
+        'promotion="releasedwaitrange";++readback_copies_lingered_;}}',
+    )
+    decide = at(flat, "fh1_readback_repeat::Decide(rb.repeat,some_mode,skip_repeats);")
+    assert note < promote < decide
+    assert at(flat, "constboolskip_repeats=REXCVAR_GET(d3d12_readback_skip_repeats);") < note
+    assert "readback_copies_lingered_" in squash(function_body(read(D3D12), "LogReadbackCounts"))
+
+
+def test_key_log_is_a_test_aid_off_by_default():
+    source = read(D3D12)
+    reads = [
+        (path, text.count('std::getenv("FORZA_TEST_D3D12_READBACK_LOG")'))
+        for path, text in all_sources()
+    ]
+    assert [(path, count) for path, count in reads if count] == [(D3D12, 1)]
+    setup = squash(function_body(source, "SetupContext"))
+    assert 'std::getenv("FORZA_TEST_D3D12_READBACK_LOG")' in setup
+    assert "readback_key_log_=fh1_readback_repeat::ParseKeyLogFilter(key_log_value);" in setup
+    flat = resolve_body()
+    # Off: one test of the filter, and the scope holds no processor, so it writes nothing.
+    assert (
+        "constboolkey_logged=fh1_readback_repeat::KeyLogWants(readback_key_log_,written_address,"
+        "written_length);ReadbackKeyLogScopekey_log(key_logged?this:nullptr);"
+    ) in flat
+    assert "if(key_logged){" in flat
+    header = squash(read(HEADER))
+    assert "~ReadbackKeyLogScope(){if(processor_)processor_->LogReadbackKey(entry);}" in header
+    log = squash(function_body(source, "LogReadbackKey"))
+    assert log.startswith("{if(readback_key_log_lines_>=fh1_readback_repeat::kKeyLogLines){")
+    rule = squash(read(RULE))
+    assert "constexpruint32_tkKeyLogLines=4000;" in rule
