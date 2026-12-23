@@ -30,6 +30,7 @@ DeferredCommandList::DeferredCommandList(const D3D12CommandProcessor& command_pr
 
 void DeferredCommandList::Reset() {
   command_stream_.clear();
+  fh1_draws_ = 0;
   fh1_fill_byte_ = DeferredStreamFillByte(REXCVAR_GET(fh1_deferred_stream_fill));
 }
 

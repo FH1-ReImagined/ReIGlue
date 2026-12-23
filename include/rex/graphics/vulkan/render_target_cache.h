@@ -1014,14 +1014,22 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::vector<Fh1StencilMaskSource> fh1_stencil_mask_sources_;
  public:
   // Depth transfers without stencil export: those whose stencil bit draws were conditional, and
-  // all of them (once a minute in the log).
-  void Fh1TakeStencilMaskStats(uint64_t& masked, uint64_t& total) {
+  // all of them (once a minute in the log). FH1 (1560): of the others, those that drew every bit
+  // because their submission's mask region was still in use by an older submission (busy:
+  // with a draw limit per submission, many submissions a frame), or full.
+  void Fh1TakeStencilMaskStats(uint64_t& masked, uint64_t& total, uint64_t& region_busy,
+                               uint64_t& region_full) {
     masked = fh1_stencil_masked_transfers_;
     total = fh1_stencil_bit_transfers_;
+    region_busy = fh1_stencil_mask_region_busy_;
+    region_full = fh1_stencil_mask_region_full_;
     fh1_stencil_masked_transfers_ = fh1_stencil_bit_transfers_ = 0;
+    fh1_stencil_mask_region_busy_ = fh1_stencil_mask_region_full_ = 0;
   }
+
  private:
   uint64_t fh1_stencil_masked_transfers_ = 0, fh1_stencil_bit_transfers_ = 0;
+  uint64_t fh1_stencil_mask_region_busy_ = 0, fh1_stencil_mask_region_full_ = 0;
 
   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> transfer_vertex_buffer_pool_;
   VkShaderModule transfer_passthrough_vertex_shader_ = VK_NULL_HANDLE;

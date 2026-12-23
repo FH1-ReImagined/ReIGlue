@@ -47,6 +47,7 @@
 #include "fh1_pipeline_lookahead.h"
 #include "fh1_scene_surface.h"
 #include "fh1_submission_watch.h"
+#include "../fh1_wine.h"
 #include "fh1_device_lost_trail.h"
 #include "../fh1_device_lost_report.h"
 #include <rex/ui/vulkan/fh1_breadcrumbs.h>
@@ -268,7 +269,9 @@ REXCVAR_DEFINE_BOOL(vulkan_readback_log_misses, false, "GPU/Vulkan",
 REXCVAR_DEFINE_INT32(vulkan_submission_draw_limit, -1, "GPU/Vulkan",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into Windows' 2 s GPU timeout): "
-                     "-1 = 1000 on integrated GPUs with a small carve-out, else none; 0 = none")
+                     "-1 = automatic: on Windows 100 on every integrated GPU, elsewhere 1000 on "
+                     "integrated GPUs with a small carve-out, else none; 0 = none; the log's "
+                     "start says which limit is in force")
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
@@ -833,7 +836,9 @@ constexpr int64_t kSlowSubmissionWaitMs = 2000;
 // One command processor per process; its thread alone touches these.
 fh1_submission_watch::Watch fh1_submission_watch_state;
 uint32_t fh1_draws_in_submission = 0;
-uint64_t fh1_submission_splits = 0;
+// FH1 (#1131): the device the automatic limit goes by (set at the context's setup) and the splits.
+fh1_submission_watch::Gpu fh1_submission_gpu;
+fh1_submission_watch::SplitCount fh1_split_count;
 
 // FORZA_TEST_SLOW_WAIT_MS=<n>: log waits for the GPU from n ms (at most one every 10 s), to
 // see the submissions' draws on a fast GPU.
@@ -1751,6 +1756,22 @@ bool VulkanCommandProcessor::SetupContext() {
   // FH1 (#268): the memory layout, before the first allocation it places (and, #858, before
   // the upload rings, which may go to host-visible device-local memory).
   fh1_device_memory::Get().Initialize(vulkan_device);
+  // FH1 (#268, #1131): the automatic draw limit per submission goes by the platform, the device
+  // type and the carve-out (fh1_submission_watch.h); the start-up line says which limit is in
+  // force and why.
+  {
+    fh1_submission_watch::Gpu gpu;
+    gpu.windows = REX_PLATFORM_WIN32 != 0;
+    gpu.wine = Fh1RunningUnderWine();
+    gpu.integrated = fh1_device_memory::Get().integrated_type();
+    gpu.small_carve_out = fh1_device_memory::Get().integrated();
+    gpu.test_cap = fh1_device_memory::Get().integrated_by_test_cap();
+    fh1_submission_gpu =
+        fh1_submission_watch::ApplyTestIntegrated(gpu, std::getenv("FORZA_TEST_INTEGRATED_GPU"));
+    REXGPU_INFO("{}", fh1_submission_watch::DescribeLimit("Vulkan", "vulkan_submission_draw_limit",
+                                                          REXCVAR_GET(vulkan_submission_draw_limit),
+                                                          fh1_submission_gpu));
+  }
   // 0681 (test only): the picture-test aids, when their environment variables are set.
   Fh1TestAidsSetup();
 
@@ -7323,14 +7344,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
   ++fh1_frame_cost::Current().draws;
-  // FH1 (#268): on integrated GPUs, at most so many draws in one submission. Not inside an
-  // occlusion query, which a submission's end would cut short.
-  if (submission_open_ && frame_open_ && !active_occlusion_query_.valid &&
-      fh1_submission_watch::ShouldSplit(
-          fh1_draws_in_submission,
-          fh1_submission_watch::DrawLimit(REXCVAR_GET(vulkan_submission_draw_limit),
-                                          fh1_device_memory::Get().integrated()))) {
-    if (EndSubmission(false)) ++fh1_submission_splits;
+  // FH1 (#268, #1131): at most so many draws in one submission (fh1_submission_watch.h: 100 on
+  // integrated GPUs on Windows by default). Put off inside an occlusion query, which a
+  // submission's end would cut short.
+  if (submission_open_ && frame_open_) {
+    const uint32_t limit = fh1_submission_watch::ChooseLimit(
+                               REXCVAR_GET(vulkan_submission_draw_limit), fh1_submission_gpu)
+                               .draws;
+    const uint32_t held = fh1_draws_in_submission;
+    if (fh1_submission_watch::Decide(held, limit, active_occlusion_query_.valid, false) ==
+            fh1_submission_watch::Split::kNow &&
+        EndSubmission(false) && fh1_split_count.Split(Fh1NowMs())) {
+      REXGPU_INFO("{}", fh1_submission_watch::SplitLine("Vulkan", held, limit, fh1_split_count));
+    }
   }
   ++fh1_draws_in_submission;
   const RegisterFile& regs = *register_file_;
@@ -10511,9 +10537,9 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
         const std::string context = fmt::format(
             " ({}; device-local {} of {} MB, system {} of {} MB; {} slow waits since the last "
             "report, {} submissions split)",
-            held.empty() ? std::string("no record") : held, memory.usage >> 20,
-            memory.budget >> 20, memory.system_usage >> 20, memory.system_budget >> 20,
-            fh1_submission_watch_state.TakeSlowWaits(), fh1_submission_splits);
+            held.empty() ? std::string("no record") : held, memory.usage >> 20, memory.budget >> 20,
+            memory.system_usage >> 20, memory.system_budget >> 20,
+            fh1_submission_watch_state.TakeSlowWaits(), fh1_split_count.splits());
         REXGPU_WARN("Vulkan: waited {} ms for submission {} to finish on the GPU{}", ms,
                     await_submission, context);
       }
@@ -11068,6 +11094,10 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
 
     fh1_submission_watch_state.Submitted(GetCurrentSubmission(), fh1_draws_in_submission,
                                          Fh1NowMs());
+    fh1_split_count.Ended(fh1_draws_in_submission,
+                          fh1_submission_watch::ChooseLimit(
+                              REXCVAR_GET(vulkan_submission_draw_limit), fh1_submission_gpu)
+                              .draws);
 
     assert_false(command_buffers_writable_.empty());
     CommandBuffer command_buffer = command_buffers_writable_.back();
@@ -11270,12 +11300,16 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
                       : std::string());
             }
             // FH1 (#640): vulkan_transfer_stencil_bit_mask.
-            uint64_t stencil_masked, stencil_transfers;
-            rt_cache->Fh1TakeStencilMaskStats(stencil_masked, stencil_transfers);
+            uint64_t stencil_masked, stencil_transfers, stencil_busy, stencil_full;
+            rt_cache->Fh1TakeStencilMaskStats(stencil_masked, stencil_transfers, stencil_busy,
+                                              stencil_full);
             if (stencil_transfers) {
-              REXGPU_INFO("Depth transfers without stencil export: {}, {} with the stencil bit "
-                          "draws conditional on the bits set in the source",
-                          stencil_transfers, stencil_masked);
+              REXGPU_INFO(
+                  "Depth transfers without stencil export: {}, {} with the stencil bit "
+                  "draws conditional on the bits set in the source; {} drew every bit "
+                  "because their submission's mask region was still in use, {} because "
+                  "it was full",
+                  stencil_transfers, stencil_masked, stencil_busy, stencil_full);
             }
           }
         },
