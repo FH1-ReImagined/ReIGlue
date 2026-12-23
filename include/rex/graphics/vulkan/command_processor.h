@@ -851,6 +851,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   fh1_clear_view::Counts fh1_clear_view_counts_;
   uint64_t fh1_clear_view_on_owner_total_ = 0;
   uint32_t fh1_clear_view_logged_ = 0;  // verdicts already logged once (bits)
+  bool fh1_clear_view_host_logged_ = false;  // the host setting that keeps views stock, once
   uint64_t fh1_clear_view_shader_hash_ = 0;  // the last vertex shader walked
   bool fh1_clear_view_shader_walked_ = false;
   bool fh1_clear_view_shader_from_fetch_ = false;
