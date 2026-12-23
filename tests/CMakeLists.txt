@@ -71,6 +71,41 @@ target_include_directories(d3d12_object_names_test PRIVATE ${PROJECT_SOURCE_DIR}
 add_test(NAME d3d12.object_names COMMAND d3d12_object_names_test)
 set_tests_properties(d3d12.object_names PROPERTIES TIMEOUT 60)
 
+# FH1 (1510, #1221): Direct3D's clear view on its 1x owner, the classifier's registers and
+# vertices, header only.
+add_executable(fh1_clear_view_test fh1_clear_view_test.cpp)
+target_include_directories(fh1_clear_view_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.clear_view COMMAND fh1_clear_view_test)
+
+# FH1 (1510, #1221, review): the shared parts with the plugin's own sources, no GPU: the
+# pass-through position walk, the CPU's run of the vertex shader (Memory maps 4.5 GB: its own
+# process), the render target cache's ownership query and Update's choice of the 1x key.
+add_executable(fh1_clear_view_shared_test fh1_clear_view_shared_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/xenos.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/fh1_clear_view_shader.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/interpreter.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/util/draw_extent_estimator.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/util/draw.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/render_target/cache.cpp)
+target_include_directories(fh1_clear_view_shared_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+target_compile_definitions(fh1_clear_view_shared_test PRIVATE
+    $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS>)
+target_link_libraries(fh1_clear_view_shared_test PRIVATE rexruntime)
+target_compile_options(fh1_clear_view_shared_test PRIVATE
+    -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+    -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS)
+set_target_properties(fh1_clear_view_shared_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME fh1.clear_view_shared COMMAND fh1_clear_view_shared_test)
+
 # FH1 (0690): the scene surface's scope, routing rule, resolve bands and switches, header only.
 add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
 target_include_directories(fh1_scene_pass_test PRIVATE ${PROJECT_SOURCE_DIR}/include)

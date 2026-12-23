@@ -25,6 +25,7 @@ set(REXGPU_XENOS_SOURCES
     fh1_scene_marks.cpp
     fh1_frame_cost_csv.cpp
     util/draw_extent_estimator.cpp
+    fh1_clear_view_shader.cpp
     util/draw.cpp
     packet_disassembler.cpp
     primitive_processor.cpp

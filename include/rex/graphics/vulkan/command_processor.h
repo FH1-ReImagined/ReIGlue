@@ -28,6 +28,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/fh1_clear_view.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
@@ -838,6 +839,20 @@ class VulkanCommandProcessor : public CommandProcessor {
                          uint32_t written_length);
   bool Fh1SynchronizeResolve(uint32_t address, uint32_t length);
   void Fh1NoteResolve(uint32_t address, uint32_t length);
+  // FH1 (1510, #1221): Direct3D's clear view drawn on its 1x owner (rex/graphics/fh1_clear_view.h).
+  // The verdict for the draw being recorded, from its registers, the host state and (with
+  // with_vertices) the CPU's run of its vertex shader; the counts for the minute line.
+  fh1_clear_view::Verdict Fh1ClearViewVerdict(const RegisterFile& regs, const Shader& vertex_shader,
+                                              bool pixel_shader, uint32_t normalized_color_mask,
+                                              reg::RB_DEPTHCONTROL normalized_depth_control,
+                                              bool with_vertices);
+  bool Fh1ClearViewHostAllows(const RegisterFile& regs);
+  fh1_clear_view::Counts fh1_clear_view_counts_;
+  uint64_t fh1_clear_view_on_owner_total_ = 0;
+  uint32_t fh1_clear_view_logged_ = 0;  // verdicts already logged once (bits)
+  uint64_t fh1_clear_view_shader_hash_ = 0;  // the last vertex shader walked
+  bool fh1_clear_view_shader_walked_ = false;
+  bool fh1_clear_view_shader_from_fetch_ = false;
   // FH1 (#380): ambient occlusion in the world's sun shadow mask (fh1_world_ao.cpp).
   struct Fh1WorldAo;
   Fh1WorldAo* fh1_world_ao_ = nullptr;
