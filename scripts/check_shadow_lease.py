@@ -17,7 +17,10 @@ the 0.5 carry and the top, ties of the rounding, random values, 0 and 1), runs
           SDK's own texture_load_depth_unorm shader (its SPIR-V from
           src/graphics/shaders/vulkan_spirv/texture_load_depth_unorm_cs.h) with the constants
           VulkanTextureCache gives it;
-  lease:  the SDK's own lease shader (kLeaseShader in src/graphics/vulkan/fh1_shadow_lease.cpp);
+  lease:  the SDK's own lease shaders (src/graphics/vulkan/fh1_shadow_lease.cpp): kLeaseShader into
+          a buffer (vulkan_shadow_lease_write=copy, which the texture cache's copy then puts in
+          the image) and kLeaseStorageShader into an R32_SFLOAT storage image (=storage), read
+          back with a copy;
 
 and compares every texel's 32 bits, for the rectangles the game resolves: the whole 1024x1024 (the
 car cascade), a 512x512 quadrant at (512, 512) (the atlas) and a 520x520 at (0, 0) (the near
@@ -61,10 +64,12 @@ RT_ORIGIN = (16, 48)
 STENCIL = 0x5A
 
 # --- the SDK's shaders ----------------------------------------------------------------------------
-lease_source = re.search(r'kLeaseShader\[\] = R"glsl\((.*?)\)glsl"', (args.sdk / "src/graphics/vulkan/fh1_shadow_lease.cpp").read_text(), re.S)
-if not lease_source:
-    sys.exit("kLeaseShader not found in fh1_shadow_lease.cpp")
-(temp / "lease.comp").write_text(lease_source.group(1))
+lease_cpp = (args.sdk / "src/graphics/vulkan/fh1_shadow_lease.cpp").read_text()
+for name, file in (("kLeaseShader", "lease.comp"), ("kLeaseStorageShader", "storage.comp")):
+    source = re.search(name + r'\[\] = R"glsl\((.*?)\)glsl"', lease_cpp, re.S)
+    if not source:
+        sys.exit(name + " not found in fh1_shadow_lease.cpp")
+    (temp / file).write_text(source.group(1))
 header = (args.sdk / "src/graphics/shaders/vulkan_spirv/texture_load_depth_unorm_cs.h").read_text()
 body = header[header.index("#endif"):]
 words = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{8})", body[body.index("{"):body.index("}")])]
@@ -105,7 +110,7 @@ void main() {
 """
 for name, text in (("dump.comp", DUMP), ("draw.vert", VERT), ("draw.frag", FRAG)):
     (temp / name).write_text(text)
-for name in ("lease.comp", "dump.comp", "draw.vert", "draw.frag"):
+for name in ("lease.comp", "storage.comp", "dump.comp", "draw.vert", "draw.frag"):
     subprocess.run([args.glslc, "--target-env=vulkan1.0", "-o", str(temp / (name + ".spv")), str(temp / name)], check=True)
 
 # --- the device -----------------------------------------------------------------------------------
@@ -206,6 +211,8 @@ def write_image(dset, binding, view):
 lease_depth_layout = set_layout([SI, SI])
 buffer_layout = set_layout([SB])
 lease_layout, lease_pipeline = compute_pipeline(temp / "lease.comp.spv", [lease_depth_layout, buffer_layout], 32)
+storage_image_layout = set_layout([v.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE])
+storage_layout, storage_pipeline = compute_pipeline(temp / "storage.comp.spv", [lease_depth_layout, storage_image_layout], 32)
 dump_set_layout = set_layout([SI, SI, SB])
 dump_layout, dump_pipeline = compute_pipeline(temp / "dump.comp.spv", [dump_set_layout], 16)
 # texture_load_depth_unorm: set 0 the host buffer, set 1 the guest memory, LoadConstants (40 bytes).
@@ -352,6 +359,50 @@ def run_lease(views, rect, bias):
     return np.frombuffer(bytes(out[2][:]), dtype=np.uint32).reshape(h, w).copy()
 
 
+def run_lease_storage(views, rect, texel_origin, bias):
+    """kLeaseStorageShader into a 1024x1024 R32_SFLOAT storage image at the texels, read back."""
+    x, y, w, h = rect
+    tx, ty = texel_origin
+    image = v.vkCreateImage(dev, v.VkImageCreateInfo(imageType=v.VK_IMAGE_TYPE_2D, format=v.VK_FORMAT_R32_SFLOAT, extent=v.VkExtent3D(SIZE, SIZE, 1), mipLevels=1, arrayLayers=1,
+                                                     samples=v.VK_SAMPLE_COUNT_1_BIT, tiling=v.VK_IMAGE_TILING_OPTIMAL,
+                                                     usage=v.VK_IMAGE_USAGE_STORAGE_BIT | v.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | v.VK_IMAGE_USAGE_TRANSFER_DST_BIT | v.VK_IMAGE_USAGE_SAMPLED_BIT,
+                                                     sharingMode=v.VK_SHARING_MODE_EXCLUSIVE, initialLayout=v.VK_IMAGE_LAYOUT_UNDEFINED), None)
+    req = v.vkGetImageMemoryRequirements(dev, image)
+    memory = v.vkAllocateMemory(dev, v.VkMemoryAllocateInfo(allocationSize=req.size, memoryTypeIndex=memory_type(req.memoryTypeBits, 0)), None)
+    v.vkBindImageMemory(dev, image, memory, 0)
+    view = v.vkCreateImageView(dev, v.VkImageViewCreateInfo(image=image, viewType=v.VK_IMAGE_VIEW_TYPE_2D, format=v.VK_FORMAT_R32_SFLOAT,
+                                                            subresourceRange=v.VkImageSubresourceRange(aspectMask=v.VK_IMAGE_ASPECT_COLOR_BIT, levelCount=1, layerCount=1)), None)
+    out = make_buffer(w * h * 4)
+    sets = [allocate(lease_depth_layout), allocate(storage_image_layout)]
+    v.vkUpdateDescriptorSets(dev, 3, [write_image(sets[0], 0, views[1]), write_image(sets[0], 1, views[2]),
+                                      v.VkWriteDescriptorSet(dstSet=sets[1], dstBinding=0, descriptorCount=1, descriptorType=v.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                             pImageInfo=[v.VkDescriptorImageInfo(imageView=view, imageLayout=v.VK_IMAGE_LAYOUT_GENERAL)])], 0, None)
+    color = v.VkImageSubresourceRange(aspectMask=v.VK_IMAGE_ASPECT_COLOR_BIT, levelCount=1, layerCount=1)
+
+    def record():
+        v.vkCmdPipelineBarrier(cmd, v.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, v.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, None, 0, None, 1, [v.VkImageMemoryBarrier(
+            srcAccessMask=0, dstAccessMask=v.VK_ACCESS_SHADER_WRITE_BIT, oldLayout=v.VK_IMAGE_LAYOUT_UNDEFINED, newLayout=v.VK_IMAGE_LAYOUT_GENERAL,
+            srcQueueFamilyIndex=v.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex=v.VK_QUEUE_FAMILY_IGNORED, image=image, subresourceRange=color)])
+        v.vkCmdBindPipeline(cmd, v.VK_PIPELINE_BIND_POINT_COMPUTE, storage_pipeline)
+        v.vkCmdBindDescriptorSets(cmd, v.VK_PIPELINE_BIND_POINT_COMPUTE, storage_layout, 0, 2, sets, 0, None)
+        v.vkCmdPushConstants(cmd, storage_layout, CS, 0, 32, v.ffi.new("int32_t[]", [x, y, w, h, bias, tx, ty, 0]))
+        v.vkCmdDispatch(cmd, (w + 7) // 8, (h + 7) // 8, 1)
+        v.vkCmdPipelineBarrier(cmd, v.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, v.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, None, 0, None, 1, [v.VkImageMemoryBarrier(
+            srcAccessMask=v.VK_ACCESS_SHADER_WRITE_BIT, dstAccessMask=v.VK_ACCESS_TRANSFER_READ_BIT, oldLayout=v.VK_IMAGE_LAYOUT_GENERAL, newLayout=v.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            srcQueueFamilyIndex=v.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex=v.VK_QUEUE_FAMILY_IGNORED, image=image, subresourceRange=color)])
+        v.vkCmdCopyImageToBuffer(cmd, image, v.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out[0], 1, [v.VkBufferImageCopy(
+            bufferOffset=0, bufferRowLength=w, bufferImageHeight=h, imageSubresource=v.VkImageSubresourceLayers(aspectMask=v.VK_IMAGE_ASPECT_COLOR_BIT, mipLevel=0, baseArrayLayer=0, layerCount=1),
+            imageOffset=v.VkOffset3D(tx, ty, 0), imageExtent=v.VkExtent3D(w, h, 1))])
+
+    submit(record)
+    v.vkFreeDescriptorSets(dev, descriptor_pool, 2, sets)
+    data = np.frombuffer(bytes(out[2][:]), dtype=np.uint32).reshape(h, w).copy()
+    v.vkDestroyImageView(dev, view, None)
+    v.vkDestroyImage(dev, image, None)
+    v.vkFreeMemory(dev, memory, None)
+    return data
+
+
 # The rectangles: (texel x, y, width, height) in the texture; the render target pixel is
 # RT_ORIGIN + the texel (the resolve copies pixel (x, y) to texel (x, y) of the destination).
 RECTS = [("car cascade 1024x1024", (0, 0, 1024, 1024)), ("atlas quadrant (512, 512) 512x512", (512, 512, 512, 512)), ("near cascade 520x520", (0, 0, 520, 520))]
@@ -372,24 +423,25 @@ for fmt_name, fmt in FORMATS:
         offsets = tiled_offset_2d(xx.astype(np.int64), yy.astype(np.int64), SIZE, 2) >> 2
         guest[offsets.ravel()] = words.ravel().byteswap()
         stock = run_load(guest)[ty:ty + h, tx:tx + w]
-        lease = run_lease(views, source, bias)
-        differ = int(np.count_nonzero(stock != lease))
-        compares += 1
         # The stock texels against the CPU's formula, as a check of the test itself.
         d = (words >> 8).astype(np.uint64)
         cpu = ((d + (d >> 23)).astype(np.float32) * np.float32(2.0 ** -24)).view(np.uint32)
         cpu_differ = int(np.count_nonzero(cpu != stock))
-        status = "exact" if differ == 0 else "%d of %d texels differ" % (differ, w * h)
-        print("%-19s %-34s lease vs stock: %s; stock vs the CPU formula: %d differ; distinct texels %d" % (
-            fmt_name, rect_name, status, cpu_differ, len(np.unique(stock))), flush=True)
-        if differ:
-            i = int(np.flatnonzero(stock != lease)[0])
-            print("    first: texel (%d, %d) lease %08X stock %08X" % (tx + i % w, ty + i // w, lease.ravel()[i], stock.ravel()[i]), flush=True)
-            seen += 1
-            if not args.control:
-                failures += 1
         if cpu_differ:
             failures += 1
+        for way in ("copy", "storage"):
+            lease = run_lease(views, source, bias) if way == "copy" else run_lease_storage(views, source, (tx, ty), bias)
+            differ = int(np.count_nonzero(stock != lease))
+            compares += 1
+            status = "exact" if differ == 0 else "%d of %d texels differ" % (differ, w * h)
+            print("%-19s %-34s %-7s lease vs stock: %s; stock vs the CPU formula: %d differ; distinct texels %d" % (
+                fmt_name, rect_name, way, status, cpu_differ, len(np.unique(stock))), flush=True)
+            if differ:
+                i = int(np.flatnonzero(stock != lease)[0])
+                print("    first: texel (%d, %d) lease %08X stock %08X" % (tx + i % w, ty + i // w, lease.ravel()[i], stock.ravel()[i]), flush=True)
+                seen += 1
+                if not args.control:
+                    failures += 1
 
 if args.control:
     if seen == compares and failures == 0:

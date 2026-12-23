@@ -37,6 +37,7 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "fh1_device_memory.h"
+#include "fh1_shadow_lease.h"
 
 REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
 
@@ -1331,6 +1332,15 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
   image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
   if (direct_upload)
     image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  // FH1 (1580): a texture the shadow lease writes with imageStore (vulkan_shadow_lease_write).
+  bool fh1_lease_storage = false;
+  if (fh1_shadow_lease::active) [[unlikely]] {
+    fh1_lease_storage = !direct_upload && !rectangular_cube &&
+                        static_cast<Fh1ShadowLease*>(fh1_shadow_lease::active)
+                            ->WantsStorage(*this, key, formats[0]);
+    if (fh1_lease_storage)
+      image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  }
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -1350,7 +1360,14 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
 
   VkImage image;
   VmaAllocation allocation;
-  if (VkResult result = CreateTextureImage(vma_allocator_, image_create_info, image, allocation)) {
+  VkResult create_result = CreateTextureImage(vma_allocator_, image_create_info, image, allocation);
+  if (create_result != VK_SUCCESS && fh1_lease_storage) [[unlikely]] {
+    // FH1 (1580): without the storage usage the shadow lease writes it through a copy.
+    fh1_lease_storage = false;
+    image_create_info.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    create_result = CreateTextureImage(vma_allocator_, image_create_info, image, allocation);
+  }
+  if (VkResult result = create_result) {
     // Storage usage or format reinterpretation may impose extra device limits.
     // A failed fast-path allocation must not prevent the original upload path.
     if (!direct_upload) {
@@ -1375,6 +1392,18 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
   }
 
   auto result = std::make_unique<VulkanTexture>(*this, key, image, allocation);
+  if (fh1_lease_storage) {
+    VkImageViewCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    info.image = image;
+    info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    info.format = formats[0];
+    info.subresourceRange =
+        ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+    VkImageView view;
+    if (dfn.vkCreateImageView(device, &info, nullptr, &view) == VK_SUCCESS)
+      result->set_fh1_lease_view(view);
+  }
   if (direct_upload) {
     VkImageViewCreateInfo info = {};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -2253,6 +2282,8 @@ VulkanTextureCache::VulkanTexture::~VulkanTexture() {
   Fh1DescriptorHandlesDestroyed();
   if (storage_view_)
     dfn.vkDestroyImageView(device, storage_view_, nullptr);
+  if (fh1_lease_view_)
+    dfn.vkDestroyImageView(device, fh1_lease_view_, nullptr);
   for (const auto& view_pair : views_) {
     dfn.vkDestroyImageView(device, view_pair.second, nullptr);
   }

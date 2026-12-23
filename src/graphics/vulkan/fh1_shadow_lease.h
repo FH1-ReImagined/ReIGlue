@@ -36,6 +36,11 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   void set_readback_fast(bool fast) { readback_fast_ = fast; }
 
   void TextureLoaded(void* texture) override;
+  // VulkanTextureCache::CreateTexture: whether this texture gets the storage usage, so that the
+  // lease writes it with imageStore (vulkan_shadow_lease_write=storage, keep and lease): a k_24_8
+  // texture of a listed range, R32_SFLOAT, plain 2D, unscaled.
+  bool WantsStorage(VulkanTextureCache& texture_cache, const VulkanTextureCache::TextureKey& key,
+                    VkFormat format) const;
 
  private:
   friend class VulkanRenderTargetCache;
@@ -71,6 +76,14 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   bool WriteLease(VulkanRenderTargetCache& render_target_cache, uint32_t bias);
   // The range's buffer into the texture's image at the rectangle.
   void CopyToTexture(VulkanTextureCache& texture_cache, VulkanTextureCache::Texture& texture);
+  // vulkan_shadow_lease_write=storage: the lease pass writing the texture's image itself (false
+  // when the texture has no storage view: then WriteLease and CopyToTexture).
+  bool WriteLeaseStorage(VulkanRenderTargetCache& render_target_cache,
+                         VulkanTextureCache& texture_cache, VulkanTextureCache::Texture& texture);
+  // Both ways: every texture of `textures` written (false: a GPU object could not be made).
+  bool WriteTextures(VulkanRenderTargetCache& render_target_cache,
+                     VulkanTextureCache& texture_cache,
+                     const std::vector<VulkanTextureCache::Texture*>& textures);
   // `lease` with FORZA_TEST_SHADOW_LEASE_POISON=1: the range's memory filled with zeros.
   void Poison(VulkanSharedMemory& shared_memory, uint32_t start, uint32_t length);
   // The facts of a texture for TextureTakesLease.
@@ -84,6 +97,9 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   bool failed_ = false;
   VkPipelineLayout lease_layout_ = VK_NULL_HANDLE;
   VkPipeline lease_pipeline_ = VK_NULL_HANDLE;
+  bool storage_ = false;  // vulkan_shadow_lease_write=storage
+  VkPipelineLayout storage_layout_ = VK_NULL_HANDLE;
+  VkPipeline storage_pipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout poison_layout_ = VK_NULL_HANDLE;
   VkPipeline poison_pipeline_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout compare_set_layout_ = VK_NULL_HANDLE;

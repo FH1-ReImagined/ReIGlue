@@ -219,6 +219,9 @@ class VulkanTextureCache final : public TextureCache {
     VkImage image() const { return image_; }
     VkImageView storage_view() const { return storage_view_; }
     void set_storage_view(VkImageView view) { storage_view_ = view; }
+    // FH1 (1580): the shadow lease's storage view (vulkan_shadow_lease_write=storage), or null.
+    VkImageView fh1_lease_view() const { return fh1_lease_view_; }
+    void set_fh1_lease_view(VkImageView view) { fh1_lease_view_ = view; }
 
     VulkanTexture* upload_texture() { return cube_upload_ ? cube_upload_.get() : this; }
     void SetCubeUpload(std::unique_ptr<VulkanTexture> texture) {
@@ -288,6 +291,7 @@ class VulkanTextureCache final : public TextureCache {
     }
 
     VkImageView storage_view_ = VK_NULL_HANDLE;
+    VkImageView fh1_lease_view_ = VK_NULL_HANDLE;
     VkImage image_;
     VmaAllocation allocation_;
 

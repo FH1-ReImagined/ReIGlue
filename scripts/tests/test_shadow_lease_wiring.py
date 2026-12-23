@@ -5,7 +5,7 @@ in one place (the Vulkan command processor's setup, from the setting) and is the
 sets fh1_shadow_lease::active; it is cleared at shutdown, before the caches. Off, the places that
 run in the game each test that null pointer once: a resolve (before the copy, and around the
 copy's invalidation), a texture load (before it is queued, and after it), a texture's
-destruction, a draw's memory export (only when the draw exports), the copy's readback path and
+destruction and creation, a draw's memory export (only when the draw exports), the copy's readback path and
 the swap. Nothing is added to a draw that exports nothing, no log line, nothing on Direct3D 12.
 
 Run with: python -m pytest scripts/tests/test_shadow_lease_wiring.py
@@ -20,6 +20,7 @@ HEADER = SRC / "graphics/fh1_shadow_lease.h"
 LEASE = SRC / "graphics/vulkan/fh1_shadow_lease.cpp"
 VULKAN = SRC / "graphics/vulkan/command_processor.cpp"
 VULKAN_RT = SRC / "graphics/vulkan/render_target_cache.cpp"
+VULKAN_TC = SRC / "graphics/vulkan/texture_cache.cpp"
 TEXTURES = SRC / "graphics/pipeline/texture/cache.cpp"
 TESTS_CMAKE = REPO_ROOT / "tests/CMakeLists.txt"
 
@@ -104,6 +105,11 @@ def test_off_each_place_tests_the_pointer_once():
     assert hook in body(tex, "boolTextureCache::CommitPreparedTextureLoad(")
     assert hook in body(tex, "TextureCache::Texture::~Texture()")
     assert tex.count(hook) == 3
+    # A texture's creation: only with the switch on can it get the storage usage.
+    vtc = code(VULKAN_TC)
+    create = body(vtc, "std::unique_ptr<TextureCache::Texture>VulkanTextureCache::CreateTexture(")
+    assert create.count("if(fh1_shadow_lease::active)[[unlikely]]{") == 1
+    assert vtc.count("fh1_shadow_lease::active") == 2
     cp = code(VULKAN)
     assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
     assert "fh1_shadow_lease_->set_readback_fast(" in body(cp, "boolVulkanCommandProcessor::IssueCopy()")
