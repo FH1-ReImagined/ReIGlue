@@ -65,6 +65,14 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_resolve, false, "GPU/D3D12",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// 1540 (FH1 #1229): Vulkan's 0065 on Direct3D 12.
+REXCVAR_DEFINE_BOOL(d3d12_readback_skip_repeats, true, "GPU/D3D12",
+                    "readback_resolve = some: once a resolve is in guest memory, its later "
+                    "resolves (until it is unused for 60 frames) are not copied into a host "
+                    "readback buffer, as some never reads those copies (as on Vulkan). Off: every "
+                    "resolve is copied on the GPU, as before, for comparisons")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_readback_box_filter, true, "GPU/D3D12",
                     "With draw resolution scaling, an unsigned 8:8:8:8 or 2:10:10:10 color copy to "
                     "guest memory gives each guest pixel the average of its host pixels (a photo, "
@@ -1083,6 +1091,34 @@ bool D3D12CommandProcessor::SetupContext() {
     rex::FlushLogging();
     std::fflush(nullptr);
     std::_Exit(kShaderPrebuildRefusedExitCode);
+  }
+  // 1540 (test only): FORZA_TEST_D3D12_READBACK_LOG=all|<address hex>+<length>, a line per resolve
+  // readback of that range (fh1_readback_repeat.h), read once.
+  {
+    const char* key_log_value = std::getenv("FORZA_TEST_D3D12_READBACK_LOG");
+    readback_key_log_ = fh1_readback_repeat::ParseKeyLogFilter(key_log_value);
+    readback_key_log_lines_ = 0;
+    readback_key_log_dropped_ = 0;
+    if (readback_key_log_.on) {
+      REXGPU_WARN(
+          "D3D12 readback key log on (FORZA_TEST_D3D12_READBACK_LOG={}, a test aid): one line per "
+          "resolve readback of those ranges, at most {}",
+          key_log_value, fh1_readback_repeat::kKeyLogLines);
+    } else if (key_log_value && *key_log_value) {
+      REXGPU_WARN(
+          "FORZA_TEST_D3D12_READBACK_LOG={}: only all or up to {} <address hex>+<length> separated "
+          "by commas turn it on; it stays off",
+          key_log_value, fh1_readback_repeat::kKeyLogRanges);
+    }
+    // FORZA_TEST_D3D12_READBACK_SKIP_BARRIER=1: a skipped resolve still records the shared
+    // memory's barrier to COPY_SOURCE (FH1 #1229, a measurement).
+    const char* skip_barrier_value = std::getenv("FORZA_TEST_D3D12_READBACK_SKIP_BARRIER");
+    readback_skip_barrier_ = skip_barrier_value && std::string_view(skip_barrier_value) == "1";
+    if (readback_skip_barrier_) {
+      REXGPU_WARN(
+          "FORZA_TEST_D3D12_READBACK_SKIP_BARRIER=1 (a test aid): a resolve readback skipped by "
+          "d3d12_readback_skip_repeats still records the shared memory barrier to COPY_SOURCE");
+    }
   }
   // 1600 (test only): FORZA_TEST_DXBC_SWITCH=off|on:<hash>[,<hash>...] (fh1_test_dxbc_switch.h),
   // read once, before any guest shader is translated.
@@ -3362,8 +3398,66 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
 
   bool is_scaled = texture_cache_->IsDrawResolutionScaled();
   uint64_t resolve_key = GetReadbackResolveKey(written_address, written_length);
+  const size_t readback_keys_before = readback_buffers_.size();
   ReadbackBuffer& rb = readback_buffers_[resolve_key];
+  // 1540 (test aid): whether the key was new (first seen, or back after its eviction) and how many
+  // frames since its last resolve, for the key log.
+  const bool key_new = readback_buffers_.size() != readback_keys_before;
+  const uint64_t key_gap = key_new ? 0 : frame_current_ - rb.last_used_frame;
   rb.last_used_frame = frame_current_;
+
+  // 1540 (test aid): the line of this resolve, written when this function leaves.
+  const bool key_logged =
+      fh1_readback_repeat::KeyLogWants(readback_key_log_, written_address, written_length);
+  ReadbackKeyLogScope key_log(key_logged ? this : nullptr);
+
+  const ReadbackResolveMode readback_mode_asked =
+      GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
+  ReadbackResolveMode readback_mode = readback_mode_asked;
+  const bool skip_repeats = REXCVAR_GET(d3d12_readback_skip_repeats);
+  const char* promotion = "";
+  if (readback_mode != ReadbackResolveMode::kFull &&
+      IsReadbackWaitRange(written_address, written_length)) {
+    readback_mode = ReadbackResolveMode::kFull;  // 0411
+    promotion = "wait range";
+  }
+  // 1540 (FH1 #1229): "some" reads a key's copy only on its first resolve (and after it was
+  // evicted, 60 frames unused), so once that copy is in guest memory the later ones are never
+  // read: not recorded, as on Vulkan since 0065 (fh1_readback_repeat.h). last_used_frame is set
+  // above, so the key keeps its lifetime.
+  const bool some_mode = readback_mode == ReadbackResolveMode::kSome;
+  if (key_logged) {
+    const auto log_copy_control = register_file_->Get<reg::RB_COPY_CONTROL>();
+    const auto log_dest_info = register_file_->Get<reg::RB_COPY_DEST_INFO>();
+    key_log.entry.key = resolve_key;
+    key_log.entry.address = written_address;
+    key_log.entry.length = written_length;
+    key_log.entry.source = uint32_t(log_copy_control.copy_src_select);
+    key_log.entry.format = uint32_t(log_dest_info.copy_dest_format);
+    key_log.entry.mode_asked = readback_mode_asked;
+    key_log.entry.mode = readback_mode;
+    key_log.entry.promotion = promotion;
+    key_log.entry.in_guest_before = rb.repeat.in_guest_memory;
+    key_log.entry.key_new = key_new;
+    key_log.entry.gap = key_gap;
+  }
+  const fh1_readback_repeat::Step repeat_step =
+      fh1_readback_repeat::Decide(rb.repeat, some_mode, skip_repeats);
+  key_log.entry.step = repeat_step == fh1_readback_repeat::Step::kSkip        ? "skip"
+                       : repeat_step == fh1_readback_repeat::Step::kCopyFresh ? "copy fresh"
+                                                                              : "copy";
+  if (repeat_step == fh1_readback_repeat::Step::kSkip) {
+    fh1_readback_repeat::Apply(rb.repeat, repeat_step);
+    LogReadbackCounts(fh1_readback_lifetime::IsLogStep(++readback_copies_skipped_));
+    if (readback_skip_barrier_) [[unlikely]] {
+      // 1540 (test aid): FORZA_TEST_D3D12_READBACK_SKIP_BARRIER=1: the barrier the copy had,
+      // without the copy (FH1 #1229, a measurement).
+      shared_memory_->UseAsCopySource();
+      SubmitBarriers();
+      key_log.entry.step = "skip (barrier)";
+    }
+    return true;
+  }
 
   uint32_t write_index = rb.current_index;
   uint32_t size = AlignReadbackBufferSize(written_length);
@@ -3574,12 +3668,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   }
   // 1390 (FH1 #1093): the submission with the copy, for EvictOldReadbackBuffers.
   rb.submission_written[write_index] = submission_current_;
+  // 1540: the slots hold this key's latest copies again.
+  fh1_readback_repeat::Apply(rb.repeat, repeat_step);
+  ++readback_copies_recorded_;
+  key_log.entry.gpu_copy = true;
+  LogReadbackCounts(false);
 
-  ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
-  if (readback_mode != ReadbackResolveMode::kFull &&
-      IsReadbackWaitRange(written_address, written_length)) {
-    readback_mode = ReadbackResolveMode::kFull;  // 0411
-  }
   bool use_delayed_sync =
       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
   uint32_t read_index = write_index;
@@ -3589,9 +3683,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     return true;
   }
 
+  // 1540: after skipped copies the other slot is older than the previous resolve ("fast" after a
+  // switch from "some"): wait and read this copy, as on a miss.
   bool is_cache_miss = false;
-  if (use_delayed_sync && (!rb.buffers[read_index] || written_length > rb.sizes[read_index] ||
-                           !rb.mapped_data[read_index])) {
+  if (use_delayed_sync &&
+      (repeat_step == fh1_readback_repeat::Step::kCopyFresh || !rb.buffers[read_index] ||
+       written_length > rb.sizes[read_index] || !rb.mapped_data[read_index])) {
     is_cache_miss = true;
     read_index = write_index;
     if (!AwaitAllQueueOperationsCompletion()) {
@@ -3605,6 +3702,10 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint8_t* destination = memory_->TranslatePhysical(written_address);
     if (destination) {
       std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
+      // 1540: this key is in guest memory now.
+      fh1_readback_repeat::CopiedToGuest(rb.repeat);
+      LogReadbackCounts(fh1_readback_lifetime::IsLogStep(++readback_copies_to_guest_));
+      key_log.entry.guest = is_cache_miss ? "yes (miss)" : "yes";
     }
   }
 
@@ -5457,6 +5558,64 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
   }
 
   return true;
+}
+
+void D3D12CommandProcessor::LogReadbackKey(const ReadbackKeyLogEntry& entry) {
+  // 1540 (test aid): FORZA_TEST_D3D12_READBACK_LOG, bounded to kKeyLogLines a session.
+  if (readback_key_log_lines_ >= fh1_readback_repeat::kKeyLogLines) {
+    if (!readback_key_log_dropped_++) {
+      REXGPU_INFO("D3D12 readback key log: {} lines written, the rest of the session not logged",
+                  readback_key_log_lines_);
+    }
+    return;
+  }
+  ++readback_key_log_lines_;
+  auto mode_name = [](ReadbackResolveMode mode) {
+    switch (mode) {
+      case ReadbackResolveMode::kFast:
+        return "fast";
+      case ReadbackResolveMode::kSome:
+        return "some";
+      case ReadbackResolveMode::kFull:
+        return "full";
+      default:
+        return "none";
+    }
+  };
+  REXGPU_INFO(
+      "D3D12 readback key: frame {}, key {:016X}, {:08X} +{}, {} format {}, {}, mode {}{}{}{}, "
+      "in guest memory before {}, {}, GPU copy {}, into guest memory {}",
+      frame_current_, entry.key, entry.address, entry.length,
+      entry.source >= 4 ? std::string("depth") : fmt::format("color{}", entry.source), entry.format,
+      entry.key_new ? std::string("new key")
+                    : fmt::format("{} frames since its last resolve", entry.gap),
+      mode_name(entry.mode_asked), entry.mode != entry.mode_asked ? " -> " : "",
+      entry.mode != entry.mode_asked ? mode_name(entry.mode) : "",
+      *entry.promotion ? fmt::format(" ({})", entry.promotion) : std::string(),
+      entry.in_guest_before ? "yes" : "no", entry.step, entry.gpu_copy ? "yes" : "no", entry.guest);
+}
+
+void D3D12CommandProcessor::LogReadbackCounts(bool step) {
+  // 1540 (FH1 #1229): the same route with d3d12_readback_skip_repeats off and on copies the same
+  // resolves into guest memory; the GPU copies are what the switch changes.
+  // At 1 and each power of two always (a few lines a session); every 600 frames only while the
+  // GPU profile (fh1_gpu_profile, a diagnostics switch) is on, so a measured run can be compared
+  // off and on by its guest copies without a line every few seconds in every player's log.
+  if (!step) {
+    if (frame_current_ < readback_counts_logged_frame_ + 600) {
+      return;
+    }
+    readback_counts_logged_frame_ = frame_current_;
+    if (!(rex::graphics::fh1_gpu_profile::PeriodS() > 0.0)) {
+      return;
+    }
+  }
+  readback_counts_logged_frame_ = frame_current_;
+  REXGPU_INFO(
+      "D3D12: resolve readback at frame {}: {} copies into guest memory, {} recorded on the GPU, "
+      "{} skipped (keys already in guest memory; d3d12_readback_skip_repeats {})",
+      frame_current_, readback_copies_to_guest_, readback_copies_recorded_,
+      readback_copies_skipped_, REXCVAR_GET(d3d12_readback_skip_repeats) ? "on" : "off");
 }
 
 void D3D12CommandProcessor::EvictOldReadbackBuffers(
