@@ -257,6 +257,14 @@ set_target_properties(mnk_close_deadlock_test PROPERTIES
 add_test(NAME input.mnk_close_deadlock COMMAND mnk_close_deadlock_test)
 set_tests_properties(input.mnk_close_deadlock PROPERTIES TIMEOUT 30)
 
+# Which guest users have a racing wheel, whatever device they used last (1370, FH1 #878).
+add_executable(input_wheel_users_test input_wheel_users_test.cpp)
+target_include_directories(input_wheel_users_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(input_wheel_users_test PRIVATE rexruntime)
+set_target_properties(input_wheel_users_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME input.wheel_users COMMAND input_wheel_users_test)
+
 # The shader disassembler with values that have no name (FH1 #808): a fetch opcode the GPU does
 # not define, an exec past the end of the microcode. No GPU: the plugin exports none of these, so
 # the test builds the parser and disassembler sources itself.
