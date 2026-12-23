@@ -55,6 +55,7 @@
 #include "../fh1_frame_cost_csv.h"
 #include "../fh1_pass_ledger.h"
 #include "../fh1_shadow_ceiling.h"
+#include "../fh1_test_a2m.h"
 #include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
 #if REX_PLATFORM_MAC
@@ -8749,6 +8750,8 @@ struct VulkanCommandProcessor::Fh1TestAids {
   // 1550: FORZA_TEST_SHADOW_CEILING (fh1_shadow_ceiling.h), and when its minute line was written.
   std::unique_ptr<fh1_shadow_ceiling::Ceiling> ceiling;
   int64_t ceiling_line_ms = 0;
+  // 1570: FORZA_TEST_A2M (fh1_test_a2m.h).
+  std::unique_ptr<fh1_test_a2m::Watch> a2m;
 };
 
 void VulkanCommandProcessor::Fh1TestAidsSetup() {
@@ -8772,10 +8775,23 @@ void VulkanCommandProcessor::Fh1TestAidsSetup() {
   if (ceiling_value && *ceiling_value && !ceiling && std::strcmp(ceiling_value, "0") != 0) {
     REXGPU_WARN("FORZA_TEST_SHADOW_CEILING={}: only 1 turns it on; it stays off", ceiling_value);
   }
-  if (!live && !dump && !ceiling) return;
+  // 1570: FORZA_TEST_A2M=log|off|nodither, the draws with alpha to mask logged (and changed).
+  const char* a2m_value = std::getenv("FORZA_TEST_A2M");
+  fh1_test_a2m::Mode a2m_mode = fh1_test_a2m::Mode::kLog;
+  const fh1_test_a2m::Parsed a2m_parsed = fh1_test_a2m::Parse(a2m_value, &a2m_mode);
+  const bool a2m = a2m_parsed == fh1_test_a2m::Parsed::kSet;
+  if (a2m_parsed == fh1_test_a2m::Parsed::kJunk) {
+    REXGPU_WARN("FORZA_TEST_A2M={}: only log, off or nodither turn it on; it stays off", a2m_value);
+  }
+  if (!live && !dump && !ceiling && !a2m) return;
   auto* aids = new Fh1TestAids;
   aids->photo_live = live;
   aids->warned_ms = Fh1NowMs();
+  if (a2m) {
+    aids->a2m = std::make_unique<fh1_test_a2m::Watch>(a2m_mode, fh1_test_a2m::NowMs());
+    fh1_test_a2m::active = aids->a2m.get();
+    REXGPU_WARN("{}", fh1_test_a2m::Watch::StartLine(a2m_mode));
+  }
   if (ceiling) {
     aids->ceiling = std::make_unique<fh1_shadow_ceiling::Ceiling>();
     aids->ceiling_line_ms = aids->warned_ms;
@@ -8819,6 +8835,9 @@ void VulkanCommandProcessor::Fh1TestAidsSetup() {
 void VulkanCommandProcessor::Fh1TestAidsShutdown() {
   if (!fh1_test_aids_) return;
   Fh1TestAids& a = *fh1_test_aids_;
+  if (a.a2m) {
+    fh1_test_a2m::active = nullptr;
+  }
   if (a.ceiling) {
     fh1_shadow_ceiling::active = nullptr;
     REXGPU_WARN("{}", a.ceiling->LastLine(double(Fh1NowMs() - a.ceiling_line_ms) * 1e-3));
@@ -9013,6 +9032,13 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
   if (a.ceiling && now - a.ceiling_line_ms >= 60000) {
     REXGPU_WARN("{}", a.ceiling->MinuteLine(double(now - a.ceiling_line_ms) * 1e-3));
     a.ceiling_line_ms = now;
+  }
+  // 1570: FORZA_TEST_A2M's count line every 10 s.
+  if (a.a2m) {
+    std::string a2m_line;
+    if (a.a2m->TakeLine(fh1_test_a2m::NowMs(), &a2m_line)) {
+      REXGPU_WARN("{}", a2m_line);
+    }
   }
   // A warning every 10 s while a switch is set.
   if (now - a.warned_ms < 10000) return;
@@ -12148,6 +12174,23 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   system_constants_.alpha_test_reference = rb_alpha_ref;
   uint32_t alpha_to_mask =
       rb_colorcontrol.alpha_to_mask_enable ? (rb_colorcontrol.value >> 24) | (UINT32_C(1) << 8) : 0;
+  // 1570 (test only): FORZA_TEST_A2M logs the draws with alpha to mask and may change the value.
+  if (fh1_test_a2m::Watch* const a2m = fh1_test_a2m::active) [[unlikely]] {
+    if (alpha_to_mask) {
+      fh1_test_a2m::DrawFacts a2m_facts;
+      a2m_facts.pixel_shader = active_pixel_shader() ? active_pixel_shader()->ucode_data_hash() : 0;
+      a2m_facts.colorcontrol = rb_colorcontrol.value;
+      a2m_facts.blendcontrol0 = regs[XE_GPU_REG_RB_BLENDCONTROL0];
+      a2m_facts.alpha_ref = regs[XE_GPU_REG_RB_ALPHA_REF];
+      a2m_facts.surface_info = rb_surface_info.value;
+      a2m_facts.color_info = regs[XE_GPU_REG_RB_COLOR_INFO];
+      std::string a2m_line;
+      alpha_to_mask = a2m->Draw(a2m_facts, alpha_to_mask, frame_current_, &a2m_line);
+      if (!a2m_line.empty()) {
+        REXGPU_WARN("{}", a2m_line);
+      }
+    }
+  }
   dirty |= system_constants_.alpha_to_mask != alpha_to_mask;
   system_constants_.alpha_to_mask = alpha_to_mask;
 

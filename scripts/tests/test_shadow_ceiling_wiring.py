@@ -80,7 +80,7 @@ def test_the_switch_is_read_once_in_the_test_aids_setup():
     assert "aids->ceiling=std::make_unique<fh1_shadow_ceiling::Ceiling>();" in made
     assert "fh1_shadow_ceiling::active=aids->ceiling.get();" in made
     assert "REXGPU_WARN(" in made
-    assert setup.index("if(!live&&!dump&&!ceiling)return;") < setup.index("if(ceiling){")
+    assert setup.index("if(!live&&!dump&&!ceiling&&!a2m)return;") < setup.index("if(ceiling){")
 
 
 def test_the_pointer_is_set_and_cleared_only_by_the_command_processor():
