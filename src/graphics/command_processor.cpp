@@ -3005,7 +3005,8 @@ bool CommandProcessor::ExecuteDraw(const DrawRecord& draw) {
           "D %u prim=%u n=%u src=%u vs=%016llX ps=%016llX surf=%08X mode=%08X c0=%08X c1=%08X "
           "c2=%08X c3=%08X mask=%08X depth=%08X dctl=%08X vte=%08X vp=%g,%g,%g,%g,%g,%g "
           "woff=%08X wsc=%08X,%08X ssc=%08X,%08X sc=%08X copy=%08X dest=%08X dpitch=%08X "
-          "dinfo=%08X binsel=%llX binmask=%llX tf0=%08X,%08X,%08X dma=%08X\n",
+          "dinfo=%08X binsel=%llX binmask=%llX tf0=%08X,%08X,%08X dma=%08X cc=%08X bc=%08X "
+          "aref=%08X\n",
           fh1_frame_trace::draws++, uint32_t(vgt_draw_initiator.prim_type),
           uint32_t(vgt_draw_initiator.num_indices), uint32_t(vgt_draw_initiator.source_select),
           (unsigned long long)(active_vertex_shader_ ? active_vertex_shader_->ucode_data_hash() : 0),
@@ -3025,7 +3026,10 @@ bool CommandProcessor::ExecuteDraw(const DrawRecord& draw) {
           (unsigned long long)bin_select_, (unsigned long long)bin_mask_,
           r[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], r[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 1],
           r[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 2],
-          is_indexed ? index_buffer_info.guest_base : 0u);
+          is_indexed ? index_buffer_info.guest_base : 0u,
+          // 1570 (FH1 #1235): alpha test and alpha to mask, blending, the alpha test reference.
+          r[XE_GPU_REG_RB_COLORCONTROL], r[XE_GPU_REG_RB_BLENDCONTROL0],
+          r[XE_GPU_REG_RB_ALPHA_REF]);
     }
     bool major_mode_explicit =
         xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);

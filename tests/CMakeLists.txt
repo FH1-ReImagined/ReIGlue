@@ -38,10 +38,30 @@ set_target_properties(fh1_gpu_profile_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME fh1.gpu_profile COMMAND fh1_gpu_profile_test)
 
+# FH1 (1470, #607): the allocator of the record batches and the deferred command streams (it
+# grows without writing the new elements), header only.
+add_executable(uninitialized_allocator_test uninitialized_allocator_test.cpp)
+target_include_directories(uninitialized_allocator_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME graphics.uninitialized_allocator COMMAND uninitialized_allocator_test)
+
 # FH1 (0681): the picture-test aids' parts without the GPU, header only.
 add_executable(fh1_test_aids_test fh1_test_aids_test.cpp)
 target_include_directories(fh1_test_aids_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.test_aids COMMAND fh1_test_aids_test)
+
+# FH1 (1550, #1233): FORZA_TEST_SHADOW_CEILING's rules and counts, header only.
+add_executable(fh1_shadow_ceiling_test fh1_shadow_ceiling_test.cpp)
+target_include_directories(fh1_shadow_ceiling_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.shadow_ceiling COMMAND fh1_shadow_ceiling_test)
+
+# FH1 (1570, #1235): FORZA_TEST_A2M's values, offsets, lines and counts, header only.
+add_executable(fh1_test_a2m_test fh1_test_a2m_test.cpp)
+target_include_directories(fh1_test_a2m_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.test_a2m COMMAND fh1_test_a2m_test)
+
+# FH1 (1600, #1235): FORZA_TEST_DXBC_SWITCH's values, hashes, forms and lines, header only.
+add_executable(fh1_test_dxbc_switch_test fh1_test_dxbc_switch_test.cpp)
+add_test(NAME fh1.test_dxbc_switch COMMAND fh1_test_dxbc_switch_test)
 
 # FH1 (1200, #995): which occlusion query events end a query in a tiled frame, header only.
 add_executable(occlusion_query_ends_test occlusion_query_ends_test.cpp)
@@ -60,6 +80,11 @@ add_executable(d3d12_readback_repeat_test d3d12_readback_repeat_test.cpp)
 target_include_directories(d3d12_readback_repeat_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME d3d12.readback_repeat COMMAND d3d12_readback_repeat_test)
 
+# FH1 (1560, #1131): the draw limit per GPU submission (both renderers' rule), header only.
+add_executable(fh1_submission_watch_test fh1_submission_watch_test.cpp)
+target_include_directories(fh1_submission_watch_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/vulkan)
+add_test(NAME fh1.submission_watch COMMAND fh1_submission_watch_test)
+
 # FH1 (1350, #1131): the device-lost report's draws after the unfinished one and the driver's
 # fault report in words, and taking VK_EXT_device_fault back out of the device creation, header
 # only.
@@ -76,6 +101,41 @@ add_executable(d3d12_object_names_test d3d12_object_names_test.cpp)
 target_include_directories(d3d12_object_names_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME d3d12.object_names COMMAND d3d12_object_names_test)
 set_tests_properties(d3d12.object_names PROPERTIES TIMEOUT 60)
+
+# FH1 (1510, #1221): Direct3D's clear view on its 1x owner, the classifier's registers and
+# vertices, header only.
+add_executable(fh1_clear_view_test fh1_clear_view_test.cpp)
+target_include_directories(fh1_clear_view_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME fh1.clear_view COMMAND fh1_clear_view_test)
+
+# FH1 (1510, #1221, review): the shared parts with the plugin's own sources, no GPU: the
+# pass-through position walk, the CPU's run of the vertex shader (Memory maps 4.5 GB: its own
+# process), the render target cache's ownership query and Update's choice of the 1x key.
+add_executable(fh1_clear_view_shared_test fh1_clear_view_shared_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/xenos.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/fh1_clear_view_shader.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/interpreter.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/util/draw_extent_estimator.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/util/draw.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/render_target/cache.cpp)
+target_include_directories(fh1_clear_view_shared_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+target_compile_definitions(fh1_clear_view_shared_test PRIVATE
+    $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS>)
+target_link_libraries(fh1_clear_view_shared_test PRIVATE rexruntime)
+target_compile_options(fh1_clear_view_shared_test PRIVATE
+    -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+    -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS)
+set_target_properties(fh1_clear_view_shared_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME fh1.clear_view_shared COMMAND fh1_clear_view_shared_test)
 
 # FH1 (0690): the scene surface's scope, routing rule, resolve bands and switches, header only.
 add_executable(fh1_scene_pass_test fh1_scene_pass_test.cpp)
@@ -227,6 +287,14 @@ set_target_properties(mnk_close_deadlock_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME input.mnk_close_deadlock COMMAND mnk_close_deadlock_test)
 set_tests_properties(input.mnk_close_deadlock PROPERTIES TIMEOUT 30)
+
+# Which guest users have a racing wheel, whatever device they used last (1370, FH1 #878).
+add_executable(input_wheel_users_test input_wheel_users_test.cpp)
+target_include_directories(input_wheel_users_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(input_wheel_users_test PRIVATE rexruntime)
+set_target_properties(input_wheel_users_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME input.wheel_users COMMAND input_wheel_users_test)
 
 # The shader disassembler with values that have no name (FH1 #808): a fetch opcode the GPU does
 # not define, an exec past the end of the microcode. No GPU: the plugin exports none of these, so

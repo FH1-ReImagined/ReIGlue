@@ -65,6 +65,7 @@ REXCVAR_DEFINE_UINT32(vulkan_pipeline_lookahead_ms, 8, "GPU/Vulkan",
 // primitive_processor.cpp.
 REXCVAR_DECLARE(bool, tessellated_strips_and_fans_as_lists);
 REXCVAR_DECLARE(bool, skip_adaptive_triangle_tessellation);
+REXCVAR_DECLARE(bool, vulkan_clear_view_on_owner);
 
 namespace rex::graphics::vulkan {
 
@@ -249,6 +250,23 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
   // #474: split, the draws run on the recorder while the decoder moves the cursor on.
   if (record_split()) {
     return;
+  }
+  // FH1 (1510): the walked draws are not the clear view being recorded (if it is one): its 1x
+  // answer is put back after the walk.
+  struct ClearViewHold {
+    VulkanRenderTargetCache* cache;
+    bool requested, on_owner;
+    ~ClearViewHold() {
+      if (cache && requested) {
+        cache->Fh1RequestClearViewOnOwner(true);
+        cache->Fh1SetClearViewOnOwner(on_owner);
+      }
+    }
+  } clear_view_hold{render_target_cache_.get(),
+                    render_target_cache_ && render_target_cache_->Fh1ClearViewRequested(),
+                    render_target_cache_ && render_target_cache_->Fh1ClearViewOnOwner()};
+  if (clear_view_hold.requested) {
+    render_target_cache_->Fh1RequestClearViewOnOwner(false);
   }
   const auto walk_start = std::chrono::steady_clock::now();
   auto& cursor = fh1_command_cursor::cursor;
@@ -493,11 +511,17 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
              : nullptr;
       uint32_t normalized_color_mask =
           ps ? draw_util::GetNormalizedColorMask(r, ps->writes_color_targets()) : 0;
+      // FH1 (1510): a clear view the classifier takes from its registers (its vertices are not run
+      // here) goes to its 1x owner's render pass.
+      const bool clear_view_on_owner =
+          is_rasterization_done && REXCVAR_GET(vulkan_clear_view_on_owner) &&
+          cp.Fh1ClearViewVerdict(r, *vs, ps != nullptr, normalized_color_mask,
+                                 normalized_depth_control,
+                                 false) == fh1_clear_view::Verdict::kOnOwner;
       VulkanRenderTargetCache::RenderPassKey render_pass_key;
-      if (!cp.render_target_cache_->PredictRenderPassKey(bindings, is_rasterization_done,
-                                                         normalized_depth_control,
-                                                         normalized_color_mask,
-                                                         render_pass_key)) {
+      if (!cp.render_target_cache_->PredictRenderPassKey(
+              bindings, is_rasterization_done, normalized_depth_control, normalized_color_mask,
+              render_pass_key, clear_view_on_owner)) {
         return End::kQueueEnd;
       }
       if (pipelines.QueuePipelineAhead(vertex_shader_translation, pixel_shader_translation,

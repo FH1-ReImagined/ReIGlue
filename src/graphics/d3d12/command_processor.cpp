@@ -10,9 +10,12 @@
  */
 
 #include "../vulkan/fh1_submission_watch.h"
+#include "../fh1_wine.h"
 #include "fh1_readback_lifetime.h"
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
+#include "../fh1_test_a2m.h"
+#include "../fh1_test_dxbc_switch.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -27,6 +30,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/util/fh1_hud.h>
 REXCVAR_DECLARE(bool, forza_present_16_9);
+REXCVAR_DECLARE(bool, dxbc_switch);  // dxbc_translator.cpp (1600's start line)
 REXCVAR_DECLARE(double, forza_ultrawide_hud_edge_shift);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_x);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_y);
@@ -34,6 +38,7 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_x);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
+#include <rex/platform.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/d3d12/graphics_system.h>
@@ -106,7 +111,8 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_address_log, false, "GPU/D3D12",
 REXCVAR_DEFINE_INT32(d3d12_submission_draw_limit, -1, "GPU/D3D12",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into Windows' 2 s GPU timeout): "
-                     "-1 = 1000 on integrated (UMA) GPUs, else none; 0 = none")
+                     "-1 = automatic: 100 on integrated (UMA) GPUs, else none; 0 = none; the "
+                     "log's start says which limit is in force")
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
@@ -122,6 +128,18 @@ namespace {
 // profile and every hook below is a test of that.
 Fh1GpuProfile fh1_d3d12_gpu_profile;
 bool fh1_d3d12_gpu_profile_shaders = false;
+
+// FH1 (#725, #1131): the draws of the open submission (guest draws, copies included; the host
+// draws the deferred command list holds are counted there), the device the automatic limit goes
+// by (set at the context's setup) and the splits (fh1_submission_watch.h).
+uint32_t fh1_draws_in_submission = 0;
+vulkan::fh1_submission_watch::Gpu fh1_submission_gpu;
+vulkan::fh1_submission_watch::SplitCount fh1_split_count;
+int64_t Fh1D3D12NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 // The zone of a draw's render pass: the guest's surface (pitch, MSAA, the depth and color formats
 // the draw uses, as RenderTargetCache::Update chooses them), the same on both render target paths
@@ -1074,6 +1092,30 @@ bool D3D12CommandProcessor::SetupContext() {
     std::fflush(nullptr);
     std::_Exit(kShaderPrebuildRefusedExitCode);
   }
+  // 1600 (test only): FORZA_TEST_DXBC_SWITCH=off|on:<hash>[,<hash>...] (fh1_test_dxbc_switch.h),
+  // read once, before any guest shader is translated.
+  {
+    const char* dxbc_switch_value = std::getenv("FORZA_TEST_DXBC_SWITCH");
+    fh1_test_dxbc_switch::Choice dxbc_switch_choice;
+    switch (fh1_test_dxbc_switch::Parse(dxbc_switch_value, &dxbc_switch_choice)) {
+      case fh1_test_dxbc_switch::Parsed::kSet:
+        if (!fh1_test_dxbc_switch::active) {
+          fh1_test_dxbc_switch::storage = std::move(dxbc_switch_choice);
+          fh1_test_dxbc_switch::active = &fh1_test_dxbc_switch::storage;
+          REXGPU_WARN("{}", fh1_test_dxbc_switch::StartLine(fh1_test_dxbc_switch::storage,
+                                                            REXCVAR_GET(dxbc_switch)));
+        }
+        break;
+      case fh1_test_dxbc_switch::Parsed::kJunk:
+        REXGPU_WARN(
+            "FORZA_TEST_DXBC_SWITCH={}: only off:<hash>[,<hash>...] or on:<hash>[,<hash>...] "
+            "(guest shader hashes, hex) turn it on; it stays off",
+            dxbc_switch_value);
+        break;
+      default:
+        break;
+    }
+  }
   if (!CommandProcessor::SetupContext()) {
     REXGPU_ERROR("Failed to initialize base command processor context");
     return false;
@@ -1880,6 +1922,27 @@ bool D3D12CommandProcessor::SetupContext() {
 
   occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
 
+  // FH1 (#725, #1131): the automatic draw limit per submission goes by whether the device shares
+  // system memory (an integrated GPU: D3D12_FEATURE_ARCHITECTURE.UMA) and the platform; the
+  // start-up line says which limit is in force and why.
+  {
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
+    const bool uma = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,
+                                                           &architecture, sizeof(architecture))) &&
+                     architecture.UMA;
+    vulkan::fh1_submission_watch::Gpu gpu;
+    gpu.windows = REX_PLATFORM_WIN32 != 0;
+    gpu.wine = Fh1RunningUnderWine();
+    gpu.integrated = gpu.small_carve_out = uma;
+    // WARP (d3d12_adapter = -2) reports UMA: named as what it is in the start-up line.
+    gpu.software = provider.GetAdapterVendorID() == ui::GraphicsProvider::GpuVendorID::kMicrosoft;
+    fh1_submission_gpu = vulkan::fh1_submission_watch::ApplyTestIntegrated(
+        gpu, std::getenv("FORZA_TEST_INTEGRATED_GPU"));
+    REXGPU_INFO("{}", vulkan::fh1_submission_watch::DescribeLimit(
+                          "Direct3D 12", "d3d12_submission_draw_limit",
+                          REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu));
+  }
+
   // FH1 (#1085): fh1_gpu_profile, when set and the direct queue has timestamps (else a warning,
   // once, and off).
   if (rex::graphics::fh1_gpu_profile::PeriodS() > 0.0 &&
@@ -1893,11 +1956,36 @@ bool D3D12CommandProcessor::SetupContext() {
   // Just not to expose uninitialized memory.
   std::memset(&system_constants_, 0, sizeof(system_constants_));
 
+  // 1570 (test only): FORZA_TEST_A2M=log|off|nodither (fh1_test_a2m.h), read once.
+  {
+    const char* a2m_value = std::getenv("FORZA_TEST_A2M");
+    fh1_test_a2m::Mode a2m_mode = fh1_test_a2m::Mode::kLog;
+    switch (fh1_test_a2m::Parse(a2m_value, &a2m_mode)) {
+      case fh1_test_a2m::Parsed::kSet:
+        if (!fh1_test_a2m::active) {
+          fh1_test_a2m::active = new fh1_test_a2m::Watch(a2m_mode, fh1_test_a2m::NowMs());
+          REXGPU_WARN("{}", fh1_test_a2m::Watch::StartLine(a2m_mode));
+        }
+        break;
+      case fh1_test_a2m::Parsed::kJunk:
+        REXGPU_WARN("FORZA_TEST_A2M={}: only log, off or nodither turn it on; it stays off",
+                    a2m_value);
+        break;
+      default:
+        break;
+    }
+  }
+
   return true;
 }
 
 void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  // 1570: FORZA_TEST_A2M's state, if it was set.
+  if (fh1_test_a2m::active) {
+    delete fh1_test_a2m::active;
+    fh1_test_a2m::active = nullptr;
+  }
   // FH1 (#1085): the GPU is done with the profile's queries.
   deferred_command_list_.SetFh1GpuProfile(nullptr);
   fh1_d3d12_gpu_profile.Shutdown();
@@ -2181,6 +2269,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   SCOPE_profile_cpu_f("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
+
+  // 1570: FORZA_TEST_A2M's count line every 10 s while it is set.
+  if (fh1_test_a2m::Watch* const a2m = fh1_test_a2m::active) [[unlikely]] {
+    std::vector<std::string> a2m_lines;
+    if (a2m->TakeLines(fh1_test_a2m::NowMs(), &a2m_lines)) {
+      for (const std::string& a2m_line : a2m_lines) {
+        REXGPU_WARN("{}", a2m_line);
+      }
+    }
+  }
 
   if (!graphics_system_)
     return;
@@ -2563,22 +2661,6 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
 }
 
-namespace {
-// FH1 (#725): the draws of the open submission, and how many submissions were ended early.
-uint32_t fh1_draws_in_submission = 0;
-uint64_t fh1_submission_splits = 0;
-// Whether the device shares system memory (an integrated GPU): D3D12_FEATURE_ARCHITECTURE.UMA.
-bool Fh1Uma(ID3D12Device* device) {
-  static const bool uma = [device] {
-    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
-    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture,
-                                                 sizeof(architecture))) &&
-           architecture.UMA;
-  }();
-  return uma;
-}
-}  // namespace
-
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
@@ -2591,25 +2673,28 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     ++fh1_frame_cost::Current().draws;
   }
 
-  ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
 
-  // FH1 (#725): as Vulkan's vulkan_submission_draw_limit (#268), on integrated GPUs at most so many
-  // draws in one submission, so that no single ExecuteCommandLists runs past Windows' 2 s GPU
-  // timeout (an Intel UHD drew frames of up to 1.2 s and lost the device as a race started). Not
-  // inside an occlusion query, which the submission's end would cut short, nor while pipelines
-  // are still being created for it (they have to be ready when it is submitted).
-  if (submission_open_ && frame_open_ && !active_occlusion_query_.valid &&
-      CanEndSubmissionImmediately() &&
-      vulkan::fh1_submission_watch::ShouldSplit(
-          fh1_draws_in_submission,
-          vulkan::fh1_submission_watch::DrawLimit(REXCVAR_GET(d3d12_submission_draw_limit),
-                                                  Fh1Uma(device)))) {
-    if (EndSubmission(false) && (++fh1_submission_splits == 1 ||
-                                 fh1_submission_splits % 10000 == 0)) {
-      REXGPU_INFO("D3D12: ended a submission after {} draws on an integrated GPU ({} so far, "
-                  "d3d12_submission_draw_limit)",
-                  fh1_draws_in_submission, fh1_submission_splits);
+  // FH1 (#725, #1131): as Vulkan's vulkan_submission_draw_limit (#268), at most so many draws in
+  // one submission (fh1_submission_watch.h: 100 on integrated GPUs on Windows by default), so that
+  // no single ExecuteCommandLists runs past Windows' 2 s GPU timeout (an Intel UHD drew frames of
+  // up to 1.2 s and lost the device as a race started; a Vega APU hung at 1000). Held: the guest
+  // draws or the host draws the list holds (render target transfers and clears are host draws of
+  // their own), whichever is more. Put off inside an occlusion query, which the submission's end
+  // would cut short, and while pipelines are still being created (ending the submission waits for
+  // them) until it holds twice the limit.
+  if (submission_open_ && frame_open_) {
+    namespace watch = vulkan::fh1_submission_watch;
+    const uint32_t limit =
+        watch::ChooseLimit(REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu).draws;
+    const uint32_t held = std::max(fh1_draws_in_submission, deferred_command_list_.fh1_draws());
+    if (watch::ShouldSplit(held, limit)) {
+      const bool creating_pipelines = !CanEndSubmissionImmediately();
+      if (watch::Decide(held, limit, active_occlusion_query_.valid, creating_pipelines) ==
+              watch::Split::kNow &&
+          EndSubmission(false) && fh1_split_count.Split(Fh1D3D12NowMs(), creating_pipelines)) {
+        REXGPU_INFO("{}", watch::SplitLine("Direct3D 12", held, limit, fh1_split_count));
+      }
     }
   }
   ++fh1_draws_in_submission;
@@ -4045,6 +4130,11 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         command_allocator_writable_first_->command_allocator;
     command_allocator->Reset();
     command_list_->Reset(command_allocator, nullptr);
+    // FH1 (#1131): a submission that held more than the draw limit (put off, see IssueDraw).
+    fh1_split_count.Ended(std::max(fh1_draws_in_submission, deferred_command_list_.fh1_draws()),
+                          vulkan::fh1_submission_watch::ChooseLimit(
+                              REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu)
+                              .draws);
     deferred_command_list_.Execute(command_list_, command_list_1_);
     command_list_->Close();
     ID3D12CommandList* execute_command_lists[] = {command_list_};
@@ -4472,6 +4562,38 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
   system_constants_.alpha_test_reference = rb_alpha_ref;
   uint32_t alpha_to_mask =
       rb_colorcontrol.alpha_to_mask_enable ? (rb_colorcontrol.value >> 24) | (1 << 8) : 0;
+  // 1570 (test only): FORZA_TEST_A2M logs the draws with alpha to mask and may change the value.
+  if (fh1_test_a2m::Watch* const a2m = fh1_test_a2m::active) [[unlikely]] {
+    if (alpha_to_mask) {
+      fh1_test_a2m::DrawFacts a2m_facts;
+      const Shader* const a2m_ps = active_pixel_shader();
+      a2m_facts.pixel_shader = a2m_ps ? a2m_ps->ucode_data_hash() : 0;
+      a2m_facts.vertex_shader =
+          active_vertex_shader() ? active_vertex_shader()->ucode_data_hash() : 0;
+      a2m_facts.writes_color0 =
+          a2m_ps && a2m_ps->is_ucode_analyzed() ? int(a2m_ps->writes_color_target(0)) : -1;
+      a2m_facts.colorcontrol = rb_colorcontrol.value;
+      a2m_facts.color_mask = regs[XE_GPU_REG_RB_COLOR_MASK];
+      a2m_facts.depthcontrol = regs[XE_GPU_REG_RB_DEPTHCONTROL];
+      // The draw's own choice of the host pixel shader, made again with the same calls (IssueDraw):
+      // only with rasterization, in the colour+depth EDRAM mode, when the shader is needed.
+      const xenos::EdramMode a2m_edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+      a2m_facts.edram_mode = uint32_t(a2m_edram_mode);
+      a2m_facts.host_pixel_shader =
+          int(a2m_ps && draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal) &&
+              a2m_edram_mode == xenos::EdramMode::kColorDepth && a2m_ps->is_ucode_analyzed() &&
+              draw_util::IsPixelShaderNeededWithRasterization(*a2m_ps, regs));
+      a2m_facts.blendcontrol0 = regs[XE_GPU_REG_RB_BLENDCONTROL0];
+      a2m_facts.alpha_ref = regs[XE_GPU_REG_RB_ALPHA_REF];
+      a2m_facts.surface_info = rb_surface_info.value;
+      a2m_facts.color_info = regs[XE_GPU_REG_RB_COLOR_INFO];
+      std::string a2m_line;
+      alpha_to_mask = a2m->Draw(a2m_facts, alpha_to_mask, frame_current_, &a2m_line);
+      if (!a2m_line.empty()) {
+        REXGPU_WARN("{}", a2m_line);
+      }
+    }
+  }
   dirty |= system_constants_.alpha_to_mask != alpha_to_mask;
   system_constants_.alpha_to_mask = alpha_to_mask;
 
