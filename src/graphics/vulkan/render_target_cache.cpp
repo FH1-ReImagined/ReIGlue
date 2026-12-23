@@ -5737,6 +5737,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
               continue;
             }
             const uint32_t slot = Fh1StencilMaskAllocateSlot();
+            if (slot == UINT32_MAX) {
+              ++(fh1_stencil_mask_region_usable_ ? fh1_stencil_mask_region_full_
+                                                 : fh1_stencil_mask_region_busy_);
+            }
             if (slot == UINT32_MAX || (!fh1_stencil_mask_sources_.empty() &&
                                        slot != fh1_stencil_mask_sources_.back().slot + 1)) {
               // Out of slots (or not contiguous): all the draws, as before.

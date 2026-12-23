@@ -65,6 +65,11 @@ add_executable(d3d12_readback_lifetime_test d3d12_readback_lifetime_test.cpp)
 target_include_directories(d3d12_readback_lifetime_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/d3d12)
 add_test(NAME d3d12.readback_lifetime COMMAND d3d12_readback_lifetime_test)
 
+# FH1 (1560, #1131): the draw limit per GPU submission (both renderers' rule), header only.
+add_executable(fh1_submission_watch_test fh1_submission_watch_test.cpp)
+target_include_directories(fh1_submission_watch_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/vulkan)
+add_test(NAME fh1.submission_watch COMMAND fh1_submission_watch_test)
+
 # FH1 (1350, #1131): the device-lost report's draws after the unfinished one and the driver's
 # fault report in words, and taking VK_EXT_device_fault back out of the device creation, header
 # only.

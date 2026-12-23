@@ -132,6 +132,7 @@ void State::Initialize(const ui::vulkan::VulkanDevice* device) {
 
   placement::MemoryInfo info;
   info.device_type = uint32_t(properties.deviceType);
+  device_type_ = info.device_type;
   info.type_count = std::min(memory.memoryTypeCount, placement::kMaxTypes);
   for (uint32_t i = 0; i < info.type_count; ++i) {
     info.type_flags[i] = memory.memoryTypes[i].propertyFlags;
