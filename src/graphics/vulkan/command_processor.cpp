@@ -9061,9 +9061,11 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
   }
   // 1570: FORZA_TEST_A2M's count line every 10 s.
   if (a.a2m) {
-    std::string a2m_line;
-    if (a.a2m->TakeLine(fh1_test_a2m::NowMs(), &a2m_line)) {
-      REXGPU_WARN("{}", a2m_line);
+    std::vector<std::string> a2m_lines;
+    if (a.a2m->TakeLines(fh1_test_a2m::NowMs(), &a2m_lines)) {
+      for (const std::string& a2m_line : a2m_lines) {
+        REXGPU_WARN("{}", a2m_line);
+      }
     }
   }
   // A warning every 10 s while a switch is set.
@@ -12212,8 +12214,15 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   if (fh1_test_a2m::Watch* const a2m = fh1_test_a2m::active) [[unlikely]] {
     if (alpha_to_mask) {
       fh1_test_a2m::DrawFacts a2m_facts;
-      a2m_facts.pixel_shader = active_pixel_shader() ? active_pixel_shader()->ucode_data_hash() : 0;
+      const Shader* const a2m_ps = active_pixel_shader();
+      a2m_facts.pixel_shader = a2m_ps ? a2m_ps->ucode_data_hash() : 0;
+      a2m_facts.vertex_shader =
+          active_vertex_shader() ? active_vertex_shader()->ucode_data_hash() : 0;
+      a2m_facts.writes_color0 =
+          a2m_ps && a2m_ps->is_ucode_analyzed() ? int(a2m_ps->writes_color_target(0)) : -1;
       a2m_facts.colorcontrol = rb_colorcontrol.value;
+      a2m_facts.color_mask = regs[XE_GPU_REG_RB_COLOR_MASK];
+      a2m_facts.depthcontrol = regs[XE_GPU_REG_RB_DEPTHCONTROL];
       a2m_facts.blendcontrol0 = regs[XE_GPU_REG_RB_BLENDCONTROL0];
       a2m_facts.alpha_ref = regs[XE_GPU_REG_RB_ALPHA_REF];
       a2m_facts.surface_info = rb_surface_info.value;

@@ -133,8 +133,8 @@ def test_the_draw_tests_it_once_where_the_constant_is_set():
         # Only draws with alpha to mask on are logged or changed.
         assert block.startswith("{if(alpha_to_mask){"), path
         assert "alpha_to_mask=a2m->Draw(a2m_facts,alpha_to_mask,frame_current_,&a2m_line);" in block
-        for field in ("pixel_shader", "colorcontrol", "blendcontrol0", "alpha_ref", "surface_info",
-                      "color_info"):
+        for field in ("pixel_shader", "vertex_shader", "writes_color0", "colorcontrol", "color_mask",
+                      "depthcontrol", "blendcontrol0", "alpha_ref", "surface_info", "color_info"):
             assert f"a2m_facts.{field}=" in block, (path, field)
         # Nowhere else in the file is it touched: the draw, the swap, setup and shutdown.
         rest = flat
@@ -147,10 +147,10 @@ def test_the_count_line_at_the_swap():
     d3d12 = code(D3D12)
     swap = body(d3d12, "voidD3D12CommandProcessor::IssueSwap(")
     assert swap.count(TEST_ACTIVE) == 1
-    assert "a2m->TakeLine(fh1_test_a2m::NowMs(),&a2m_line)" in block_after(swap, TEST_ACTIVE)
+    assert "a2m->TakeLines(fh1_test_a2m::NowMs(),&a2m_lines)" in block_after(swap, TEST_ACTIVE)
     vulkan = code(VULKAN)
     aids_swap = body(vulkan, "voidVulkanCommandProcessor::Fh1TestAidsSwap()")
-    assert "a.a2m->TakeLine(fh1_test_a2m::NowMs(),&a2m_line)" in block_after(aids_swap, "if(a.a2m){")
+    assert "a.a2m->TakeLines(fh1_test_a2m::NowMs(),&a2m_lines)" in block_after(aids_swap, "if(a.a2m){")
     # The test aids' swap itself runs only while one of their switches is set (0681).
     assert "if(fh1_test_aids_)[[unlikely]]{Fh1TestAidsSwap();}" in vulkan
 
