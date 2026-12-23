@@ -236,9 +236,27 @@ def test_readback_neighbours_counted_with_the_address_log_only():
     assert "Fh1D3D12EndFrameCost();if(readback_address_log_){LogReadbackNeighboursMinute();}" in flat
     minute = function_body(source, "D3D12CommandProcessor", "LogReadbackNeighboursMinute")
     assert "std::chrono::minutes(1)" in minute
-    assert "readback buffers made so far started right " in minute
+    assert '"live readback buffers sit right at the end of one now",' in minute
+    # The line says when by the frame and the seconds, not a count of its own lines.
+    assert '"Readback address log at frame {} ({} s after the first frame): ' in minute
+    assert "frame_current_," in minute
     lost = function_body(source, "D3D12CommandProcessor", "LogReadbackAddressesNear")
     assert "readback_buffers_after_constants_page_" in lost
+    # The live check: once a minute and at a loss, never elsewhere.
+    assert flat.count("=CountLiveReadbackNeighbours();") == 2
+    assert "constLiveReadbackNeighbourslive=CountLiveReadbackNeighbours();" in squash(minute)
+    assert "constLiveReadbackNeighbourslive_neighbours=CountLiveReadbackNeighbours();" in squash(lost)
+    live = squash(function_body(source, "D3D12CommandProcessor", "CountLiveReadbackNeighbours"))
+    # Every live readback buffer: the shared one, every slot of both maps, kept and late ones.
+    for part in (
+        "add(readback_buffer_);",
+        "for(constauto*buffer_map:{&readback_buffers_,&memexport_readback_buffers_})",
+        "for(ID3D12Resource*buffer:readback_pair.second.buffers){add(buffer);}",
+        "for(constKeptReadbackBuffer&kept:readback_buffers_kept_){add(kept.buffer);}",
+        "for(constLateReadbackBuffer&late:readback_buffers_late_){add(late.buffer);}",
+        "CountStartingAtAPageEnd(starts,constant_buffer_pool_->page_buffer_size(),addresses);",
+    ):
+        assert part in live, part
 
 
 def test_a_fault_in_the_tail_says_how_far_past_the_part_handed_out():

@@ -163,6 +163,19 @@ void TestConstantPageAddresses() {
   assert(!cp::StartsAtAPageEnd(starts, buffer, fault));
   assert(cp::StartsAtAPageEnd(starts, buffer, fault + 65536));
   assert(!cp::StartsAtAPageEnd({}, kPage, fault));
+  // The live buffers against the pages now: one right after page 5, one right after page 4 (made
+  // before or after that page, the count is the same), one in the middle of nowhere, one inside a
+  // page.
+  const std::vector<uint64_t> live = {fault, starts[4] + kPage, fault + 0x123000,
+                                      starts[2] + 0x100};
+  assert(cp::CountStartingAtAPageEnd(starts, kPage, live) == 2);
+  assert(cp::CountStartingAtAPageEnd(starts, buffer, live) == 0);
+  assert(cp::CountStartingAtAPageEnd(starts, kPage, {}) == 0);
+  assert(cp::CountStartingAtAPageEnd({}, kPage, live) == 0);
+  // A page made after the buffer: the buffer is checked again against the new list.
+  std::vector<uint64_t> more = starts;
+  more.push_back(fault + 0x123000 - kPage);
+  assert(cp::CountStartingAtAPageEnd(more, kPage, live) == 3);
   // A fault below every page.
   nearest = cp::NearestPages(starts, kPage, 0x0000B80200000000ull, 4);
   assert(nearest.below.empty() && (nearest.above == std::vector<size_t>{0, 1, 2, 3}));

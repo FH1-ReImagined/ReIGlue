@@ -140,4 +140,14 @@ inline bool StartsAtAPageEnd(const std::vector<uint64_t>& starts, uint64_t buffe
                      [&](uint64_t start) { return start + buffer_bytes == address; });
 }
 
+// How many of `addresses` (canonical) start right at the end of a page's buffer: the live readback
+// buffers checked against the pages that exist now, which also catches a page made after the
+// buffer next to it.
+inline size_t CountStartingAtAPageEnd(const std::vector<uint64_t>& starts, uint64_t buffer_bytes,
+                                      const std::vector<uint64_t>& addresses) {
+  return size_t(std::count_if(addresses.begin(), addresses.end(), [&](uint64_t address) {
+    return StartsAtAPageEnd(starts, buffer_bytes, address);
+  }));
+}
+
 }  // namespace rex::ui::d3d12::fh1_constant_pages

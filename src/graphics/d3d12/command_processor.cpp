@@ -5603,19 +5603,62 @@ void D3D12CommandProcessor::NoteReadbackBufferObtained(ID3D12Resource* buffer, u
 
 void D3D12CommandProcessor::LogReadbackNeighboursMinute() {
   const auto now = std::chrono::steady_clock::now();
-  if (readback_neighbours_minute_start_ == std::chrono::steady_clock::time_point{}) {
-    readback_neighbours_minute_start_ = now;
+  if (readback_neighbours_first_ == std::chrono::steady_clock::time_point{}) {
+    readback_neighbours_first_ = readback_neighbours_minute_start_ = now;
     return;
   }
   if (now - readback_neighbours_minute_start_ < std::chrono::minutes(1)) {
     return;
   }
   readback_neighbours_minute_start_ = now;
+  // Once a minute, only with the address log: every live readback buffer against the pages now.
+  const LiveReadbackNeighbours live = CountLiveReadbackNeighbours();
   REXGPU_INFO(
-      "Readback address log, minute {}: {} of the {} readback buffers made so far started right "
-      "at the end of a constants page's buffer",
-      ++readback_neighbours_minutes_, readback_buffers_after_constants_page_,
-      readback_buffers_made_);
+      "Readback address log at frame {} ({} s after the first frame): {} of the {} readback "
+      "buffers made so far started right at the end of a constants page's buffer; {} of the {} "
+      "live readback buffers sit right at the end of one now",
+      frame_current_,
+      std::chrono::duration_cast<std::chrono::seconds>(now - readback_neighbours_first_).count(),
+      readback_buffers_after_constants_page_, readback_buffers_made_, live.after_constants_page,
+      live.live);
+}
+
+D3D12CommandProcessor::LiveReadbackNeighbours D3D12CommandProcessor::CountLiveReadbackNeighbours()
+    const {
+  LiveReadbackNeighbours result;
+  if (!constant_buffer_pool_) {
+    return result;
+  }
+  std::vector<uint64_t> addresses;
+  auto add = [&](ID3D12Resource* buffer) {
+    if (buffer) {
+      addresses.push_back(fh1_constant_pages::CanonicalGpuAddress(buffer->GetGPUVirtualAddress()));
+    }
+  };
+  add(readback_buffer_);
+  for (const auto* buffer_map : {&readback_buffers_, &memexport_readback_buffers_}) {
+    for (const auto& readback_pair : *buffer_map) {
+      for (ID3D12Resource* buffer : readback_pair.second.buffers) {
+        add(buffer);
+      }
+    }
+  }
+  for (const KeptReadbackBuffer& kept : readback_buffers_kept_) {
+    add(kept.buffer);
+  }
+  for (const LateReadbackBuffer& late : readback_buffers_late_) {
+    add(late.buffer);
+  }
+  const std::vector<ui::d3d12::D3D12UploadBufferPool::PageAddress> pages =
+      constant_buffer_pool_->GetPageGpuAddresses();
+  std::vector<uint64_t> starts(pages.size());
+  for (size_t i = 0; i < pages.size(); ++i) {
+    starts[i] = fh1_constant_pages::CanonicalGpuAddress(pages[i].gpu_address);
+  }
+  result.live = addresses.size();
+  result.after_constants_page = fh1_constant_pages::CountStartingAtAPageEnd(
+      starts, constant_buffer_pool_->page_buffer_size(), addresses);
+  return result;
 }
 
 void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address_raw) const {
@@ -5646,14 +5689,16 @@ void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address_raw)
   }
   // The fence may read UINT64_MAX by now: date the frees against the last value a live device gave.
   const uint64_t last_done = readback_last_live_completed_;
+  // 1530: the live readback buffers right after a constants page's buffer, against the pages now.
+  const LiveReadbackNeighbours live_neighbours = CountLiveReadbackNeighbours();
   REXGPU_ERROR(
       "Readback address log: {} events in all, the last {} kept (the oldest from submission {}), "
       "{} within 4 MB of the fault; the open submission is {}, the last one the device reported "
       "done is {}; {} of the {} readback buffers made started right at the end of a constants "
-      "page's buffer",
+      "page's buffer; {} of the {} live readback buffers sit right at the end of one now",
       ring.pushed(), ring.size(), ring.size() ? ring.Oldest().submission : uint64_t(0), near_count,
       submission_current_, last_done, readback_buffers_after_constants_page_,
-      readback_buffers_made_);
+      readback_buffers_made_, live_neighbours.after_constants_page, live_neighbours.live);
   for (size_t i = 0, shown = 0; i < ring.size() && shown < kMaxEvents; ++i) {
     const fh1_readback_lifetime::AddressEvent& event = ring.Newest(i);
     const uint64_t event_address = CanonicalGpuAddress(event.address);
