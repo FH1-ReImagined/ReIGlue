@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -410,6 +411,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   void NoteReadbackBufferObtained(ID3D12Resource* buffer, uint32_t size);
   // d3d12_readback_address_log: the readback events and constants upload pages near the fault.
   void LogReadbackAddressesNear(uint64_t fault_address) const;
+  // 1530, d3d12_readback_address_log: once a minute at a frame's close, how many new readback
+  // buffers started right at the end of a constants page's buffer.
+  void LogReadbackNeighboursMinute();
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
@@ -689,6 +693,13 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t readback_buffers_created_bytes_ = 0;
   // The buffer TakeKeptReadbackBuffer handed out last, to tell a reused one from a new one.
   ID3D12Resource* readback_buffer_last_taken_ = nullptr;
+  // 1530, d3d12_readback_address_log: the readback buffers made (not reused) and those of them
+  // that started exactly at the end of a constants page's buffer (the neighbour a read past the
+  // page would reach), and the minute line's clock.
+  uint64_t readback_buffers_made_ = 0;
+  uint64_t readback_buffers_after_constants_page_ = 0;
+  std::chrono::steady_clock::time_point readback_neighbours_minute_start_{};
+  uint32_t readback_neighbours_minutes_ = 0;
   // d3d12_readback_address_log: the newest completed submission the live device reported (after a
   // removal the fence reads UINT64_MAX), to date a deferred free against the fault.
   uint64_t readback_last_live_completed_ = 0;

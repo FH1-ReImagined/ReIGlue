@@ -13,6 +13,7 @@
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
 #include <rex/ui/d3d12/d3d12_util.h>
+#include <rex/ui/d3d12/fh1_constant_pages.h>
 
 namespace rex::ui::d3d12 {
 
@@ -30,7 +31,8 @@ D3D12UploadBufferPool::D3D12UploadBufferPool(const D3D12Provider& provider, size
 // ReIGlue 1530 (FH1 #1093): the tail is in the buffer, never handed out (the base class hands out
 // page_size_ bytes of each page); with no tail, page_size_ (already aligned).
 size_t D3D12UploadBufferPool::page_buffer_size() const {
-  return rex::align(page_size_ + tail_bytes_, size_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+  return size_t(fh1_constant_pages::PageBufferBytes(page_size_, tail_bytes_,
+                                                    D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
 }
 
 uint8_t* D3D12UploadBufferPool::Request(uint64_t submission_index, size_t size, size_t alignment,

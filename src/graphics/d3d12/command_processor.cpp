@@ -10,7 +10,6 @@
  */
 
 #include "../vulkan/fh1_submission_watch.h"
-#include "fh1_constant_pages.h"
 #include "fh1_readback_lifetime.h"
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
@@ -49,6 +48,7 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/memory/utils.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_util.h>
+#include <rex/ui/d3d12/fh1_constant_pages.h>
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -106,6 +106,13 @@ REXCVAR_DEFINE_UINT32(d3d12_constant_page_tail_bytes, 0, "GPU/D3D12",
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
     .debug_only();
 
+REXCVAR_DEFINE_BOOL(d3d12_constant_page_tail_inside, false, "GPU/D3D12",
+                    "Test switch, with d3d12_constant_page_tail_bytes: keep each constants upload "
+                    "page's buffer at 2 MB and hand out that many bytes less of it (the tail "
+                    "rounded up to 64 KB) instead of growing the buffer")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
 REXCVAR_DEFINE_INT32(d3d12_submission_draw_limit, -1, "GPU/D3D12",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into Windows' 2 s GPU timeout): "
@@ -118,6 +125,8 @@ REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::d3d12 {
+
+namespace fh1_constant_pages = ui::d3d12::fh1_constant_pages;
 
 namespace {
 // FH1 (#1085): fh1_gpu_profile on Direct3D 12 (rex/graphics/d3d12/fh1_gpu_profile.h). Its query
@@ -1198,27 +1207,35 @@ bool D3D12CommandProcessor::SetupContext() {
 
   // Initialize resource binding.
   // 1530 (FH1 #1093): the constants pages' unused tail, a test switch read once; every root
-  // constant buffer view the draws set comes from this pool.
+  // constant buffer view the draws set comes from this pool. Without a tail the pool is as before.
   const uint32_t constant_page_tail_requested = REXCVAR_GET(d3d12_constant_page_tail_bytes);
   const uint32_t constant_page_tail_bytes =
       fh1_constant_pages::ClampTailBytes(constant_page_tail_requested);
-  constant_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
-      provider,
+  const bool constant_page_tail_inside = REXCVAR_GET(d3d12_constant_page_tail_inside);
+  const fh1_constant_pages::PoolShape constant_pool_shape = fh1_constant_pages::ConstantPoolShape(
       std::max(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
                sizeof(float) * 4 * D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT),
-      "constants upload", constant_page_tail_bytes);
-  // One line either way, so a test log shows which arm ran.
+      constant_page_tail_bytes, constant_page_tail_inside,
+      D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+  constant_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
+      provider, size_t(constant_pool_shape.page_size), "constants upload",
+      size_t(constant_pool_shape.tail_bytes));
+  // One line either way, so a test log shows which arm and form ran.
   REXGPU_INFO(
-      "Constants page tail: {}K handed out of each {}K constants upload buffer, so every root "
-      "constant buffer view has at least {} bytes of its own page after its data "
-      "(d3d12_constant_page_tail_bytes={}{}, a test switch{})",
+      "Constants page tail: {}K handed out of each {}K constants upload buffer ({}), so every "
+      "root constant buffer view has at least {} bytes of its own page after its data "
+      "(d3d12_constant_page_tail_bytes={}{}, d3d12_constant_page_tail_inside={}, a test "
+      "switch{})",
       constant_buffer_pool_->page_size() >> 10, constant_buffer_pool_->page_buffer_size() >> 10,
+      !constant_page_tail_bytes   ? "no tail"
+      : constant_page_tail_inside ? "the tail taken from the 2 MB buffer"
+                                  : "the buffer grown by the tail",
       constant_buffer_pool_->page_buffer_size() - constant_buffer_pool_->page_size(),
       constant_page_tail_requested,
       constant_page_tail_requested != constant_page_tail_bytes
           ? fmt::format(", lowered to {}", constant_page_tail_bytes)
           : std::string(),
-      constant_page_tail_bytes ? "" : "; 0: as before");
+      constant_page_tail_inside, constant_page_tail_bytes ? "" : "; 0: as before");
   if (bindless_resources_used_) {
     D3D12_DESCRIPTOR_HEAP_DESC view_bindless_heap_desc;
     view_bindless_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -4077,6 +4094,10 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     closed_frame_submissions_[(frame_current_++) % kQueueFrames] = submission_current_ - 1;
     // FH1 (#1198): the frame cost CSV's row (only a test of the switch when it is off).
     Fh1D3D12EndFrameCost();
+    // 1530 (FH1 #1093): the readback neighbours' minute line (a test of the switch when off).
+    if (readback_address_log_) {
+      LogReadbackNeighboursMinute();
+    }
 
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
@@ -5560,7 +5581,41 @@ void D3D12CommandProcessor::NoteReadbackBufferObtained(ID3D12Resource* buffer, u
     ReadbackAddressRing().Push({buffer->GetGPUVirtualAddress(), submission_current_, 0, size,
                                 reused ? fh1_readback_lifetime::AddressEventKind::kReused
                                        : fh1_readback_lifetime::AddressEventKind::kCreated});
+    // 1530: a new buffer right at the end of a constants page's buffer, where a read past the page
+    // lands (a grown page buffer may change what the driver places after it). Once per buffer
+    // made, never per draw.
+    if (!reused && constant_buffer_pool_) {
+      ++readback_buffers_made_;
+      const std::vector<ui::d3d12::D3D12UploadBufferPool::PageAddress> pages =
+          constant_buffer_pool_->GetPageGpuAddresses();
+      std::vector<uint64_t> starts(pages.size());
+      for (size_t i = 0; i < pages.size(); ++i) {
+        starts[i] = fh1_constant_pages::CanonicalGpuAddress(pages[i].gpu_address);
+      }
+      if (fh1_constant_pages::StartsAtAPageEnd(
+              starts, constant_buffer_pool_->page_buffer_size(),
+              fh1_constant_pages::CanonicalGpuAddress(buffer->GetGPUVirtualAddress()))) {
+        ++readback_buffers_after_constants_page_;
+      }
+    }
   }
+}
+
+void D3D12CommandProcessor::LogReadbackNeighboursMinute() {
+  const auto now = std::chrono::steady_clock::now();
+  if (readback_neighbours_minute_start_ == std::chrono::steady_clock::time_point{}) {
+    readback_neighbours_minute_start_ = now;
+    return;
+  }
+  if (now - readback_neighbours_minute_start_ < std::chrono::minutes(1)) {
+    return;
+  }
+  readback_neighbours_minute_start_ = now;
+  REXGPU_INFO(
+      "Readback address log, minute {}: {} of the {} readback buffers made so far started right "
+      "at the end of a constants page's buffer",
+      ++readback_neighbours_minutes_, readback_buffers_after_constants_page_,
+      readback_buffers_made_);
 }
 
 void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address_raw) const {
@@ -5594,9 +5649,11 @@ void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address_raw)
   REXGPU_ERROR(
       "Readback address log: {} events in all, the last {} kept (the oldest from submission {}), "
       "{} within 4 MB of the fault; the open submission is {}, the last one the device reported "
-      "done is {}",
+      "done is {}; {} of the {} readback buffers made started right at the end of a constants "
+      "page's buffer",
       ring.pushed(), ring.size(), ring.size() ? ring.Oldest().submission : uint64_t(0), near_count,
-      submission_current_, last_done);
+      submission_current_, last_done, readback_buffers_after_constants_page_,
+      readback_buffers_made_);
   for (size_t i = 0, shown = 0; i < ring.size() && shown < kMaxEvents; ++i) {
     const fh1_readback_lifetime::AddressEvent& event = ring.Newest(i);
     const uint64_t event_address = CanonicalGpuAddress(event.address);
@@ -5647,10 +5704,14 @@ void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address_raw)
     std::string against;
     if (!nearest.inside.empty()) {
       const size_t i = nearest.inside.front();
+      const uint64_t offset = fault_address - starts[i];
       against = fmt::format(
           "inside constants page {}, {} bytes before its end{}", pages[i].index,
           fh1_constant_pages::PlaceAddress(starts[i], buffer_size, fault_address).distance,
-          fault_address - starts[i] >= page_size ? " (in its tail, never handed out)" : "");
+          offset >= page_size
+              ? fmt::format(" (in its tail, never handed out: {} bytes past the part handed out)",
+                            offset - page_size)
+              : std::string());
     } else if (!nearest.below.empty()) {
       const size_t i = nearest.below.front();
       against = fmt::format(

@@ -2,13 +2,14 @@
 // released (src/graphics/d3d12/fh1_readback_lifetime.h, header only, no GPU).
 // 1500: Vulkan has the same rule (src/graphics/fh1_readback_release.h).
 // 1530: the constants pages' tail and the address log's page distances
-// (src/graphics/d3d12/fh1_constant_pages.h).
+// (include/rex/ui/d3d12/fh1_constant_pages.h, which the constants pool itself uses).
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include "../fh1_readback_release.h"
-#include "fh1_constant_pages.h"
 #include "fh1_readback_lifetime.h"
+
+#include <rex/ui/d3d12/fh1_constant_pages.h>
 
 #include <cassert>
 #include <cstdint>
@@ -16,7 +17,7 @@
 #include <vector>
 
 namespace t = rex::graphics::d3d12::fh1_readback_lifetime;
-namespace cp = rex::graphics::d3d12::fh1_constant_pages;
+namespace cp = rex::ui::d3d12::fh1_constant_pages;
 
 namespace {
 
@@ -64,6 +65,32 @@ void TestConstantPageTail() {
   // not for a view at the very end.
   assert(kPage - kViewAlign + kWindow <= cp::PageBufferBytes(kPage, 65536, kAlign));
   assert(kPage - kViewAlign + kWindow > cp::PageBufferBytes(kPage, 0, kAlign));
+
+  // The pool's shape. No tail: the page size as before, either form.
+  static_assert(cp::ConstantPoolShape(kPage, 0, false, kAlign).page_size == kPage);
+  assert(cp::ConstantPoolShape(kPage, 0, false, kAlign).tail_bytes == 0);
+  assert(cp::ConstantPoolShape(kPage, 0, true, kAlign).page_size == kPage);
+  assert(cp::ConstantPoolShape(kPage, 0, true, kAlign).tail_bytes == 0);
+  // Grown: all of the page handed out, the buffer 64 KB longer.
+  constexpr cp::PoolShape grown = cp::ConstantPoolShape(kPage, 65536, false, kAlign);
+  static_assert(grown.page_size == kPage && grown.tail_bytes == 65536);
+  assert(cp::PageBufferBytes(grown.page_size, grown.tail_bytes, kAlign) == kPage + kAlign);
+  // Inside: the buffer stays 2 MB, 64 KB less handed out; a tail that is not a whole unit is
+  // rounded up, so the buffer still stays 2 MB.
+  for (uint32_t tail : {uint32_t(65536), uint32_t(1), uint32_t(4096), uint32_t(65537),
+                        uint32_t(cp::kMaxTailBytes)}) {
+    const cp::PoolShape inside = cp::ConstantPoolShape(kPage, tail, true, kAlign);
+    assert(inside.tail_bytes >= tail && inside.tail_bytes % kAlign == 0);
+    assert(inside.page_size + inside.tail_bytes == kPage);
+    assert(inside.page_size % kAlign == 0 && inside.page_size >= kWindow);
+    assert(cp::PageBufferBytes(inside.page_size, inside.tail_bytes, kAlign) == kPage);
+    // The last view handed out still has the tail after its data.
+    assert(cp::PageBufferBytes(inside.page_size, inside.tail_bytes, kAlign) - inside.page_size >=
+           tail);
+  }
+  assert(cp::ConstantPoolShape(kPage, 65536, true, kAlign).page_size == kPage - kAlign);
+  assert(cp::ConstantPoolShape(kPage, 1, true, kAlign).page_size == kPage - kAlign);
+  assert(cp::ConstantPoolShape(kPage, 65537, true, kAlign).page_size == kPage - 2 * kAlign);
 }
 
 // 1530: the address log against the real numbers of a device loss on Intel's 2020 driver.
@@ -128,6 +155,14 @@ void TestConstantPageAddresses() {
   // No page: nothing on either side.
   nearest = cp::NearestPages({}, kPage, fault, 4);
   assert(nearest.inside.empty() && nearest.below.empty() && nearest.above.empty());
+  // The readback buffer right after a page: its start is a page's start plus the page's buffer.
+  assert(cp::StartsAtAPageEnd(starts, kPage, fault));
+  assert(!cp::StartsAtAPageEnd(starts, kPage, fault + 0x10000));
+  assert(!cp::StartsAtAPageEnd(starts, kPage, fault - 0x10000));
+  // With a grown buffer the page ends 64 KB later: the old neighbour's place is the tail.
+  assert(!cp::StartsAtAPageEnd(starts, buffer, fault));
+  assert(cp::StartsAtAPageEnd(starts, buffer, fault + 65536));
+  assert(!cp::StartsAtAPageEnd({}, kPage, fault));
   // A fault below every page.
   nearest = cp::NearestPages(starts, kPage, 0x0000B80200000000ull, 4);
   assert(nearest.below.empty() && (nearest.above == std::vector<size_t>{0, 1, 2, 3}));

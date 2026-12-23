@@ -9,21 +9,25 @@
 // UHD with Intel's 2020 driver three faults were exactly at the end of a constants page, where a
 // readback buffer had been freed. d3d12_constant_page_tail_bytes makes each page's buffer that many
 // bytes larger than the part the pool hands out, so every view has at least that many mapped bytes
-// of its own page after its start.
+// of its own page after its start; with d3d12_constant_page_tail_inside the buffer stays 2 MiB and
+// the pool hands out that much less of it instead (ConstantPoolShape). A grown buffer can also
+// change what the driver places after it, so the address log counts the readback buffers made
+// right at the end of a page's buffer (StartsAtAPageEnd).
 //
 // The address log (1450, d3d12_readback_address_log) printed the pages' addresses as that driver
 // gives them, sign-extended from bit 47 (0xFFFFB802...), while DRED's fault address is not
 // (0x0000B802...): every distance was wrong and its "nearest" pages were the lowest ones. The log
 // now compares canonical addresses and lists the nearest pages on both sides of the fault.
 //
-// Header only, no Direct3D 12 types (tests/d3d12_readback_lifetime_test.cpp).
+// Header only, no Direct3D 12 types (tests/d3d12_readback_lifetime_test.cpp). Used by the
+// constants pool (D3D12UploadBufferPool::page_buffer_size) and the Direct3D 12 command processor.
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-namespace rex::graphics::d3d12::fh1_constant_pages {
+namespace rex::ui::d3d12::fh1_constant_pages {
 
 // The most d3d12_constant_page_tail_bytes may ask for; more is lowered to it.
 constexpr uint32_t kMaxTailBytes = uint32_t(1) << 20;
@@ -37,6 +41,29 @@ constexpr uint32_t ClampTailBytes(uint32_t requested) {
 // buffer itself, not past its end). A power of two `alignment`.
 constexpr uint64_t PageBufferBytes(uint64_t page_size, uint64_t tail_bytes, uint64_t alignment) {
   return (page_size + tail_bytes + alignment - 1) & ~(alignment - 1);
+}
+
+// The constants pool's page size (what it hands out) and tail for a page size `page_size` (the
+// pool's without a tail), the clamped tail `tail_bytes` and the form:
+// - grown (`inside` false): the buffer is page_size + tail, all of page_size handed out;
+// - inside (`inside` true): the tail, rounded up to `alignment` (so the buffer stays page_size),
+//   is taken from what is handed out: page_size - tail handed out, the buffer page_size.
+// No tail: page_size and 0 either way, the pool as before.
+struct PoolShape {
+  uint64_t page_size = 0;
+  uint64_t tail_bytes = 0;
+};
+
+constexpr PoolShape ConstantPoolShape(uint64_t page_size, uint32_t tail_bytes, bool inside,
+                                      uint64_t alignment) {
+  if (!tail_bytes) {
+    return {page_size, 0};
+  }
+  if (!inside) {
+    return {page_size, tail_bytes};
+  }
+  const uint64_t tail = (uint64_t(tail_bytes) + alignment - 1) & ~(alignment - 1);
+  return {page_size - tail, tail};
 }
 
 // A GPU virtual address as a 48-bit number: an address sign-extended from bit 47 (the top 16 bits
@@ -105,4 +132,12 @@ inline Nearest NearestPages(const std::vector<uint64_t>& starts, uint64_t bytes,
   return nearest;
 }
 
-}  // namespace rex::graphics::d3d12::fh1_constant_pages
+// Whether a buffer at `address` (canonical) starts exactly where one of the pages' buffers
+// (canonical starts, `buffer_bytes` each) ends: the allocation right after a constants page.
+inline bool StartsAtAPageEnd(const std::vector<uint64_t>& starts, uint64_t buffer_bytes,
+                             uint64_t address) {
+  return std::any_of(starts.begin(), starts.end(),
+                     [&](uint64_t start) { return start + buffer_bytes == address; });
+}
+
+}  // namespace rex::ui::d3d12::fh1_constant_pages

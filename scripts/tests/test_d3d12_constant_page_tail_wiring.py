@@ -1,12 +1,15 @@
 """Source checks for the Direct3D 12 constants page tail test switch (patch 1530, FH1 #1093).
 
 The Direct3D 12 command processor only builds on Windows, so these checks read the sources:
-d3d12_constant_page_tail_bytes is defined once (0, a debug-only restart setting) and read once in
-SetupContext, where it goes to the constants upload pool and one log line says its value; every
+d3d12_constant_page_tail_bytes and d3d12_constant_page_tail_inside are defined once (0 and false,
+debug-only restart settings) and read once in SetupContext, where they shape the constants upload
+pool through ConstantPoolShape and one log line says their values and the form; every
 root constant buffer view the command processor sets has its address from that pool; nothing sets
 a root shader resource or unordered access view; no other upload pool gets a tail; the pool's
-pages are made page_buffer_size() bytes; and the device-lost address log compares canonical
-addresses (fh1_constant_pages.h, tested in tests/d3d12_readback_lifetime_test.cpp).
+pages are made page_buffer_size() bytes through the tested PageBufferBytes; the device-lost
+address log compares canonical addresses; and the readback buffers made right after a constants
+page's buffer are counted only with the address log, once per buffer made
+(include/rex/ui/d3d12/fh1_constant_pages.h, tested in tests/d3d12_readback_lifetime_test.cpp).
 
 Run with: python -m pytest scripts/tests/test_d3d12_constant_page_tail_wiring.py
 """
@@ -22,6 +25,7 @@ POOL = SRC / "ui/d3d12/d3d12_upload_buffer_pool.cpp"
 POOL_HEADER = INCLUDE / "rex/ui/d3d12/d3d12_upload_buffer_pool.h"
 BASE_HEADER = INCLUDE / "rex/ui/graphics_upload_buffer_pool.h"
 DEFERRED = SRC / "graphics/d3d12/deferred_command_list.cpp"
+PAGES = INCLUDE / "rex/ui/d3d12/fh1_constant_pages.h"
 
 
 def read(path):
@@ -55,43 +59,61 @@ def all_sources():
             yield path, read(path)
 
 
-def test_switch_defined_once_off_by_default():
-    definitions = [
-        path
-        for path, text in all_sources()
-        if re.search(r"REXCVAR_DEFINE_\w+\(\s*d3d12_constant_page_tail_bytes\b", text)
-    ]
-    assert definitions == [D3D12]
-    definition = re.search(
-        r"REXCVAR_DEFINE_UINT32\(\s*d3d12_constant_page_tail_bytes,\s*0,\s*\"GPU/D3D12\","
-        r"(.*?\.debug_only\(\);)",
-        read(D3D12),
-        re.S,
-    )
-    assert definition, "a uint32, 0 by default, in GPU/D3D12, debug only"
-    assert "REXCVAR_DEFINE" not in definition.group(1)
-    assert "kRequiresRestart" in definition.group(1)
-    reads = [
-        (path, len(re.findall(r"REXCVAR_GET\(d3d12_constant_page_tail_bytes\)", text)))
-        for path, text in all_sources()
-    ]
-    assert [(path, count) for path, count in reads if count] == [(D3D12, 1)]
+def test_switches_defined_once_off_by_default():
+    for name, kind, default in (
+        ("d3d12_constant_page_tail_bytes", "UINT32", "0"),
+        ("d3d12_constant_page_tail_inside", "BOOL", "false"),
+    ):
+        definitions = [
+            path
+            for path, text in all_sources()
+            if re.search(r"REXCVAR_DEFINE_\w+\(\s*" + name + r"\b", text)
+        ]
+        assert definitions == [D3D12], name
+        definition = re.search(
+            r"REXCVAR_DEFINE_" + kind + r"\(\s*" + name + r",\s*" + default
+            + r",\s*\"GPU/D3D12\",(.*?\.debug_only\(\);)",
+            read(D3D12),
+            re.S,
+        )
+        assert definition, name + ": off by default, in GPU/D3D12, debug only"
+        assert "REXCVAR_DEFINE" not in definition.group(1)
+        assert "kRequiresRestart" in definition.group(1)
+        reads = [
+            (path, len(re.findall(r"REXCVAR_GET\(" + name + r"\)", text)))
+            for path, text in all_sources()
+        ]
+        assert [(path, count) for path, count in reads if count] == [(D3D12, 1)], name
 
 
 def test_read_in_setup_and_given_to_the_constants_pool_with_one_log_line():
     setup = function_body(read(D3D12), "D3D12CommandProcessor", "SetupContext")
     assert "REXCVAR_GET(d3d12_constant_page_tail_bytes)" in setup
+    assert "REXCVAR_GET(d3d12_constant_page_tail_inside)" in setup
     flat = squash(setup)
     assert (
         "constuint32_tconstant_page_tail_bytes="
         "fh1_constant_pages::ClampTailBytes(constant_page_tail_requested);"
     ) in flat
-    assert '"constantsupload",constant_page_tail_bytes);' in flat
+    # The page size of before goes through ConstantPoolShape, which gives it back with no tail.
+    assert (
+        "fh1_constant_pages::ConstantPoolShape(std::max(ui::d3d12::D3D12UploadBufferPool::"
+        "kDefaultPageSize,sizeof(float)*4*D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT),"
+        "constant_page_tail_bytes,constant_page_tail_inside,"
+        "D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);"
+    ) in flat
+    made_text = (
+        'provider,size_t(constant_pool_shape.page_size),"constantsupload",'
+        "size_t(constant_pool_shape.tail_bytes));"
+    )
+    assert made_text in flat
     # The line is unconditional: after the pool is made and before the next block.
-    made = flat.index('"constantsupload",constant_page_tail_bytes);')
+    made = flat.index(made_text)
     line = flat.index('REXGPU_INFO("Constantspagetail:', made)
     assert flat.index("if(bindless_resources_used_){", made) > line
-    assert "(d3d12_constant_page_tail_bytes={}{}, a test switch{})" in setup
+    assert "d3d12_constant_page_tail_inside={}, a test " in setup
+    pages = squash(read(PAGES))
+    assert "if(!tail_bytes){return{page_size,0};}" in pages
 
 
 def test_every_root_constant_buffer_view_comes_from_the_constants_pool():
@@ -140,7 +162,9 @@ def test_only_the_constants_pool_gets_a_tail():
                 end += 1
             pools.append((path, squash(text[match.end() : end - 1])))
     assert len(pools) == 5, "constants, frame index, transfer vertex, shared memory upload, UI"
-    with_tail = [args for _, args in pools if args.endswith(",constant_page_tail_bytes")]
+    with_tail = [
+        args for _, args in pools if args.endswith(",size_t(constant_pool_shape.tail_bytes)")
+    ]
     assert len(with_tail) == 1 and '"constantsupload"' in with_tail[0]
     for path, args in pools:
         if args in with_tail:
@@ -163,10 +187,12 @@ def test_pool_makes_its_buffers_with_the_tail_and_the_base_is_untouched():
     assert "FillBufferResourceDesc(buffer_desc,buffer_size,D3D12_RESOURCE_FLAG_NONE);" in create
     assert "page_size_" not in create.replace("page_size_+", "")
     size = squash(function_body(pool, "D3D12UploadBufferPool", "page_buffer_size"))
+    # The header's function, which the unit test covers.
     assert (
-        "returnrex::align(page_size_+tail_bytes_,size_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));"
-        in size
-    )
+        "returnsize_t(fh1_constant_pages::PageBufferBytes(page_size_,tail_bytes_,"
+        "D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));"
+    ) == size[1:-1]
+    assert "#include <rex/ui/d3d12/fh1_constant_pages.h>" in pool
     # The base class (shared with Vulkan) hands out page_size_ and knows nothing of a tail.
     assert not re.search(r"\btail", read(BASE_HEADER))
     assert not re.search(r"\btail", read(SRC / "ui/graphics_upload_buffer_pool.cpp"))
@@ -187,3 +213,35 @@ def test_address_log_compares_canonical_addresses():
     assert "fh1_constant_pages::NearestPages(starts,buffer_size,fault_address,4);" in flat
     assert '"{} bytes past the end of constants page {}"' in body
     assert '"inside constants page {}, {} bytes before its end{}"' in body
+
+
+def test_readback_neighbours_counted_with_the_address_log_only():
+    source = read(D3D12)
+    note = squash(function_body(source, "D3D12CommandProcessor", "NoteReadbackBufferObtained"))
+    assert note.startswith(
+        "{if(readback_release_mode_==ReadbackReleaseMode::kNormal&&!readback_address_log_){return;}"
+    )
+    guard = note.index("if(readback_address_log_){")
+    counted = note.index("++readback_buffers_after_constants_page_;")
+    assert guard < note.index("if(!reused&&constant_buffer_pool_){++readback_buffers_made_;") < counted
+    assert (
+        "StartsAtAPageEnd(starts,constant_buffer_pool_->page_buffer_size(),"
+        "fh1_constant_pages::CanonicalGpuAddress(buffer->GetGPUVirtualAddress()))"
+    ) in note
+    flat = squash(source)
+    # Counted nowhere else; the minute line only with the switch, at a frame's close.
+    assert flat.count("++readback_buffers_after_constants_page_") == 1
+    assert flat.count("++readback_buffers_made_") == 1
+    assert flat.count("LogReadbackNeighboursMinute();") == 1
+    assert "Fh1D3D12EndFrameCost();if(readback_address_log_){LogReadbackNeighboursMinute();}" in flat
+    minute = function_body(source, "D3D12CommandProcessor", "LogReadbackNeighboursMinute")
+    assert "std::chrono::minutes(1)" in minute
+    assert "readback buffers made so far started right " in minute
+    lost = function_body(source, "D3D12CommandProcessor", "LogReadbackAddressesNear")
+    assert "readback_buffers_after_constants_page_" in lost
+
+
+def test_a_fault_in_the_tail_says_how_far_past_the_part_handed_out():
+    body = function_body(read(D3D12), "D3D12CommandProcessor", "LogReadbackAddressesNear")
+    assert "bytes past the part handed out)" in body
+    assert "offset-page_size" in squash(body)
