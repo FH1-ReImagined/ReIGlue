@@ -7,14 +7,19 @@
 // mask then reads back as k_24_8): the resolve dumps the host render target into the EDRAM buffer
 // and copies it to guest memory, which makes the texture out of date, so the mask's next use loads
 // it again. With the switch on:
-// - such a resolve does nothing: no dump, no copy, no invalidation of the textures in its range
-//   (it is still a resolve to the command processor, which sees it write nothing);
-// - a k_24_8 1024x1024 texture at one of the maps' addresses, once loaded, is not loaded again:
-//   it is marked up to date and watched again instead, also when another resolve wrote over it
-//   (the shadow mask's own output resolve overlaps one map). A texture whose memory the CPU has
-//   written since is loaded as usual.
-// So the shadows the mask reads are stale: the first frame's. Off (unset, the default), nothing
-// of this exists: `active` stays null and each of the two places costs one test of it.
+// - each map's first kStockResolves such resolves run as usual (for the atlas, which takes one
+//   512x512 quadrant at a time, that is each quadrant twice), and so do the loads until the map's
+//   first resolve is skipped: the textures then hold shadows the game really drew;
+// - every later such resolve does nothing: no dump, no copy, no invalidation of the textures in
+//   its range (it is still a resolve to the command processor, which sees it write nothing);
+// - a k_24_8 1024x1024 texture at one of the maps' addresses is then not loaded again: it is
+//   marked up to date and watched again instead, also when another resolve wrote over it (the
+//   shadow mask's output and the post chain write over two of the maps every frame). Each texture
+//   object is loaded once first (a map evicted and made again is loaded again), and one whose
+//   memory the CPU has written since is loaded as usual.
+// So the shadows the mask reads are those drawn in the first frames: stale, but real shadows. Off
+// (unset, the default), nothing of this exists: `active` stays null and each of the two places
+// costs one test of it.
 //
 // Read once when the Vulkan command processor starts (with the 0681 test aids,
 // fh1_test_aids.h); Vulkan only. The parts without the GPU are here, for
@@ -26,7 +31,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
-#include <vector>
 
 namespace rex::graphics::fh1_shadow_ceiling {
 
@@ -38,6 +42,9 @@ namespace rex::graphics::fh1_shadow_ceiling {
 constexpr std::array<uint32_t, 4> kMapBases = {0x1D6C5000u, 0x1D295000u, 0x1CE95000u,
                                                0x1CA95000u};
 constexpr uint32_t kMapSize = 1024;  // texels, each way
+// Resolves of each map that run as usual before the switch skips them: the atlas's four quadrants
+// twice, the other maps' first 8 frames.
+constexpr uint32_t kStockResolves = 8;
 
 // xenos values the rules compare with (rex/graphics/xenos.h).
 constexpr uint32_t kDepthFormatD24S8 = 0;     // xenos::DepthRenderTargetFormat::kD24S8
@@ -111,11 +118,17 @@ class Ceiling {
  public:
   using Counts = std::array<uint64_t, kMapBases.size()>;
 
-  // At a resolve: true when it must do nothing.
+  // At a resolve: true when it must do nothing. A map's first kStockResolves matching resolves
+  // run as usual (let through, counted).
   bool Resolve(const ResolveFacts& facts) {
     int map;
     switch (JudgeResolve(facts, &map)) {
       case ResolveVerdict::kSkip:
+        if (let_through_[size_t(map)] < kStockResolves) {
+          ++let_through_[size_t(map)];
+          return false;
+        }
+        if (!first_skip_) first_skip_ = true;
         ++resolves_skipped_[size_t(map)];
         return true;
       case ResolveVerdict::kStockElsewhere:
@@ -126,16 +139,17 @@ class Ceiling {
     }
   }
 
-  // At an out-of-date map texture (ReloadMap >= 0), key: its texture key's bytes. True the
-  // first time a key is seen (the texture is loaded as usual), false after (not loaded again).
-  bool FirstLoad(const void* key, size_t size) {
-    std::string bytes(static_cast<const char*>(key), size);
-    for (const std::string& seen : loaded_keys_) {
-      if (seen == bytes) return false;
+  // At an out-of-date texture of a map (ReloadMap >= 0). `loaded`: the texture object's own flag
+  // (false when it is made). True: keep it as it is, not loaded again. False: load it as usual,
+  // the first load of that texture object (the flag is set) or a load while the map's resolves
+  // still run.
+  bool KeepsTexture(int map, bool& loaded) {
+    if (!loaded) {
+      loaded = true;
+      ++first_loads_;
+      return false;
     }
-    loaded_keys_.push_back(std::move(bytes));
-    ++first_loads_;
-    return true;
+    return resolves_skipped_[size_t(map)] != 0;
   }
   void ReloadSkipped(int map) { ++reloads_skipped_[size_t(map)]; }
   // Its memory was written by the CPU since its last load: loaded as usual.
@@ -145,10 +159,44 @@ class Ceiling {
   const Counts& reloads_skipped() const { return reloads_skipped_; }
   uint64_t elsewhere() const { return elsewhere_; }
   uint64_t first_loads() const { return first_loads_; }
+  const Counts& let_through() const { return let_through_; }
+  uint64_t let_through_total() const {
+    uint64_t n = 0;
+    for (uint64_t c : let_through_) n += c;
+    return n;
+  }
+  // True once, after the first skipped resolve (for its log line).
+  bool TakeFirstSkip() {
+    if (!first_skip_ || first_skip_logged_) return false;
+    first_skip_logged_ = true;
+    return true;
+  }
   uint64_t cpu_reloads() const { return cpu_reloads_; }
 
   // The minute line's text: the counts since the last line (then remembered as the last line's).
-  std::string MinuteLine(double seconds) {
+  std::string MinuteLine(double seconds) { return Line("in the last", seconds, true); }
+  // The last line, at shutdown: the counts since the last line and in all.
+  std::string LastLine(double seconds) {
+    const uint64_t resolves = Sum(resolves_skipped_), reloads = Sum(reloads_skipped_);
+    std::string text = Line("at shutdown, in the last", seconds, false);
+    char all[256];
+    std::snprintf(all, sizeof(all),
+                  "; in all %llu resolves let through, %llu skipped, %llu reloads skipped, %llu "
+                  "resolves of the same shape elsewhere",
+                  static_cast<unsigned long long>(let_through_total()),
+                  static_cast<unsigned long long>(resolves),
+                  static_cast<unsigned long long>(reloads),
+                  static_cast<unsigned long long>(elsewhere_));
+    return text + all;
+  }
+
+ private:
+  static uint64_t Sum(const Counts& c) {
+    uint64_t n = 0;
+    for (uint64_t v : c) n += v;
+    return n;
+  }
+  std::string Line(const char* when, double seconds, bool remember) {
     auto per_map = [](const Counts& now, const Counts& before, uint64_t* total) {
       std::string text;
       *total = 0;
@@ -162,25 +210,30 @@ class Ceiling {
       }
       return text;
     };
-    uint64_t resolves, reloads;
+    uint64_t resolves, reloads, let;
     const std::string resolve_text = per_map(resolves_skipped_, line_resolves_, &resolves);
     const std::string reload_text = per_map(reloads_skipped_, line_reloads_, &reloads);
-    char text[512];
+    const std::string let_text = per_map(let_through_, line_let_through_, &let);
+    char text[640];
     std::snprintf(text, sizeof(text),
-                  "FORZA_TEST_SHADOW_CEILING=1: TEST SWITCH ON (shadows are stale by design), in "
-                  "the last %.1f s %llu shadow map resolves skipped (%s) and %llu reloads skipped "
-                  "(%s); stock: %llu resolves of the same shape elsewhere, %llu first loads, %llu "
-                  "loads after a CPU write",
-                  seconds, static_cast<unsigned long long>(resolves), resolve_text.c_str(),
+                  "FORZA_TEST_SHADOW_CEILING=1: TEST SWITCH ON (shadows are stale by design), %s "
+                  "%.1f s %llu shadow map resolves skipped (%s) and %llu reloads skipped (%s); "
+                  "stock: %llu resolves let through (%s), %llu resolves of the same shape "
+                  "elsewhere, %llu first loads, %llu loads after a CPU write",
+                  when, seconds, static_cast<unsigned long long>(resolves), resolve_text.c_str(),
                   static_cast<unsigned long long>(reloads), reload_text.c_str(),
+                  static_cast<unsigned long long>(let), let_text.c_str(),
                   static_cast<unsigned long long>(elsewhere_ - line_elsewhere_),
                   static_cast<unsigned long long>(first_loads_ - line_first_loads_),
                   static_cast<unsigned long long>(cpu_reloads_ - line_cpu_reloads_));
-    line_resolves_ = resolves_skipped_;
-    line_reloads_ = reloads_skipped_;
-    line_elsewhere_ = elsewhere_;
-    line_first_loads_ = first_loads_;
-    line_cpu_reloads_ = cpu_reloads_;
+    if (remember) {
+      line_resolves_ = resolves_skipped_;
+      line_reloads_ = reloads_skipped_;
+      line_let_through_ = let_through_;
+      line_elsewhere_ = elsewhere_;
+      line_first_loads_ = first_loads_;
+      line_cpu_reloads_ = cpu_reloads_;
+    }
     return text;
   }
 
@@ -190,8 +243,11 @@ class Ceiling {
   uint64_t elsewhere_ = 0;
   uint64_t first_loads_ = 0;
   uint64_t cpu_reloads_ = 0;
-  std::vector<std::string> loaded_keys_;
+  Counts let_through_{};
+  bool first_skip_ = false;
+  bool first_skip_logged_ = false;
   Counts line_resolves_{};
+  Counts line_let_through_{};
   Counts line_reloads_{};
   uint64_t line_elsewhere_ = 0;
   uint64_t line_first_loads_ = 0;

@@ -19,6 +19,7 @@ VULKAN = SRC / "graphics/vulkan/command_processor.cpp"
 VULKAN_RT = SRC / "graphics/vulkan/render_target_cache.cpp"
 TEXTURES = SRC / "graphics/pipeline/texture/cache.cpp"
 TEST = REPO_ROOT / "tests/fh1_shadow_ceiling_test.cpp"
+TEXTURES_HEADER = REPO_ROOT / "include/rex/graphics/pipeline/texture/cache.h"
 TESTS_CMAKE = REPO_ROOT / "tests/CMakeLists.txt"
 
 TEST_ACTIVE = (
@@ -92,7 +93,7 @@ def test_the_pointer_is_set_and_cleared_only_by_the_command_processor():
     assert writes == {VULKAN: 2}
     flat = code(VULKAN)
     shutdown = body(flat, "voidVulkanCommandProcessor::Fh1TestAidsShutdown()")
-    assert "if(a.ceiling)fh1_shadow_ceiling::active=nullptr;" in shutdown
+    assert "fh1_shadow_ceiling::active=nullptr;" in block_after(shutdown, "if(a.ceiling){")
     # The header's own definition starts null.
     assert "inlineCeiling*active=nullptr;" in code(HEADER)
 
@@ -141,10 +142,13 @@ def test_the_load_is_left_out_before_it_is_queued():
     assert prepare.index("shared_memory().fh1_keep_uploaded()") < at
     assert at < prepare.index("pending_load_out.texture=&texture;")
     block = block_after(prepare, TEST_ACTIVE)
-    # Only a map that has been loaded once, and only while its memory is still valid
-    # (MakeUpToDateAndWatch refuses a range the CPU wrote): then it is up to date and not loaded.
+    # Only a texture object that has had its own load, once its map's resolves are skipped, and
+    # only while its memory is still valid (MakeUpToDateAndWatch refuses a range the CPU wrote):
+    # then it is up to date and not loaded.
     assert "constintmap=fh1_shadow_ceiling::ReloadMap(facts);" in block
-    assert "if(map>=0&&!mips_outdated&&!ceiling->FirstLoad(&key,sizeof(key))){" in block
+    assert (
+        "if(map>=0&&!mips_outdated&&ceiling->KeepsTexture(map,texture.fh1_shadow_ceiling_loaded)){"
+    ) in block
     assert (
         "if(texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())){"
         "ceiling->ReloadSkipped(map);returnfalse;}ceiling->ReloadAfterCpuWrite();"
@@ -152,10 +156,23 @@ def test_the_load_is_left_out_before_it_is_queued():
     assert block.count("returnfalse;") == 1
 
 
-def test_the_minute_line_only_while_it_is_on():
-    swap = body(code(VULKAN), "voidVulkanCommandProcessor::Fh1TestAidsSwap()")
+def test_each_texture_object_has_its_own_mark():
+    # A member of the texture object, false when it is made: a map texture made again (evicted
+    # and back, or in another texture cache) is loaded once before it is kept.
+    flat = code(TEXTURES_HEADER)
+    texture = flat[flat.index("classTexture{") :]
+    assert "boolfh1_shadow_ceiling_loaded=false;" in texture[: texture.index("protected:")]
+
+
+def test_the_lines_only_while_it_is_on():
+    flat = code(VULKAN)
+    swap = body(flat, "voidVulkanCommandProcessor::Fh1TestAidsSwap()")
+    assert "if(a.ceiling&&a.ceiling->TakeFirstSkip()){" in swap
     assert "if(a.ceiling&&now-a.ceiling_line_ms>=60000){" in swap
     assert swap.count("MinuteLine(") == 1
+    shutdown = body(flat, "voidVulkanCommandProcessor::Fh1TestAidsShutdown()")
+    last = block_after(shutdown, "if(a.ceiling){")
+    assert "fh1_shadow_ceiling::active=nullptr;" in last and "LastLine(" in last
     # The test aids' swap itself runs only while one of their switches is set (0681).
     assert "if(fh1_test_aids_)[[unlikely]]{Fh1TestAidsSwap();}" in code(VULKAN)
 

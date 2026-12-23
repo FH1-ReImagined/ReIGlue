@@ -316,6 +316,10 @@ class TextureCache {
     PackState& pack_state() { return pack_state_; }
     const PackState& pack_state() const { return pack_state_; }
 
+    // FH1 (1550, test only): FORZA_TEST_SHADOW_CEILING's mark that this texture object has had
+    // its one load (src/graphics/fh1_shadow_ceiling.h); false when it is made.
+    bool fh1_shadow_ceiling_loaded = false;
+
    protected:
     // If track_usage is false, the texture won't be added to the LRU list.
     explicit Texture(TextureCache& texture_cache, const TextureKey& key, bool track_usage = true);
