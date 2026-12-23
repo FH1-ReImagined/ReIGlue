@@ -405,6 +405,8 @@ class D3D12CommandProcessor : public CommandProcessor {
     ReadbackResolveMode mode = ReadbackResolveMode::kDisabled;
     const char* promotion = "";
     bool in_guest_before = false;
+    bool key_new = false;
+    uint64_t gap = 0;
     const char* step = "copy";
     bool gpu_copy = false;
     const char* guest = "no";
@@ -724,14 +726,12 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t readback_copies_skipped_ = 0;
   uint64_t readback_copies_to_guest_ = 0;
   uint64_t readback_counts_logged_frame_ = 0;
-  // 1540 (FH1 #1229): resolves made "full" by a released wait range (invariant 2 of
-  // fh1_readback_repeat.h), and that range.
-  uint64_t readback_copies_lingered_ = 0;
-  fh1_readback_repeat::WaitRangeLinger readback_wait_linger_;
   // FORZA_TEST_D3D12_READBACK_LOG, read once in SetupContext, and its lines so far.
   fh1_readback_repeat::KeyLogFilter readback_key_log_;
   uint32_t readback_key_log_lines_ = 0;
   uint64_t readback_key_log_dropped_ = 0;
+  // FORZA_TEST_D3D12_READBACK_SKIP_BARRIER=1, read once in SetupContext.
+  bool readback_skip_barrier_ = false;
   // 1450 (FH1 #1093): d3d12_readback_release and its delay, read once in SetupContext.
   ReadbackReleaseMode readback_release_mode_ = ReadbackReleaseMode::kNormal;
   uint64_t readback_release_delay_ = 0;

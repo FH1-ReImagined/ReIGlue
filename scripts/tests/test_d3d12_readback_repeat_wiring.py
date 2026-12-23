@@ -193,27 +193,42 @@ def test_key_state_lives_and_dies_with_the_entry():
     assert "boolin_guest_memory=false;" in rule and "boolcopy_skipped=false;" in rule
 
 
-def test_released_wait_range_lingers_only_with_the_switch():
-    """Invariant 2 of fh1_readback_repeat.h: every resolve notes the wait range (so a release is
-    seen at once), and a released range makes a resolve full only with the switch on, only when
-    it is not full already, and is counted."""
+def test_no_wait_range_linger():
+    """The linger of cf5a00f (a released wait range kept 8 frames) is gone: its reason did not
+    hold (the saved photo and its thumbnail are first-seen resolves, long after the release)."""
+    for path, text in all_sources():
+        assert "Lingers(" not in text and "WaitRangeLinger" not in text, path
     flat = resolve_body()
-    note = at(
-        flat,
-        "constboolwait_range_lingers=fh1_readback_repeat::Lingers(readback_wait_linger_,"
-        "GetReadbackWaitRange(),frame_current_,written_address,written_length);",
-    )
-    promote = at(
-        flat,
-        "if(readback_mode!=ReadbackResolveMode::kFull){if(IsReadbackWaitRange(written_address,"
+    assert (
+        "if(readback_mode!=ReadbackResolveMode::kFull&&IsReadbackWaitRange(written_address,"
         'written_length)){readback_mode=ReadbackResolveMode::kFull;promotion="waitrange";}'
-        "elseif(skip_repeats&&wait_range_lingers){readback_mode=ReadbackResolveMode::kFull;"
-        'promotion="releasedwaitrange";++readback_copies_lingered_;}}',
+    ) in flat
+
+
+def test_skip_barrier_test_aid():
+    """FORZA_TEST_D3D12_READBACK_SKIP_BARRIER=1, read once: a skipped resolve records only the
+    shared memory barrier the copy had; off, the skip records nothing."""
+    source = read(D3D12)
+    reads = [
+        (path, text.count('std::getenv("FORZA_TEST_D3D12_READBACK_SKIP_BARRIER")'))
+        for path, text in all_sources()
+    ]
+    assert [(path, count) for path, count in reads if count] == [(D3D12, 1)]
+    setup = squash(function_body(source, "SetupContext"))
+    assert (
+        'readback_skip_barrier_=skip_barrier_value&&std::string_view(skip_barrier_value)=="1";'
+        in setup
     )
-    decide = at(flat, "fh1_readback_repeat::Decide(rb.repeat,some_mode,skip_repeats);")
-    assert note < promote < decide
-    assert at(flat, "constboolskip_repeats=REXCVAR_GET(d3d12_readback_skip_repeats);") < note
-    assert "readback_copies_lingered_" in squash(function_body(read(D3D12), "LogReadbackCounts"))
+    flat = resolve_body()
+    skip = at(flat, "if(repeat_step==fh1_readback_repeat::Step::kSkip){")
+    end = flat.index("returntrue;}", skip)
+    block = flat[skip:end]
+    assert (
+        "if(readback_skip_barrier_)[[unlikely]]{shared_memory_->UseAsCopySource();"
+        'SubmitBarriers();key_log.entry.step="skip(barrier)";}'
+    ) in block
+    assert block.count("UseAsCopySource") == 1 and "D3DCopyBufferRegion" not in block
+    assert "boolreadback_skip_barrier_=false;" in squash(read(HEADER))
 
 
 def test_key_log_is_a_test_aid_off_by_default():
@@ -238,4 +253,12 @@ def test_key_log_is_a_test_aid_off_by_default():
     log = squash(function_body(source, "LogReadbackKey"))
     assert log.startswith("{if(readback_key_log_lines_>=fh1_readback_repeat::kKeyLogLines){")
     rule = squash(read(RULE))
-    assert "constexpruint32_tkKeyLogLines=4000;" in rule
+    assert "constexpruint32_tkKeyLogLines=20000;" in rule
+    assert "constexprsize_tkKeyLogRanges=4;" in rule
+    # The key log says whether the key was new and how long since its last resolve, taken before
+    # last_used_frame is set.
+    assert (
+        "constsize_treadback_keys_before=readback_buffers_.size();ReadbackBuffer&rb="
+        "readback_buffers_[resolve_key];"
+    ) in flat
+    assert flat.index("constuint64_tkey_gap=") < flat.index("rb.last_used_frame=frame_current_;")

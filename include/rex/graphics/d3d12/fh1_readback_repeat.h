@@ -17,22 +17,21 @@
 // (kCopyFresh), which is newer than what "fast" would have read before. "full" (and a range in
 // readback_resolve_wait_range) always waits and reads the new copy.
 //
-// THE INVARIANT (with d3d12_readback_skip_repeats on): guest memory never gets older bytes of a
-// resolve than the path before 1540 gave it.
-// 1. For any order of modes, the resolves copied into guest memory are the old path's: the skip
-//    leaves out only copies "some" never reads (Decide, tested against a model of the old path).
-// 2. The mode of a resolve is decided when the GPU thread reaches it, but the game sets and
-//    releases readback_resolve_wait_range on its own thread, when it issues the commands: a
-//    resolve the game issued while the range covered it can reach the GPU thread after the
-//    release, and is then "some" (not copied: its key was copied under the range already), so
-//    guest memory keeps an earlier frame. That is the likely cause of FH1 #1229's bad photos (on
-//    an Intel UHD at 6 fps the first saved photo was the shutter's "TAKING PHOTO" frame in 3 of 7
-//    sessions with the switch on, 0 of 6 off): the old path had the same rule, but its extra GPU
-//    work changed which resolves came before the release. So a released range stays
-//    in force for kWaitRangeLingerFrames more frames of the GPU thread (WaitRangeLinger): more
-//    than the frames the game can have queued. That only adds copies (they wait for the GPU, as
-//    the range's own do), never removes one; ranges are set only while a picture is being made, so
-//    a frame without a wait range (the benchmark: 88 resolves a frame skipped) pays nothing.
+// THE INVARIANT (with d3d12_readback_skip_repeats on): for any order of modes, the resolves
+// copied into guest memory are the old path's; the skip leaves out only copies "some" never reads
+// (Decide, tested against a model of the old path). The model leaves out what else the skipped
+// work did: the shared memory's COPY_SOURCE barrier and the copy itself on the GPU, the second
+// buffer per key, buffer sizes, Map and creation failures, the scaled path's early returns and
+// failed waits.
+//
+// FH1 #1229, open: on an Intel UHD at about 6 fps in photo mode, the first saved photo of a session
+// (its file and its thumbnail, two first-seen resolves copied after a wait in both paths) was a
+// frame with the "TAKING PHOTO" box in 3 of 7 sessions with the switch on and 0 of 6 off. As both
+// pictures are fresh copies, the game composed them from an older source on the GPU; what the
+// skip changes there is not known yet. Two test aids for the next measurement:
+// FORZA_TEST_D3D12_READBACK_LOG (KeyLogFilter, a line per resolve readback) and
+// FORZA_TEST_D3D12_READBACK_SKIP_BARRIER=1 (a skipped resolve still records the shared memory's
+// barrier to COPY_SOURCE, without a copy).
 //
 // Header only, no Direct3D 12 types (tests/d3d12_readback_repeat_test.cpp).
 
@@ -87,41 +86,17 @@ constexpr bool RangeOverlaps(uint64_t range, uint32_t address, uint32_t length) 
          start < uint64_t(address) + length;
 }
 
-// How many frames of the GPU thread a released wait range stays in force (invariant 2): the
-// game queues at most a few frames ahead of the GPU thread (Direct3D 12 keeps three in flight).
-constexpr uint64_t kWaitRangeLingerFrames = 8;
-
-// The wait range as the GPU thread saw it at its last resolve, and the one released last.
-struct WaitRangeLinger {
-  uint64_t seen = 0;
-  uint64_t released = 0;
-  uint64_t until_frame = 0;  // `released` covers the resolves of frames before this one
-};
-
-// Notes the range in force now (`current`) at the GPU thread's `frame`, and returns whether a
-// released range still covers [address, address + length). Called for every resolve readback,
-// so a release is seen at the first resolve after it.
-constexpr bool Lingers(WaitRangeLinger& linger, uint64_t current, uint64_t frame, uint32_t address,
-                       uint32_t length) {
-  if (current != linger.seen) {
-    if (linger.seen) {
-      linger.released = linger.seen;
-      linger.until_frame = frame + kWaitRangeLingerFrames;
-    }
-    linger.seen = current;
-  }
-  return linger.released && frame < linger.until_frame &&
-         RangeOverlaps(linger.released, address, length);
-}
-
-// FORZA_TEST_D3D12_READBACK_LOG (a test aid, read once): "all", or a guest physical range
-// "<address hex>+<length>" (length hex with 0x, else decimal), whose resolve readbacks get one
-// log line each, at most kKeyLogLines a session. Anything else (or nothing): off.
-constexpr uint32_t kKeyLogLines = 4000;
+// FORZA_TEST_D3D12_READBACK_LOG (a test aid, read once): "all", or up to kKeyLogRanges guest
+// physical ranges "<address hex>+<length>" separated by commas (length hex with 0x, else
+// decimal), whose resolve readbacks get one log line each, at most kKeyLogLines a session.
+// Anything else (or nothing): off.
+constexpr uint32_t kKeyLogLines = 20000;
+constexpr size_t kKeyLogRanges = 4;
 struct KeyLogFilter {
   bool on = false;
   bool all = false;
-  uint64_t range = 0;  // as readback_resolve_wait_range
+  size_t count = 0;
+  uint64_t ranges[kKeyLogRanges] = {};  // as readback_resolve_wait_range
 };
 
 inline bool ParseNumber(std::string_view text, int base, uint64_t& value) {
@@ -146,18 +121,12 @@ inline bool ParseNumber(std::string_view text, int base, uint64_t& value) {
   return true;
 }
 
-inline KeyLogFilter ParseKeyLogFilter(const char* value) {
-  KeyLogFilter filter;
-  if (!value)
-    return filter;
-  const std::string_view text(value);
-  if (text == "all") {
-    filter.on = filter.all = true;
-    return filter;
-  }
+// One "<address hex>+<length>" (0 when it is not one).
+inline uint64_t ParseKeyLogRange(std::string_view text) {
   const size_t plus = text.find('+');
-  if (plus == std::string_view::npos)
-    return filter;
+  if (plus == std::string_view::npos) {
+    return 0;
+  }
   std::string_view address_text = text.substr(0, plus), length_text = text.substr(plus + 1);
   if (address_text.size() > 2 && address_text[0] == '0' &&
       (address_text[1] == 'x' || address_text[1] == 'X')) {
@@ -172,15 +141,51 @@ inline KeyLogFilter ParseKeyLogFilter(const char* value) {
   uint64_t address = 0, length = 0;
   if (!ParseNumber(address_text, 16, address) || !ParseNumber(length_text, length_base, length) ||
       address > 0x1FFFFFFF || !length || length > 0x20000000) {
+    return 0;
+  }
+  return (address << 32) | length;
+}
+
+inline KeyLogFilter ParseKeyLogFilter(const char* value) {
+  KeyLogFilter filter;
+  if (!value) {
     return filter;
   }
-  filter.on = true;
-  filter.range = (address << 32) | length;
-  return filter;
+  std::string_view text(value);
+  if (text == "all") {
+    filter.on = filter.all = true;
+    return filter;
+  }
+  KeyLogFilter parsed;
+  for (;;) {
+    const size_t comma = text.find(',');
+    const uint64_t range = ParseKeyLogRange(text.substr(0, comma));
+    if (!range || parsed.count == kKeyLogRanges) {
+      return filter;  // one bad or extra range: off, as junk
+    }
+    parsed.ranges[parsed.count++] = range;
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    text.remove_prefix(comma + 1);
+  }
+  parsed.on = true;
+  return parsed;
 }
 
 constexpr bool KeyLogWants(const KeyLogFilter& filter, uint32_t address, uint32_t length) {
-  return filter.on && (filter.all || RangeOverlaps(filter.range, address, length));
+  if (!filter.on) {
+    return false;
+  }
+  if (filter.all) {
+    return true;
+  }
+  for (size_t i = 0; i < filter.count; ++i) {
+    if (RangeOverlaps(filter.ranges[i], address, length)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace rex::graphics::d3d12::fh1_readback_repeat

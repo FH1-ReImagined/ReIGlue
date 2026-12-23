@@ -197,8 +197,8 @@ void TestRandom() {
               fresh_reads);
 }
 
-// Invariant 2: a released wait range covers the next kWaitRangeLingerFrames frames' resolves.
-void TestLinger() {
+// The ranges of the key log (as readback_resolve_wait_range values).
+void TestRangeOverlaps() {
   constexpr uint64_t kRange = (uint64_t(0x1DAC5000) << 32) | 3768320;
   static_assert(r::RangeOverlaps(kRange, 0x1DAC5000, 3768320));
   static_assert(r::RangeOverlaps(kRange, 0x1DAC5000 + 3768320 - 1, 16));  // its last byte
@@ -207,75 +207,6 @@ void TestLinger() {
   static_assert(r::RangeOverlaps(kRange, 0x1DAC5000 - 16, 17));
   static_assert(!r::RangeOverlaps(0, 0x1DAC5000, 16));      // no range
   static_assert(!r::RangeOverlaps(kRange, 0x1DAC5000, 0));  // nothing written
-
-  r::WaitRangeLinger linger;
-  // No range ever: nothing lingers.
-  assert(!r::Lingers(linger, 0, 10, 0x1DAC5000, 3768320));
-  // Set: the range itself makes the resolves full (IsReadbackWaitRange), the linger says no.
-  assert(!r::Lingers(linger, kRange, 11, 0x1DAC5000, 3768320));
-  assert(!r::Lingers(linger, kRange, 20, 0x1DAC5000, 3768320));
-  // Released at frame 30: frames 30-37 still covered, 38 not; other memory never.
-  assert(r::Lingers(linger, 0, 30, 0x1DAC5000, 3768320));
-  assert(!r::Lingers(linger, 0, 30, 0x10000000, 4096));
-  assert(r::Lingers(linger, 0, 30 + r::kWaitRangeLingerFrames - 1, 0x1DAC5000, 4096));
-  assert(!r::Lingers(linger, 0, 30 + r::kWaitRangeLingerFrames, 0x1DAC5000, 4096));
-  assert(!r::Lingers(linger, 0, 100, 0x1DAC5000, 4096));
-  // Held again, then moved to another range: the first one lingers from the move on.
-  constexpr uint64_t kOther = (uint64_t(0x12000000) << 32) | 0x1000;
-  assert(!r::Lingers(linger, kRange, 200, 0x12000000, 0x1000));
-  assert(r::Lingers(linger, kOther, 205, 0x1DAC5000, 64));
-  assert(!r::Lingers(linger, kOther, 205, 0x13000000, 64));
-  // A release seen only at a later resolve starts its frames there (the GPU thread's frames).
-  assert(r::Lingers(linger, 0, 400, 0x12000000, 0x1000));
-  assert(r::Lingers(linger, 0, 407, 0x12000000, 0x1000));
-  assert(!r::Lingers(linger, 0, 408, 0x12000000, 0x1000));
-}
-
-// FH1 #1229's sequence: the game resolves the photo target every frame (key P, its pictures 1, 2,
-// ... in frame order; frame `last_box` is the last with the shutter's "TAKING PHOTO" box) and
-// releases the wait range as it issues frame `release`; the GPU thread reaches each frame `lag`
-// frames later. Returns the picture guest memory holds afterwards (the save reads it), with or
-// without the linger, using the real rule (Decide, Lingers) and the slot model above.
-uint64_t PhotoAfterRelease(uint64_t release, uint64_t lag, bool linger_on) {
-  constexpr uint64_t kRange = (uint64_t(0x1DAC5000) << 32) | 3768320;
-  Key key;
-  r::WaitRangeLinger linger;
-  uint64_t guest = 0;
-  for (uint64_t frame = 1; frame <= release + 40; ++frame) {
-    // The GPU thread is at `frame`; the range it reads is the game's now, `lag` frames later.
-    const uint64_t game_frame = frame + lag;
-    const uint64_t range = game_frame < release ? kRange : 0;
-    const bool in_range = r::RangeOverlaps(range, 0x1DAC5000, 3768320);
-    const bool lingers = r::Lingers(linger, range, frame, 0x1DAC5000, 3768320);
-    const Mode mode = (in_range || (linger_on && lingers)) ? Mode::kFull : Mode::kSome;
-    const Result result = Resolve(key, frame, mode, true, true);
-    if (result.to_guest)
-      guest = result.to_guest;
-  }
-  return guest;
-}
-
-void TestPhotoRelease() {
-  // The picture the game drew last before its release is frame 49.
-  for (uint64_t lag = 0; lag < r::kWaitRangeLingerFrames; ++lag) {
-    // With the linger, guest memory holds at least that one: the GPU thread sees the release at
-    // its frame 50 - lag and keeps the range kWaitRangeLingerFrames frames more, so the last
-    // copy is of its frame 50 - lag + kWaitRangeLingerFrames - 1 (newer pictures than 49 when
-    // the GPU thread is less than the linger behind).
-    const uint64_t with = PhotoAfterRelease(50, lag, true);
-    assert(with >= 49);
-    assert(with == 50 - lag + r::kWaitRangeLingerFrames - 1);
-    // Without the linger, a GPU thread behind the game keeps the frame `lag` earlier: the
-    // shutter's box when the game drew the clean picture in its last held frames.
-    assert(PhotoAfterRelease(50, lag, false) == 49 - lag);
-  }
-  // Further behind than the linger: still never older than without it.
-  assert(PhotoAfterRelease(50, r::kWaitRangeLingerFrames + 3, true) ==
-         PhotoAfterRelease(50, r::kWaitRangeLingerFrames + 3, false) + r::kWaitRangeLingerFrames);
-  // The linger never gives an older picture than no linger.
-  for (uint64_t lag = 0; lag < 20; ++lag) {
-    assert(PhotoAfterRelease(50, lag, true) >= PhotoAfterRelease(50, lag, false));
-  }
 }
 
 void TestKeyLogFilter() {
@@ -293,12 +224,26 @@ void TestKeyLogFilter() {
   const r::KeyLogFilter all = r::ParseKeyLogFilter("all");
   assert(all.on && all.all && r::KeyLogWants(all, 0x10000000, 4));
   const r::KeyLogFilter photo = r::ParseKeyLogFilter("1DAC5000+3768320");
-  assert(photo.on && !photo.all && photo.range == ((uint64_t(0x1DAC5000) << 32) | 3768320));
+  assert(photo.on && !photo.all && photo.count == 1 &&
+         photo.ranges[0] == ((uint64_t(0x1DAC5000) << 32) | 3768320));
   assert(r::KeyLogWants(photo, 0x1DAC5000, 3768320));
   assert(r::KeyLogWants(photo, 0x1DAC5000 + 4096, 64));
   assert(!r::KeyLogWants(photo, 0x1C000000, 4096));
   const r::KeyLogFilter hex = r::ParseKeyLogFilter("0x1dac5000+0x398000");
-  assert(hex.on && hex.range == ((uint64_t(0x1DAC5000) << 32) | 0x398000));
+  assert(hex.on && hex.ranges[0] == ((uint64_t(0x1DAC5000) << 32) | 0x398000));
+  // Several ranges: the photo, its thumbnail and the photo mode's accumulation (FH1 #1229).
+  const r::KeyLogFilter three =
+      r::ParseKeyLogFilter("1DAC5000+3768320,156F9000+425984,1E5FC000+7536640");
+  assert(three.on && three.count == 3);
+  assert(r::KeyLogWants(three, 0x156F9000, 425984));
+  assert(r::KeyLogWants(three, 0x1E5FC000 + 7536640 - 4, 4));
+  assert(!r::KeyLogWants(three, 0x1E5FC000 + 7536640, 4));
+  assert(!r::KeyLogWants(three, 0x10000000, 4096));
+  // A bad range anywhere, or more than kKeyLogRanges: off.
+  assert(!r::ParseKeyLogFilter("1DAC5000+16,zz+16").on);
+  assert(!r::ParseKeyLogFilter("1DAC5000+16,").on);
+  assert(!r::ParseKeyLogFilter("1+1,2+1,3+1,4+1,5+1").on);
+  assert(r::ParseKeyLogFilter("1+1,2+1,3+1,4+1").count == r::kKeyLogRanges);
 }
 
 }  // namespace
@@ -307,8 +252,7 @@ int main() {
   TestRule();
   TestEveryFrame();
   TestRandom();
-  TestLinger();
-  TestPhotoRelease();
+  TestRangeOverlaps();
   TestKeyLogFilter();
   std::printf("d3d12.readback_repeat: ok\n");
   return 0;
