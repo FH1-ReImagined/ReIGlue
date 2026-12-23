@@ -198,8 +198,12 @@ class SplitCount {
   }
   // A submission was ended at the limit: whether to log the split line now (the first, then at
   // most one every kSplitLogIntervalMs).
-  bool Split(int64_t now_ms) {
+  // past_pipelines: Direct3D 12 ended it at kPipelinesPutOffFactor times the limit while
+  // pipelines were still being created (this thread then builds the queued ones and waits).
+  bool Split(int64_t now_ms, bool past_pipelines = false) {
     ++splits_;
+    if (past_pipelines)
+      ++past_pipelines_;
     if (logged_ && now_ms < last_log_ms_ + kSplitLogIntervalMs)
       return false;
     logged_ = true;
@@ -207,11 +211,13 @@ class SplitCount {
     return true;
   }
   uint64_t splits() const { return splits_; }
+  uint64_t past_pipelines() const { return past_pipelines_; }
   uint64_t over() const { return over_; }
   uint32_t largest_over() const { return largest_over_; }
 
  private:
   uint64_t splits_ = 0;
+  uint64_t past_pipelines_ = 0;
   uint64_t over_ = 0;
   uint32_t largest_over_ = 0;
   bool logged_ = false;
@@ -229,6 +235,10 @@ inline std::string SplitLine(const char* renderer, uint32_t held, uint32_t limit
             " held more than the limit (an occlusion query open, pipelines being created or "
             "one draw's own render target transfers), the largest " +
             std::to_string(count.largest_over()) + " draws";
+  }
+  if (count.past_pipelines()) {
+    text += "; " + std::to_string(count.past_pipelines()) +
+            " ended at twice the limit while pipelines were being created";
   }
   return text;
 }

@@ -2618,11 +2618,13 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     const uint32_t limit =
         watch::ChooseLimit(REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu).draws;
     const uint32_t held = std::max(fh1_draws_in_submission, deferred_command_list_.fh1_draws());
-    if (watch::ShouldSplit(held, limit) &&
-        watch::Decide(held, limit, active_occlusion_query_.valid, !CanEndSubmissionImmediately()) ==
-            watch::Split::kNow &&
-        EndSubmission(false) && fh1_split_count.Split(Fh1D3D12NowMs())) {
-      REXGPU_INFO("{}", watch::SplitLine("Direct3D 12", held, limit, fh1_split_count));
+    if (watch::ShouldSplit(held, limit)) {
+      const bool creating_pipelines = !CanEndSubmissionImmediately();
+      if (watch::Decide(held, limit, active_occlusion_query_.valid, creating_pipelines) ==
+              watch::Split::kNow &&
+          EndSubmission(false) && fh1_split_count.Split(Fh1D3D12NowMs(), creating_pipelines)) {
+        REXGPU_INFO("{}", watch::SplitLine("Direct3D 12", held, limit, fh1_split_count));
+      }
     }
   }
   ++fh1_draws_in_submission;

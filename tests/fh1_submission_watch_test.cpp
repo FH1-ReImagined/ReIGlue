@@ -239,6 +239,11 @@ int main() {
     CHECK(count.over() == 2 && count.largest_over() == 140);
     line = w::SplitLine("Direct3D 12", 101, 100, count);
     CHECK(Has(line, "2 held more than the limit") && Has(line, "the largest 140 draws"));
+    CHECK(!Has(line, "while pipelines"));
+    count.Split(5000000, true);
+    CHECK(count.splits() == 5 && count.past_pipelines() == 1);
+    CHECK(Has(w::SplitLine("Direct3D 12", 200, 100, count),
+              "1 ended at twice the limit while pipelines were being created"));
   }
 
   // The records outlast three frames at 100 (36-65 submissions a frame): 512 of them.
