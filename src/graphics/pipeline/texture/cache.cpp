@@ -10,6 +10,7 @@
  */
 
 #include "../../fh1_frame_cost.h"
+#include "../../fh1_shadow_ceiling.h"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -422,6 +423,28 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
       !(mips_outdated && shared_memory().Fh1WrittenInReplay(
                              texture.key().mip_page << 12, uint32_t(texture.GetGuestMipsSize())))) {
     return false;
+  }
+  // FH1 (1550, test only, FORZA_TEST_SHADOW_CEILING): a sun shadow map texture, once loaded, is
+  // not loaded again: up to date and watched as it is (fh1_shadow_ceiling.h). Null unless the
+  // switch is on (Vulkan only).
+  if (fh1_shadow_ceiling::Ceiling* const ceiling = fh1_shadow_ceiling::active) [[unlikely]] {
+    const TextureKey& key = texture.key();
+    fh1_shadow_ceiling::TextureFacts facts;
+    facts.format = uint32_t(key.format);
+    facts.width = key.GetWidth();
+    facts.height = key.GetHeight();
+    facts.plain_2d = key.dimension == xenos::DataDimension::k2DOrStacked &&
+                     key.GetDepthOrArraySize() == 1 && key.tiled && !key.mip_max_level;
+    facts.scaled = key.scaled_resolve;
+    facts.base = key.base_page << 12;
+    const int map = fh1_shadow_ceiling::ReloadMap(facts);
+    if (map >= 0 && !mips_outdated && !ceiling->FirstLoad(&key, sizeof(key))) {
+      if (texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())) {
+        ceiling->ReloadSkipped(map);
+        return false;
+      }
+      ceiling->ReloadAfterCpuWrite();
+    }
   }
 
   pending_load_out.texture = &texture;

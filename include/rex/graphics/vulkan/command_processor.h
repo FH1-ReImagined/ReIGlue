@@ -857,7 +857,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   struct Fh1WorldAo;
   Fh1WorldAo* fh1_world_ao_ = nullptr;
   // 0681 (test only): the picture-test aids FORZA_TEST_PHOTO_LIVE and FORZA_TEST_DUMP_RESOLVE
-  // (src/graphics/fh1_test_aids.h); their state is fh1_test_aids_, the class's last member.
+  // (src/graphics/fh1_test_aids.h), and 1550's FORZA_TEST_SHADOW_CEILING
+  // (src/graphics/fh1_shadow_ceiling.h); their state is fh1_test_aids_, the class's last member.
   struct Fh1TestAids;
   void Fh1TestAidsSetup();
   void Fh1TestAidsShutdown();
