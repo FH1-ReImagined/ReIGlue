@@ -93,6 +93,16 @@ def test_the_translator_consults_it_where_it_picks_the_form():
     assert flat.rfind(TEST_ACTIVE, 0, line) > flat.index("boolDxbcShaderTranslator::UseSwitchForControlFlow()")
 
 
+def test_the_setting_is_read_only_where_the_form_is_picked():
+    # A second read of dxbc_switch anywhere in the translator would give a listed shader a mixed form.
+    translators = sorted((SRC / "graphics/pipeline/shader").glob("dxbc_translator*.cpp"))
+    assert TRANSLATOR in translators
+    reads = {p: code(p).count("REXCVAR_GET(dxbc_switch)") for p in translators}
+    assert sum(reads.values()) == 1, reads
+    pick = body(code(TRANSLATOR), "boolDxbcShaderTranslator::UseSwitchForControlFlow()const")
+    assert pick.count("REXCVAR_GET(dxbc_switch)") == 1
+
+
 def test_only_the_translator_and_d3d12_use_it():
     users = {p for p in sources() if "fh1_test_dxbc_switch" in read(p)} - {HEADER}
     assert users == {D3D12, TRANSLATOR}
