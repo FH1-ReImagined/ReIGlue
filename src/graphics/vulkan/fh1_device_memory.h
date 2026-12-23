@@ -40,6 +40,8 @@ class State {
   const placement::Layout& layout() const { return layout_; }
   // FH1 (#1131): the device reports itself as an integrated GPU (VkPhysicalDeviceType), whatever
   // its carve-out.
+  // FH1 (1560): integrated() only because of the test budget cap (vulkan_device_local_budget_mb).
+  bool integrated_by_test_cap() const { return integrated() && !layout_.integrated; }
   bool integrated_type() const {
     return device_ && device_type_ == placement::kDeviceTypeIntegrated;
   }

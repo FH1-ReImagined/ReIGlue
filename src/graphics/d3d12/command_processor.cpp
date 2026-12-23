@@ -10,6 +10,7 @@
  */
 
 #include "../vulkan/fh1_submission_watch.h"
+#include "../fh1_wine.h"
 #include "fh1_readback_lifetime.h"
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
@@ -1896,7 +1897,10 @@ bool D3D12CommandProcessor::SetupContext() {
                      architecture.UMA;
     vulkan::fh1_submission_watch::Gpu gpu;
     gpu.windows = REX_PLATFORM_WIN32 != 0;
+    gpu.wine = Fh1RunningUnderWine();
     gpu.integrated = gpu.small_carve_out = uma;
+    // WARP (d3d12_adapter = -2) reports UMA: named as what it is in the start-up line.
+    gpu.software = provider.GetAdapterVendorID() == ui::GraphicsProvider::GpuVendorID::kMicrosoft;
     fh1_submission_gpu = vulkan::fh1_submission_watch::ApplyTestIntegrated(
         gpu, std::getenv("FORZA_TEST_INTEGRATED_GPU"));
     REXGPU_INFO("{}", vulkan::fh1_submission_watch::DescribeLimit(

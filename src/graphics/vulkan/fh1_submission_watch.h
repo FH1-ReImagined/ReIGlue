@@ -18,12 +18,18 @@
 //   on draw 59 of 1001 on Vulkan, on draw 887 of a list of 1039 on Direct3D 12) and played clean
 //   with 100; an Intel UHD reports one 4 GB heap, which the carve-out rule does not count as
 //   small, so on Vulkan it had no limit at all.
-// - Elsewhere (Linux: no 2 s timeout there): kIntegratedDrawLimit on an integrated GPU with a
-//   small carve-out that can move memory (fh1_device_memory's integrated(), #268), no limit
-//   otherwise: unchanged by 1560, the Steam Deck included.
+//   The same for what counts as one there without being one: Vulkan's test budget cap
+//   (vulkan_device_local_budget_mb, part of fh1_device_memory's integrated()) and Direct3D 12's
+//   software adapter (WARP reports UMA); the start-up line names them.
+// - Elsewhere (Linux: no 2 s timeout there), and the Windows build under Wine or Proton (a Steam
+//   Deck running it included: the timeout is the Windows kernel's, not Wine's):
+//   kIntegratedDrawLimit on an integrated GPU with a small carve-out that can move memory
+//   (fh1_device_memory's integrated(), #268; Direct3D 12: UMA), no limit otherwise: unchanged by
+//   1560, the Steam Deck included.
 // - Any GPU: none on a discrete one.
 //
-// Free of the Vulkan and Direct3D headers (the caller passes the platform and the device type in)
+// Free of the Vulkan, Direct3D and platform headers (the caller passes the platform, Wine and the
+// device type in; ../fh1_wine.h finds Wine)
 // so that tests/fh1_submission_watch_test.cpp and Forza Horizon 1: ReImagined's
 // tools/test_submission_watch.cpp can test it.
 #include <array>
@@ -48,11 +54,19 @@ constexpr int64_t kSplitLogIntervalMs = 300000;
 
 // What the automatic limit goes by.
 struct Gpu {
-  bool windows = false;          // the build runs on Windows (its 2 s GPU timeout)
+  bool windows = false;          // a Windows build (its 2 s GPU timeout)
+  bool wine = false;             // ... running under Wine or Proton: the other platforms' rule
   bool integrated = false;       // Vulkan: device type integrated; Direct3D 12: UMA
   bool small_carve_out = false;  // Vulkan: fh1_device_memory's integrated(); D3D12: UMA
+  bool test_cap = false;         // Vulkan: small_carve_out only by vulkan_device_local_budget_mb
+  bool software = false;         // Direct3D 12: a software adapter (WARP), which reports UMA
   bool test = false;             // FORZA_TEST_INTEGRATED_GPU made it so
 };
+
+// Whether Windows' rule applies: a Windows build not under Wine.
+inline bool WindowsRule(const Gpu& gpu) {
+  return gpu.windows && !gpu.wine;
+}
 
 enum class Why : uint8_t {
   kSetting,            // the setting is 0 or more
@@ -70,10 +84,10 @@ struct Limit {
 inline Limit ChooseLimit(int32_t setting, const Gpu& gpu) {
   if (setting >= 0)
     return {uint32_t(setting), Why::kSetting};
-  if (gpu.windows && (gpu.integrated || gpu.small_carve_out)) {
+  if (WindowsRule(gpu) && (gpu.integrated || gpu.small_carve_out)) {
     return {uint32_t(kWindowsIntegratedDrawLimit), Why::kWindowsIntegrated};
   }
-  if (!gpu.windows && gpu.small_carve_out) {
+  if (!WindowsRule(gpu) && gpu.small_carve_out) {
     return {uint32_t(kIntegratedDrawLimit), Why::kSmallCarveOut};
   }
   return {0, Why::kNone};
@@ -89,7 +103,8 @@ inline uint32_t DrawLimit(int32_t setting, bool integrated) {
 
 // FORZA_TEST_INTEGRATED_GPU (test only, unset by default): "1" treats the GPU as an integrated
 // one with a small carve-out under this platform's rule, "windows" under Windows' rule too (to
-// see the Windows limit on a Linux PC without an integrated GPU). Anything else changes nothing.
+// see the Windows limit on a Linux PC without an integrated GPU, or under Wine). Anything else
+// changes nothing.
 inline Gpu ApplyTestIntegrated(Gpu gpu, const char* value) {
   if (!value)
     return gpu;
@@ -98,8 +113,10 @@ inline Gpu ApplyTestIntegrated(Gpu gpu, const char* value) {
   if (!one && !windows)
     return gpu;
   gpu.integrated = gpu.small_carve_out = gpu.test = true;
-  if (windows)
+  if (windows) {
     gpu.windows = true;
+    gpu.wine = false;
+  }
   return gpu;
 }
 
@@ -115,19 +132,32 @@ inline std::string DescribeLimit(const char* renderer, const char* setting_name,
     case Why::kSetting:
       break;
     case Why::kWindowsIntegrated:
-      text +=
-          "automatic: an integrated GPU on Windows, which resets the driver when the GPU "
-          "takes 2 s for one submission; ";
+      text += gpu.software ? "automatic: a software adapter on Windows, which reports shared "
+                             "memory as an integrated GPU does; "
+              : gpu.test_cap && !gpu.integrated
+                  ? "automatic: the test budget cap (vulkan_device_local_budget_mb) places "
+                    "memory as on an integrated GPU, on Windows; "
+                  : "automatic: an integrated GPU on Windows, which resets the driver when the "
+                    "GPU takes 2 s for one submission; ";
       break;
     case Why::kSmallCarveOut:
-      text += "automatic: an integrated GPU with a small carve-out; ";
+      text += gpu.software   ? "automatic: a software adapter, which reports shared memory as an "
+                               "integrated GPU does; "
+              : gpu.test_cap ? "automatic: the test budget cap (vulkan_device_local_budget_mb) "
+                               "places memory as on an integrated GPU with a small carve-out; "
+                             : "automatic: an integrated GPU with a small carve-out; ";
       break;
     case Why::kNone:
-      text += gpu.windows      ? "automatic: not an integrated GPU; "
-              : gpu.integrated ? "automatic: an integrated GPU, not on Windows, "
-                                 "without a small carve-out; "
-                               : "automatic: not an integrated GPU; ";
+      text += WindowsRule(gpu)             ? "automatic: not an integrated GPU; "
+              : gpu.integrated && gpu.wine ? "automatic: an integrated GPU without a small "
+                                             "carve-out; "
+              : gpu.integrated             ? "automatic: an integrated GPU, not on Windows, "
+                                             "without a small carve-out; "
+                                           : "automatic: not an integrated GPU; ";
       break;
+  }
+  if (gpu.windows && gpu.wine && limit.why != Why::kSetting) {
+    text += "under Wine or Proton, which has no 2 s GPU timeout: the rule of other platforms; ";
   }
   text += std::string(setting_name) + " = " + std::to_string(setting) + ")";
   if (gpu.test)
@@ -203,9 +233,13 @@ inline std::string SplitLine(const char* renderer, uint32_t held, uint32_t limit
   return text;
 }
 
-// The last submissions: their draws and when they were handed to the GPU.
+// The last submissions: their draws and when they were handed to the GPU. kRecords: at 100
+// draws a submission a frame is 36-65 submissions, and the wait at a frame's start is for the
+// last one of the frame three back: 512 keep about eight such frames.
 class Watch {
  public:
+  static constexpr uint32_t kRecords = 512;
+
   struct Record {
     uint64_t submission = 0;
     uint32_t draws = 0;
@@ -246,7 +280,7 @@ class Watch {
   void SetSlowWaitMs(int64_t ms) { slow_wait_ms_ = ms; }
 
  private:
-  std::array<Record, 64> records_{};
+  std::array<Record, kRecords> records_{};
   int64_t slow_wait_ms_ = kSlowWaitMs;
   uint32_t slow_waits_ = 0;
   uint32_t logged_ = 0;

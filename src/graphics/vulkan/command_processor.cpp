@@ -47,6 +47,7 @@
 #include "fh1_pipeline_lookahead.h"
 #include "fh1_scene_surface.h"
 #include "fh1_submission_watch.h"
+#include "../fh1_wine.h"
 #include "fh1_device_lost_trail.h"
 #include "../fh1_device_lost_report.h"
 #include <rex/ui/vulkan/fh1_breadcrumbs.h>
@@ -1760,8 +1761,10 @@ bool VulkanCommandProcessor::SetupContext() {
   {
     fh1_submission_watch::Gpu gpu;
     gpu.windows = REX_PLATFORM_WIN32 != 0;
+    gpu.wine = Fh1RunningUnderWine();
     gpu.integrated = fh1_device_memory::Get().integrated_type();
     gpu.small_carve_out = fh1_device_memory::Get().integrated();
+    gpu.test_cap = fh1_device_memory::Get().integrated_by_test_cap();
     fh1_submission_gpu =
         fh1_submission_watch::ApplyTestIntegrated(gpu, std::getenv("FORZA_TEST_INTEGRATED_GPU"));
     REXGPU_INFO("{}", fh1_submission_watch::DescribeLimit("Vulkan", "vulkan_submission_draw_limit",
@@ -11271,12 +11274,16 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
                       : std::string());
             }
             // FH1 (#640): vulkan_transfer_stencil_bit_mask.
-            uint64_t stencil_masked, stencil_transfers;
-            rt_cache->Fh1TakeStencilMaskStats(stencil_masked, stencil_transfers);
+            uint64_t stencil_masked, stencil_transfers, stencil_busy, stencil_full;
+            rt_cache->Fh1TakeStencilMaskStats(stencil_masked, stencil_transfers, stencil_busy,
+                                              stencil_full);
             if (stencil_transfers) {
-              REXGPU_INFO("Depth transfers without stencil export: {}, {} with the stencil bit "
-                          "draws conditional on the bits set in the source",
-                          stencil_transfers, stencil_masked);
+              REXGPU_INFO(
+                  "Depth transfers without stencil export: {}, {} with the stencil bit "
+                  "draws conditional on the bits set in the source; {} drew every bit "
+                  "because their submission's mask region was still in use, {} because "
+                  "it was full",
+                  stencil_transfers, stencil_masked, stencil_busy, stencil_full);
             }
           }
         },

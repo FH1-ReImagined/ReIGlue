@@ -170,6 +170,27 @@ void TestFaultQueryDecision() {
   assert(!t::DeviceFaultQuerySkipReason(false, true, true));
 }
 
+void TestHungRangeKept() {
+  // FH1 (1560): at 100 draws a submission the recorder goes on for about two frames (here 130
+  // submissions) after the hung one; the report still has its draw index and its range.
+  static t::Trail trail;
+  uint32_t finished = 0;
+  for (uint32_t i = 1; i <= 100; ++i) {
+    const uint32_t seq = trail.Record(t::Kind::kDraw, 23962, 12201, 9, 1, 2, Strip());
+    if (i == 58)
+      finished = seq;
+  }
+  for (uint64_t s = 23963; s < 23963 + 130; ++s) {
+    for (uint32_t i = 0; i < 100; ++i)
+      trail.Record(t::Kind::kDraw, s, 12202 + (s - 23963) / 50, 9, 1, 2, Strip());
+  }
+  static_assert(t::Trail::kRanges >= 512, "the ranges must outlast two frames at 100");
+  const std::string r = t::Describe(trail, "VK_AMD_buffer_marker", 0, finished);
+  std::printf("%s\n", r.c_str());
+  assert(Has(r, "unfinished: #59 (draw 59 of 100 in submission 23962"));
+  assert(Has(r, "submission 23962 holds #1-#100"));
+}
+
 void TestWrap() {
   // The ring wraps: the unfinished entry sits in the last slot, the next ones in the first.
   static t::Trail trail;
@@ -246,6 +267,7 @@ int main() {
   TestFacts();
   TestFollowing();
   TestWrap();
+  TestHungRangeKept();
   TestFault();
   TestFaultQueryDecision();
   std::printf("device lost trail: OK\n");

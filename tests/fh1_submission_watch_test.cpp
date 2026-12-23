@@ -32,6 +32,15 @@ w::Gpu MakeGpu(bool windows, bool integrated, bool small_carve_out) {
   return gpu;
 }
 
+// ReIGlue main's rule before 1560 (0230's DrawLimit, both renderers: Vulkan passed
+// fh1_device_memory's integrated(), Direct3D 12 UMA), copied here so that the "unchanged off
+// Windows" checks do not compare the header with itself.
+uint32_t MainDrawLimit(int32_t setting, bool integrated) {
+  if (setting >= 0)
+    return uint32_t(setting);
+  return integrated ? 1000u : 0u;
+}
+
 bool Has(const std::string& text, const char* part) {
   return text.find(part) != std::string::npos;
 }
@@ -54,8 +63,9 @@ int main() {
     const w::Limit discrete = w::ChooseLimit(-1, MakeGpu(true, false, false));
     CHECK(discrete.draws == 0 && discrete.why == w::Why::kNone);
   }
-  // Linux: as before 1560. An integrated GPU with a small carve-out 1000, one with a big carve-out
-  // none, a discrete GPU none; and for every combination the same as #268's two-argument rule.
+  // Linux and the Windows build under Wine or Proton: as before 1560. An integrated GPU with a
+  // small carve-out 1000, one with a big carve-out none, a discrete GPU none; and for every
+  // setting and combination (test cap, software adapter included) the same as main's rule.
   {
     const w::Limit small = w::ChooseLimit(-1, MakeGpu(false, true, true));
     CHECK(small.draws == 1000 && small.why == w::Why::kSmallCarveOut);
@@ -63,13 +73,28 @@ int main() {
     CHECK(big.draws == 0 && big.why == w::Why::kNone);
     CHECK(w::ChooseLimit(-1, MakeGpu(false, false, false)).draws == 0);
     for (int32_t setting : {-1, 0, 1, 100, 250, 1000, 5000}) {
-      for (int integrated = 0; integrated < 2; ++integrated) {
-        for (int carve = 0; carve < 2; ++carve) {
-          CHECK(w::ChooseLimit(setting, MakeGpu(false, integrated, carve)).draws ==
-                w::DrawLimit(setting, carve));
+      for (int bits = 0; bits < 32; ++bits) {
+        w::Gpu gpu = MakeGpu(bits & 1, bits & 2, bits & 4);
+        gpu.test_cap = bits & 8;
+        gpu.software = bits & 16;
+        // Linux (windows false), and any Windows build under Wine.
+        for (int wine = 0; wine < 2; ++wine) {
+          gpu.wine = wine;
+          if (gpu.windows && !gpu.wine)
+            continue;
+          CHECK(w::ChooseLimit(setting, gpu).draws == MainDrawLimit(setting, gpu.small_carve_out));
         }
       }
+      CHECK(w::DrawLimit(setting, true) == MainDrawLimit(setting, true));
+      CHECK(w::DrawLimit(setting, false) == MainDrawLimit(setting, false));
     }
+    // Under Wine an integrated GPU with a small carve-out (a Steam Deck running the Windows
+    // build) keeps 1000, not Windows' 100.
+    w::Gpu deck = MakeGpu(true, true, true);
+    deck.wine = true;
+    CHECK(w::ChooseLimit(-1, deck).draws == 1000 &&
+          w::ChooseLimit(-1, deck).why == w::Why::kSmallCarveOut);
+    CHECK(!w::WindowsRule(deck) && w::WindowsRule(MakeGpu(true, false, false)));
   }
   // #268's two-argument rule, unchanged.
   CHECK(w::DrawLimit(-1, true) == 1000);
@@ -100,6 +125,10 @@ int main() {
     const w::Gpu one = w::ApplyTestIntegrated(discrete_linux, "1");
     CHECK(one.test && !one.windows && w::ChooseLimit(-1, one).draws == 1000);
     const w::Gpu as_windows = w::ApplyTestIntegrated(discrete_linux, "windows");
+    w::Gpu under_wine = MakeGpu(true, false, false);
+    under_wine.wine = true;
+    CHECK(w::ChooseLimit(-1, w::ApplyTestIntegrated(under_wine, "windows")).draws == 100);
+    CHECK(w::ChooseLimit(-1, w::ApplyTestIntegrated(under_wine, "1")).draws == 1000);
     CHECK(as_windows.test && as_windows.windows && w::ChooseLimit(-1, as_windows).draws == 100);
     CHECK(w::ChooseLimit(-1, w::ApplyTestIntegrated(MakeGpu(true, false, false), "1")).draws ==
           100);
@@ -132,6 +161,31 @@ int main() {
     const std::string none =
         w::DescribeLimit("Vulkan", "vulkan_submission_draw_limit", 0, MakeGpu(true, true, true));
     CHECK(Has(none, "no draw limit (vulkan_submission_draw_limit = 0)"));
+    // What counts as integrated without being one, and Wine, are named.
+    w::Gpu cap = MakeGpu(true, false, true);
+    cap.test_cap = true;
+    const std::string capped = w::DescribeLimit("Vulkan", "vulkan_submission_draw_limit", -1, cap);
+    CHECK(Has(capped, "at most 100 draws each") && Has(capped, "test budget cap") &&
+          !Has(capped, "an integrated GPU on Windows"));
+    cap.windows = false;
+    CHECK(Has(w::DescribeLimit("Vulkan", "vulkan_submission_draw_limit", -1, cap),
+              "at most 1000 draws each (automatic: the test budget cap"));
+    w::Gpu warp = MakeGpu(true, true, true);
+    warp.software = true;
+    const std::string soft =
+        w::DescribeLimit("Direct3D 12", "d3d12_submission_draw_limit", -1, warp);
+    CHECK(Has(soft, "at most 100 draws each") && Has(soft, "a software adapter on Windows") &&
+          !Has(soft, "an integrated GPU on Windows"));
+    w::Gpu proton = MakeGpu(true, true, true);
+    proton.wine = true;
+    const std::string wine = w::DescribeLimit("Vulkan", "vulkan_submission_draw_limit", -1, proton);
+    CHECK(Has(wine, "at most 1000 draws each") && Has(wine, "small carve-out") &&
+          Has(wine, "under Wine or Proton") && !Has(wine, "on Windows"));
+    proton.small_carve_out = false;
+    const std::string wine_big =
+        w::DescribeLimit("Vulkan", "vulkan_submission_draw_limit", -1, proton);
+    CHECK(Has(wine_big, "no draw limit") && Has(wine_big, "under Wine or Proton"));
+    CHECK(!Has(w::DescribeLimit("Vulkan", "vulkan_submission_draw_limit", 250, proton), "Wine"));
     const std::string test =
         w::DescribeLimit("Vulkan", "vulkan_submission_draw_limit", -1,
                          w::ApplyTestIntegrated(MakeGpu(false, false, false), "windows"));
@@ -185,6 +239,19 @@ int main() {
     CHECK(count.over() == 2 && count.largest_over() == 140);
     line = w::SplitLine("Direct3D 12", 101, 100, count);
     CHECK(Has(line, "2 held more than the limit") && Has(line, "the largest 140 draws"));
+  }
+
+  // The records outlast three frames at 100 (36-65 submissions a frame): 512 of them.
+  {
+    static w::Watch watch;
+    CHECK(w::Watch::kRecords == 512);
+    for (uint64_t s = 1; s <= 600; ++s)
+      watch.Submitted(s, uint32_t(s * 10), int64_t(s));
+    CHECK(watch.Find(600) && watch.Find(600)->draws == 6000);
+    CHECK(watch.Find(89) && watch.Find(89)->draws == 890);
+    CHECK(!watch.Find(88));  // overwritten by 600
+    // The frame-open wait awaits frame N-3's last submission: three frames of 65 back is there.
+    CHECK(watch.Find(600 - 3 * 65));
   }
 
   std::puts("submission watch (1560): ok");
