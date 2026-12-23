@@ -10,6 +10,7 @@
  */
 
 #include "../fh1_frame_cost.h"
+#include "../fh1_shadow_ceiling.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -1369,6 +1370,28 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
       fh1_fractional_readback_ = {};
       return fh1_scene_surface_->Resolve(resolve_info, shared_memory, texture_cache,
                                          written_address_out, written_length_out);
+    }
+  }
+
+  // FH1 (1550, test only, FORZA_TEST_SHADOW_CEILING): a sun shadow map's resolve does nothing,
+  // no dump, no copy, no invalidation (fh1_shadow_ceiling.h). Null unless the switch is on.
+  if (fh1_shadow_ceiling::Ceiling* const ceiling = fh1_shadow_ceiling::active) [[unlikely]] {
+    fh1_shadow_ceiling::ResolveFacts facts;
+    facts.copies_depth = resolve_info.IsCopyingDepth();
+    facts.clears = resolve_info.rb_copy_control.depth_clear_enable ||
+                   resolve_info.rb_copy_control.color_clear_enable;
+    facts.depth_format = uint32_t(resolve_info.depth_edram_info.format);
+    facts.msaa_samples = uint32_t(resolve_info.depth_edram_info.msaa_samples);
+    // The registers as the guest set them (ResolveInfo's format is already k_24_8 for depth).
+    facts.dest_format = uint32_t(register_file().Get<reg::RB_COPY_DEST_INFO>().copy_dest_format);
+    const auto dest_pitch = register_file().Get<reg::RB_COPY_DEST_PITCH>();
+    facts.dest_pitch = dest_pitch.copy_dest_pitch;
+    facts.dest_height = dest_pitch.copy_dest_height;
+    facts.dest_base = register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
+    facts.copy_length = resolve_info.copy_dest_extent_length;
+    facts.scaled = draw_resolution_scaled;
+    if (ceiling->Resolve(facts)) {
+      return true;
     }
   }
 

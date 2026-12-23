@@ -54,6 +54,7 @@
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
 #include "../fh1_pass_ledger.h"
+#include "../fh1_shadow_ceiling.h"
 #include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
 #if REX_PLATFORM_MAC
@@ -8768,6 +8769,9 @@ struct VulkanCommandProcessor::Fh1TestAids {
   int64_t warned_ms = 0;
   uint64_t warned_draws = 0;
   uint64_t warned_resolves = 0;
+  // 1550: FORZA_TEST_SHADOW_CEILING (fh1_shadow_ceiling.h), and when its minute line was written.
+  std::unique_ptr<fh1_shadow_ceiling::Ceiling> ceiling;
+  int64_t ceiling_line_ms = 0;
 };
 
 void VulkanCommandProcessor::Fh1TestAidsSetup() {
@@ -8785,10 +8789,31 @@ void VulkanCommandProcessor::Fh1TestAidsSetup() {
         "FORZA_TEST_DUMP_RESOLVE={}: not a guest address (hex, e.g. 1DAC5000); it stays off",
         dump_value);
   }
-  if (!live && !dump) return;
+  // 1550: FORZA_TEST_SHADOW_CEILING=1, the sun shadow maps' resolves and reloads switched off.
+  const char* ceiling_value = std::getenv("FORZA_TEST_SHADOW_CEILING");
+  const bool ceiling = ta::ParseOn(ceiling_value);
+  if (ceiling_value && *ceiling_value && !ceiling && std::strcmp(ceiling_value, "0") != 0) {
+    REXGPU_WARN("FORZA_TEST_SHADOW_CEILING={}: only 1 turns it on; it stays off", ceiling_value);
+  }
+  if (!live && !dump && !ceiling) return;
   auto* aids = new Fh1TestAids;
   aids->photo_live = live;
   aids->warned_ms = Fh1NowMs();
+  if (ceiling) {
+    aids->ceiling = std::make_unique<fh1_shadow_ceiling::Ceiling>();
+    aids->ceiling_line_ms = aids->warned_ms;
+    fh1_shadow_ceiling::active = aids->ceiling.get();
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_CEILING=1: TEST SWITCH ON, never for play, the picture is wrong by "
+        "design: the sun shadow maps' resolves (1x D24S8 depth, no clear, 1024x1024 at {:08X}, "
+        "{:08X}, {:08X} and {:08X}) do nothing after each map's first {} (let through), and their "
+        "k_24_8 textures are then not loaded again, so the shadows stay as drawn in the first "
+        "frames. For timing only; a line at the first skipped resolve, a count once a minute and "
+        "at shutdown",
+        fh1_shadow_ceiling::kMapBases[0], fh1_shadow_ceiling::kMapBases[1],
+        fh1_shadow_ceiling::kMapBases[2], fh1_shadow_ceiling::kMapBases[3],
+        fh1_shadow_ceiling::kStockResolves);
+  }
   if (dump) {
     aids->dump = std::make_unique<ta::ResolveDump>(address);
     const char* dir = std::getenv("FORZA_FRAMEDUMP_DIR");
@@ -8817,6 +8842,10 @@ void VulkanCommandProcessor::Fh1TestAidsSetup() {
 void VulkanCommandProcessor::Fh1TestAidsShutdown() {
   if (!fh1_test_aids_) return;
   Fh1TestAids& a = *fh1_test_aids_;
+  if (a.ceiling) {
+    fh1_shadow_ceiling::active = nullptr;
+    REXGPU_WARN("{}", a.ceiling->LastLine(double(Fh1NowMs() - a.ceiling_line_ms) * 1e-3));
+  }
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -8996,8 +9025,19 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
     a.copies.clear();
     a.resolves = 0;
   }
-  // A warning every 10 s while a switch is set.
   const int64_t now = Fh1NowMs();
+  // 1550: FORZA_TEST_SHADOW_CEILING's first skipped resolve, and what it skipped once a minute.
+  if (a.ceiling && a.ceiling->TakeFirstSkip()) {
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_CEILING=1: first shadow map resolve skipped in frame {} ({} resolves "
+        "let through before it)",
+        frame_current_, a.ceiling->let_through_total());
+  }
+  if (a.ceiling && now - a.ceiling_line_ms >= 60000) {
+    REXGPU_WARN("{}", a.ceiling->MinuteLine(double(now - a.ceiling_line_ms) * 1e-3));
+    a.ceiling_line_ms = now;
+  }
+  // A warning every 10 s while a switch is set.
   if (now - a.warned_ms < 10000) return;
   if (a.photo_live) {
     REXGPU_WARN(
