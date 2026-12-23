@@ -14,6 +14,7 @@
 #include "fh1_readback_lifetime.h"
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
+#include "../fh1_test_a2m.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -1921,11 +1922,36 @@ bool D3D12CommandProcessor::SetupContext() {
   // Just not to expose uninitialized memory.
   std::memset(&system_constants_, 0, sizeof(system_constants_));
 
+  // 1570 (test only): FORZA_TEST_A2M=log|off|nodither (fh1_test_a2m.h), read once.
+  {
+    const char* a2m_value = std::getenv("FORZA_TEST_A2M");
+    fh1_test_a2m::Mode a2m_mode = fh1_test_a2m::Mode::kLog;
+    switch (fh1_test_a2m::Parse(a2m_value, &a2m_mode)) {
+      case fh1_test_a2m::Parsed::kSet:
+        if (!fh1_test_a2m::active) {
+          fh1_test_a2m::active = new fh1_test_a2m::Watch(a2m_mode, fh1_test_a2m::NowMs());
+          REXGPU_WARN("{}", fh1_test_a2m::Watch::StartLine(a2m_mode));
+        }
+        break;
+      case fh1_test_a2m::Parsed::kJunk:
+        REXGPU_WARN("FORZA_TEST_A2M={}: only log, off or nodither turn it on; it stays off",
+                    a2m_value);
+        break;
+      default:
+        break;
+    }
+  }
+
   return true;
 }
 
 void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  // 1570: FORZA_TEST_A2M's state, if it was set.
+  if (fh1_test_a2m::active) {
+    delete fh1_test_a2m::active;
+    fh1_test_a2m::active = nullptr;
+  }
   // FH1 (#1085): the GPU is done with the profile's queries.
   deferred_command_list_.SetFh1GpuProfile(nullptr);
   fh1_d3d12_gpu_profile.Shutdown();
@@ -2209,6 +2235,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   SCOPE_profile_cpu_f("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
+
+  // 1570: FORZA_TEST_A2M's count line every 10 s while it is set.
+  if (fh1_test_a2m::Watch* const a2m = fh1_test_a2m::active) [[unlikely]] {
+    std::vector<std::string> a2m_lines;
+    if (a2m->TakeLines(fh1_test_a2m::NowMs(), &a2m_lines)) {
+      for (const std::string& a2m_line : a2m_lines) {
+        REXGPU_WARN("{}", a2m_line);
+      }
+    }
+  }
 
   if (!graphics_system_)
     return;
@@ -4469,6 +4505,38 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
   system_constants_.alpha_test_reference = rb_alpha_ref;
   uint32_t alpha_to_mask =
       rb_colorcontrol.alpha_to_mask_enable ? (rb_colorcontrol.value >> 24) | (1 << 8) : 0;
+  // 1570 (test only): FORZA_TEST_A2M logs the draws with alpha to mask and may change the value.
+  if (fh1_test_a2m::Watch* const a2m = fh1_test_a2m::active) [[unlikely]] {
+    if (alpha_to_mask) {
+      fh1_test_a2m::DrawFacts a2m_facts;
+      const Shader* const a2m_ps = active_pixel_shader();
+      a2m_facts.pixel_shader = a2m_ps ? a2m_ps->ucode_data_hash() : 0;
+      a2m_facts.vertex_shader =
+          active_vertex_shader() ? active_vertex_shader()->ucode_data_hash() : 0;
+      a2m_facts.writes_color0 =
+          a2m_ps && a2m_ps->is_ucode_analyzed() ? int(a2m_ps->writes_color_target(0)) : -1;
+      a2m_facts.colorcontrol = rb_colorcontrol.value;
+      a2m_facts.color_mask = regs[XE_GPU_REG_RB_COLOR_MASK];
+      a2m_facts.depthcontrol = regs[XE_GPU_REG_RB_DEPTHCONTROL];
+      // The draw's own choice of the host pixel shader, made again with the same calls (IssueDraw):
+      // only with rasterization, in the colour+depth EDRAM mode, when the shader is needed.
+      const xenos::EdramMode a2m_edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+      a2m_facts.edram_mode = uint32_t(a2m_edram_mode);
+      a2m_facts.host_pixel_shader =
+          int(a2m_ps && draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal) &&
+              a2m_edram_mode == xenos::EdramMode::kColorDepth && a2m_ps->is_ucode_analyzed() &&
+              draw_util::IsPixelShaderNeededWithRasterization(*a2m_ps, regs));
+      a2m_facts.blendcontrol0 = regs[XE_GPU_REG_RB_BLENDCONTROL0];
+      a2m_facts.alpha_ref = regs[XE_GPU_REG_RB_ALPHA_REF];
+      a2m_facts.surface_info = rb_surface_info.value;
+      a2m_facts.color_info = regs[XE_GPU_REG_RB_COLOR_INFO];
+      std::string a2m_line;
+      alpha_to_mask = a2m->Draw(a2m_facts, alpha_to_mask, frame_current_, &a2m_line);
+      if (!a2m_line.empty()) {
+        REXGPU_WARN("{}", a2m_line);
+      }
+    }
+  }
   dirty |= system_constants_.alpha_to_mask != alpha_to_mask;
   system_constants_.alpha_to_mask = alpha_to_mask;
 
