@@ -25,8 +25,10 @@
 //
 // How many submissions are in flight: a frame has one submission per guest command buffer the
 // game kicks off (d3d12_submit_on_primary_buffer_end, on by default, ends one at each
-// OnPrimaryBufferEnd unless pipelines are still being created), one more every 1,000 draws on an
-// integrated GPU (d3d12_submission_draw_limit), one at each wait for the GPU (resolve and
+// OnPrimaryBufferEnd unless pipelines are still being created), one more every 100 draws on an
+// integrated GPU on Windows (d3d12_submission_draw_limit, 1560: a frame of 2,000 draws is then 20
+// submissions, more than the slots hold for three frames, so a profile there that must measure
+// every submission sets the limit to 0 or 1000), one at each wait for the GPU (resolve and
 // memexport readbacks, occlusion query results), and the swap's. Opening frame N waits for frame
 // N - 3 to complete (kQueueFrames), so at most three frames' submissions are in flight, and a
 // wait for the GPU frees every slot up to the submission it waited for. 32 slots hold three
