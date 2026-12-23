@@ -4,6 +4,7 @@
 //   disassembler) and on variants that must be refused;
 // - DrawExtentEstimator::Fh1VertexPositions, the CPU's run of that shader: auto and 32-bit DMA
 //   indices, a reset index, a killed vertex;
+// - FieldsFromRegisters (the polymode bits, the depth format and the rest) and ReachOffsets;
 // - RenderTargetCache: Fh1OwnsAnyOf and its wrap past tile 2048, Update's choice of the 1x key for
 // a
 //   requested clear view (taken over a 1x owner; not over a 4x owner, not without a 1x owner, not
@@ -77,8 +78,9 @@ struct VFetch {
   uint32_t format = uint32_t(xenos::VertexFormat::k_32_32_32_FLOAT);
   int32_t exp_adjust = 0;
   bool predicated = false;
+  uint32_t opcode = 0;  // 0 vfetch, 1 tfetch
   void Encode(uint32_t* out) const {
-    out[0] = 0 /* vfetch */ | (src << 5) | (dst << 12) | (1u << 19) | ((fetch_constant / 3) << 20) |
+    out[0] = opcode | (src << 5) | (dst << 12) | (1u << 19) | ((fetch_constant / 3) << 20) |
              ((fetch_constant % 3) << 25);
     // Signed, NumFormat=integer, as FH1's clear shader's fetch (meaningless for 32-bit floats).
     out[1] = dst_swizzle | (1u << 12) | (1u << 13) | (format << 16) |
@@ -88,7 +90,8 @@ struct VFetch {
 };
 
 constexpr uint32_t kPositionExport = 62, kPointSizeKillExport = 63;
-constexpr uint32_t kMax = 2, kAdd = 0, kRetainPrev = 50;
+constexpr uint32_t kMax = 2, kAdd = 0, kRetainPrev = 50, kScalarAdds = 0;
+constexpr uint32_t kRelative = 0x40;  // an ALU temporary source's aL-relative flag
 
 struct Alu {
   uint32_t vector_opcode = kMax;
@@ -99,10 +102,10 @@ struct Alu {
   bool src1_negate = false;
   bool clamp = false;
   bool predicated = false;
-  uint32_t scalar_opcode = kRetainPrev, scalar_write_mask = 0;
+  uint32_t scalar_opcode = kRetainPrev, scalar_write_mask = 0, scalar_dest = 0;
   void Encode(uint32_t* out) const {
-    out[0] = dest | (uint32_t(export_data) << 15) | (write_mask << 16) | (scalar_write_mask << 20) |
-             (uint32_t(clamp) << 24) | (scalar_opcode << 26);
+    out[0] = dest | (scalar_dest << 8) | (uint32_t(export_data) << 15) | (write_mask << 16) |
+             (scalar_write_mask << 20) | (uint32_t(clamp) << 24) | (scalar_opcode << 26);
     out[1] = (uint32_t(src1_negate) << 26) | (uint32_t(predicated) << 28);
     out[2] =
         (src2 << 8) | (src1 << 16) | (vector_opcode << 24) | (1u << 29) | (1u << 30) | (1u << 31);
@@ -201,10 +204,79 @@ void PassThrough() {
     Variant v{"conditional exec", VFetch(), {Alu()}, 3 /* cexec */};
     refused.push_back(v);
   }
+  // The review's cases: a co-issued scalar write lands after the vector one (vfetch r1.xyz1;
+  // max r2, r1, r1 with adds r2.z in the same instruction; max oPos, r2, r2).
+  {
+    Variant v{"co-issued scalar write over the moved register", VFetch(), {Alu(), Alu()}};
+    v.alus[0].export_data = false;
+    v.alus[0].dest = 2;
+    v.alus[0].scalar_opcode = kScalarAdds;
+    v.alus[0].scalar_dest = 2;
+    v.alus[0].scalar_write_mask = 0b0100;
+    v.alus[1].src1 = v.alus[1].src2 = 2;
+    refused.push_back(v);
+  }
+  {
+    Variant v{"position xyz only (oPos.xyz_)", VFetch(), {Alu()}};
+    v.alus[0].write_mask = 0b0111;
+    refused.push_back(v);
+  }
+  {
+    Variant v{"scalar op writing the position", VFetch(), {Alu()}};
+    v.alus[0].write_mask = 0b0111;
+    v.alus[0].scalar_opcode = kScalarAdds;
+    v.alus[0].scalar_write_mask = 0b1000;
+    refused.push_back(v);
+  }
+  {
+    Variant v{"fetch indexed by another register", VFetch(), {Alu()}};
+    v.fetch.src = 2;
+    refused.push_back(v);
+  }
+  {
+    Variant v{"predicated vertex fetch", VFetch(), {Alu()}};
+    v.fetch.predicated = true;
+    refused.push_back(v);
+  }
+  {
+    Variant v{"texture fetch", VFetch(), {Alu()}};
+    v.fetch.opcode = 1;
+    refused.push_back(v);
+  }
+  {
+    Variant v{"loop", VFetch(), {Alu()}, 7 /* loop_start */};
+    refused.push_back(v);
+  }
+  {
+    Variant v{"jump", VFetch(), {Alu()}, 11 /* cjmp */};
+    refused.push_back(v);
+  }
+  {
+    Variant v{"call", VFetch(), {Alu()}, 9 /* ccall */};
+    refused.push_back(v);
+  }
+  {
+    Variant v{"relative source", VFetch(), {Alu()}};
+    v.alus[0].src1 = v.alus[0].src2 = 1 | kRelative;
+    refused.push_back(v);
+  }
   for (const Variant& v : refused) {
     current_case = v.name;
     auto variant = MakeShader(Microcode(v.fetch, v.alus, v.first_cf), 2);
     CHECK(!cv::PositionFromFetch(*variant));
+  }
+  // A co-issued scalar write to another register leaves the moved one fetched.
+  current_case = "co-issued scalar write elsewhere";
+  {
+    std::vector<Alu> alus{Alu(), Alu()};
+    alus[0].export_data = false;
+    alus[0].dest = 2;
+    alus[0].scalar_opcode = kScalarAdds;
+    alus[0].scalar_dest = 3;
+    alus[0].scalar_write_mask = 0b0100;
+    alus[1].src1 = alus[1].src2 = 2;
+    auto shader = MakeShader(Microcode(VFetch(), alus), 7);
+    CHECK(cv::PositionFromFetch(*shader));
   }
   // A second export of the fetched register elsewhere is still a pass-through position.
   current_case = "pass-through with oPts";
@@ -456,10 +528,88 @@ void Owner() {
   CHECK(!wrap.Fh1OwnsAnyOf(Key(false, 2000), 0, 0));
 }
 
+// How the registers become the classifier's fields, and the offsets taken off the reach.
+void FieldsAndOffsets() {
+  current_case = "fields from registers";
+  RegisterFile regs;
+  std::memset(regs.values, 0, sizeof(regs.values));
+  Surface(regs, true);
+  reg::VGT_DRAW_INITIATOR draw = {};
+  draw.prim_type = xenos::PrimitiveType::kRectangleList;
+  regs.values[XE_GPU_REG_VGT_DRAW_INITIATOR] = draw.value;
+  regs.values[XE_GPU_REG_PA_CL_VTE_CNTL] = 0x300;
+  cv::Fields f = cv::FieldsFromRegisters(regs, DepthAlways(), 0, false, false, true);
+  CHECK(f.msaa == cv::kMsaa4X && f.surface_pitch == 520);
+  CHECK(f.primitive_type == cv::kPrimitiveRectangleList && f.clip_disable && f.vte == 0x300);
+  CHECK(f.z_enable && f.z_write && f.z_function == cv::kCompareAlways && !f.stencil_enable);
+  CHECK(f.depth_format == cv::kDepthFormatD24S8 && !f.non_solid_fill && !f.poly_offset);
+  CHECK(f.position_from_fetch && !f.pixel_shader && !f.memexport && !f.color_mask);
+  CHECK(cv::CheckFields(f) == cv::Verdict::kOnOwner);
+  CHECK(!cv::FieldsFromRegisters(regs, DepthAlways(), 0, false, false, false).position_from_fetch);
+  CHECK(cv::FieldsFromRegisters(regs, DepthAlways(), 0xF, true, true, true).color_mask == 0xF);
+
+  current_case = "fields: depth format";
+  reg::RB_DEPTH_INFO depth = {};
+  depth.depth_base = 720;
+  depth.depth_format = xenos::DepthRenderTargetFormat::kD24FS8;
+  regs.values[XE_GPU_REG_RB_DEPTH_INFO] = depth.value;
+  f = cv::FieldsFromRegisters(regs, DepthAlways(), 0, false, false, true);
+  CHECK(f.depth_format == uint32_t(xenos::DepthRenderTargetFormat::kD24FS8));
+  CHECK(cv::CheckFields(f) == cv::Verdict::kState);
+  Surface(regs, true);
+
+  current_case = "fields: polygon mode";
+  auto fill = [&](xenos::PolygonModeEnable mode, xenos::PolygonType front, xenos::PolygonType back,
+                  bool offset) {
+    reg::PA_SU_SC_MODE_CNTL m = {};
+    m.poly_mode = mode;
+    m.polymode_front_ptype = front;
+    m.polymode_back_ptype = back;
+    m.poly_offset_front_enable = offset;
+    regs.values[XE_GPU_REG_PA_SU_SC_MODE_CNTL] = m.value;
+    return cv::FieldsFromRegisters(regs, DepthAlways(), 0, false, false, true);
+  };
+  using PM = xenos::PolygonModeEnable;
+  using PT = xenos::PolygonType;
+  CHECK(fill(PM::kDualMode, PT::kLines, PT::kTriangles, false).non_solid_fill);
+  CHECK(fill(PM::kDualMode, PT::kTriangles, PT::kPoints, false).non_solid_fill);
+  CHECK(!fill(PM::kDualMode, PT::kTriangles, PT::kTriangles, false).non_solid_fill);
+  CHECK(!fill(PM::kDisabled, PT::kPoints, PT::kPoints, false).non_solid_fill);
+  CHECK(fill(PM::kDisabled, PT::kTriangles, PT::kTriangles, true).poly_offset);
+  CHECK(cv::CheckFields(fill(PM::kDualMode, PT::kLines, PT::kLines, false)) == cv::Verdict::kState);
+
+  current_case = "offsets off the reach";
+  regs.values[XE_GPU_REG_PA_SU_SC_MODE_CNTL] = 0;
+  float x = 9, y = 9;
+  reg::PA_SU_VTX_CNTL vtx = {};
+  vtx.pix_center = xenos::PixelCenter::kOGLHalf;
+  regs.values[XE_GPU_REG_PA_SU_VTX_CNTL] = vtx.value;
+  cv::ReachOffsets(regs, true, x, y);
+  CHECK(x == 0.0f && y == 0.0f);  // OpenGL pixel centres: no half-pixel offset
+  vtx.pix_center = xenos::PixelCenter::kD3DZero;
+  regs.values[XE_GPU_REG_PA_SU_VTX_CNTL] = vtx.value;
+  cv::ReachOffsets(regs, true, x, y);
+  CHECK(x == 0.5f && y == 0.5f);
+  cv::ReachOffsets(regs, false, x, y);
+  CHECK(x == 0.0f && y == 0.0f);
+  reg::PA_SC_WINDOW_OFFSET window = {};
+  window.window_x_offset = 3;
+  window.window_y_offset = -2;
+  regs.values[XE_GPU_REG_PA_SC_WINDOW_OFFSET] = window.value;
+  cv::ReachOffsets(regs, true, x, y);
+  CHECK(x == 0.5f && y == 0.5f);  // the window offset only with vtx_window_offset_enable
+  reg::PA_SU_SC_MODE_CNTL m = {};
+  m.vtx_window_offset_enable = 1;
+  regs.values[XE_GPU_REG_PA_SU_SC_MODE_CNTL] = m.value;
+  cv::ReachOffsets(regs, true, x, y);
+  CHECK(x == 3.5f && y == -1.5f);
+}
+
 }  // namespace
 
 int main() {
   PassThrough();
+  FieldsAndOffsets();
   VertexPositions();
   Owner();
   if (failures) {

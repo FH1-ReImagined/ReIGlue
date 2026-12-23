@@ -7214,6 +7214,8 @@ static_assert(fh1_clear_view::kMsaa1X == uint32_t(xenos::MsaaSamples::k1X));
 static_assert(fh1_clear_view::kPrimitiveRectangleList ==
               uint32_t(xenos::PrimitiveType::kRectangleList));
 static_assert(fh1_clear_view::kCompareAlways == uint32_t(xenos::CompareFunction::kAlways));
+static_assert(fh1_clear_view::kDepthFormatD24S8 ==
+              uint32_t(xenos::DepthRenderTargetFormat::kD24S8));
 
 // FH1 (1510): the host states the clear view's redirect is checked for. Everything else (VR
 // stereo or its layers, a render scale or the fractional raster, the scene/HUD split's caches, the
@@ -7248,26 +7250,14 @@ fh1_clear_view::Verdict VulkanCommandProcessor::Fh1ClearViewVerdict(
       normalized_depth_control.zfunc != xenos::CompareFunction::kAlways) {
     return Verdict::kNotView;
   }
-  fh1_clear_view::Fields f;
-  f.msaa = uint32_t(surface.msaa_samples);
-  f.surface_pitch = surface.surface_pitch;
-  f.primitive_type = uint32_t(regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type);
-  f.clip_disable = regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable;
-  f.vte = regs.Get<reg::PA_CL_VTE_CNTL>().value;
-  f.z_enable = normalized_depth_control.z_enable;
-  f.z_write = normalized_depth_control.z_write_enable;
-  f.z_function = uint32_t(normalized_depth_control.zfunc);
-  f.stencil_enable = normalized_depth_control.stencil_enable;
-  f.color_mask = normalized_color_mask;
-  f.pixel_shader = pixel_shader;
-  const auto mode = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
-  f.poly_offset =
-      mode.poly_offset_front_enable || mode.poly_offset_back_enable || mode.poly_offset_para_enable;
-  f.non_solid_fill = mode.poly_mode == xenos::PolygonModeEnable::kDualMode &&
-                     (mode.polymode_front_ptype != xenos::PolygonType::kTriangles ||
-                      mode.polymode_back_ptype != xenos::PolygonType::kTriangles);
-  f.memexport = vertex_shader.memexport_eM_written() != 0;
-  f.depth_format = uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_format);
+  // The registers first (the shader's walk only for a draw they take).
+  fh1_clear_view::Fields f = fh1_clear_view::FieldsFromRegisters(
+      regs, normalized_depth_control, normalized_color_mask, pixel_shader,
+      vertex_shader.memexport_eM_written() != 0, true);
+  Verdict verdict = fh1_clear_view::CheckFields(f);
+  if (verdict != Verdict::kOnOwner) {
+    return verdict;
+  }
   // The microcode walk once per vertex shader (the clear views use one or two).
   if (vertex_shader.ucode_data_hash() != fh1_clear_view_shader_hash_ ||
       !fh1_clear_view_shader_walked_) {
@@ -7276,7 +7266,7 @@ fh1_clear_view::Verdict VulkanCommandProcessor::Fh1ClearViewVerdict(
     fh1_clear_view_shader_from_fetch_ = fh1_clear_view::PositionFromFetch(vertex_shader);
   }
   f.position_from_fetch = fh1_clear_view_shader_from_fetch_;
-  Verdict verdict = fh1_clear_view::CheckFields(f);
+  verdict = fh1_clear_view::CheckFields(f);
   if (verdict != Verdict::kOnOwner) {
     return verdict;
   }
@@ -7294,16 +7284,8 @@ fh1_clear_view::Verdict VulkanCommandProcessor::Fh1ClearViewVerdict(
   }
   // The host viewport's reach in window coordinates (fh1_clear_view::Reach), less the offsets the
   // draw adds (GetHostViewportInfo).
-  float offset_x = 0.0f, offset_y = 0.0f;
-  if (mode.vtx_window_offset_enable) {
-    offset_x += float(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_x_offset);
-    offset_y += float(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset);
-  }
-  if (REXCVAR_GET(half_pixel_offset) &&
-      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero) {
-    offset_x += 0.5f;
-    offset_y += 0.5f;
-  }
+  float offset_x, offset_y;
+  fh1_clear_view::ReachOffsets(regs, REXCVAR_GET(half_pixel_offset), offset_x, offset_y);
   const auto& max_viewport = GetVulkanDevice()->properties().maxViewportDimensions;
   verdict = fh1_clear_view::CheckVertices(vertices, count,
                                           fh1_clear_view::Reach(max_viewport[0]) - offset_x,
@@ -7757,14 +7739,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   } fh1_clear_view_scope;
   fh1_clear_view::Verdict fh1_clear_view_verdict = fh1_clear_view::Verdict::kNotView;
-  if (is_rasterization_done) {
-    const bool on = REXCVAR_GET(vulkan_clear_view_on_owner);
+  // Switched off (the default), the draw is main's: nothing is read or counted.
+  if (is_rasterization_done && REXCVAR_GET(vulkan_clear_view_on_owner)) {
     fh1_clear_view_verdict =
         Fh1ClearViewVerdict(regs, *vertex_shader, pixel_shader != nullptr, normalized_color_mask,
-                            normalized_depth_control, on);
-    if (!on && fh1_clear_view_verdict != fh1_clear_view::Verdict::kNotView) {
-      fh1_clear_view_verdict = fh1_clear_view::Verdict::kOff;  // counted, drawn as before
-    } else if (fh1_clear_view_verdict == fh1_clear_view::Verdict::kOnOwner) {
+                            normalized_depth_control, true);
+    if (fh1_clear_view_verdict == fh1_clear_view::Verdict::kOnOwner) {
       fh1_clear_view_scope.cache = render_target_cache_.get();
       render_target_cache_->Fh1RequestClearViewOnOwner(true);
     }

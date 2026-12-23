@@ -32,7 +32,14 @@ bool PositionFromFetch(const Shader& vertex_shader) {
   const size_t ucode_dwords = ucode_data.size();
   // Per temporary register and component: holds a fetched 32-bit float (or a constant) now.
   bool fetched[64][4] = {};
+  // r0.x holds the vertex index when the shader starts: a full fetch must index with it untouched.
+  bool r0_written = false;
   bool position_written = false;
+  auto note_register_write = [&](uint32_t index, uint32_t mask) {
+    if (index == 0 && mask) {
+      r0_written = true;
+    }
+  };
   ucode::VertexFetchInstruction previous_vfetch_full;
   std::memset(&previous_vfetch_full, 0, sizeof(previous_vfetch_full));
   for (uint32_t cf_index = 0; size_t(cf_index >> 1) * 3 + 3 <= ucode_dwords; ++cf_index) {
@@ -70,6 +77,15 @@ bool PositionFromFetch(const Shader& vertex_shader) {
         if (vfetch.is_predicated) {
           return false;
         }
+        // The index: r0.x as the shader got it (a computed index is not a pass-through).
+        if (!vfetch.is_mini_fetch) {
+          const InstructionOperand& index = vfetch.operands[0];
+          if (index.storage_source != InstructionStorageSource::kRegister ||
+              index.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute ||
+              index.storage_index != 0 || index.components[0] != SwizzleSource::kX || r0_written) {
+            return false;
+          }
+        }
         const InstructionResult& result = vfetch.result;
         uint32_t mask = result.GetUsedWriteMask();
         if (!mask) {
@@ -88,6 +104,7 @@ bool PositionFromFetch(const Shader& vertex_shader) {
             fetched[result.storage_index][i] = exact || result.components[i] > SwizzleSource::kW;
           }
         }
+        note_register_write(result.storage_index, mask);
         continue;
       }
       const auto& op = *reinterpret_cast<const ucode::AluInstruction*>(op_dwords);
@@ -96,12 +113,19 @@ bool PositionFromFetch(const Shader& vertex_shader) {
       if (alu.is_predicated) {
         return false;
       }
-      // The scalar part: never the position; a register it writes is computed.
-      if (!alu.IsScalarOpDefaultNop()) {
-        const InstructionResult& r = alu.scalar_result;
-        if (r.storage_target == InstructionStorageTarget::kPosition) {
-          return false;
+      // The vector part first, then the scalar part, as the GPU stores them (the translators and
+      // the interpreter): a scalar write to a register the vector move filled leaves it computed.
+      // The scalar part never writes the position; a register it writes is computed.
+      const bool scalar_writes = !alu.IsScalarOpDefaultNop();
+      if (scalar_writes &&
+          alu.scalar_result.storage_target == InstructionStorageTarget::kPosition) {
+        return false;
+      }
+      auto apply_scalar = [&]() -> bool {
+        if (!scalar_writes) {
+          return true;
         }
+        const InstructionResult& r = alu.scalar_result;
         if (r.storage_target == InstructionStorageTarget::kRegister) {
           if (r.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute ||
               r.storage_index >= 64) {
@@ -112,9 +136,14 @@ bool PositionFromFetch(const Shader& vertex_shader) {
               fetched[r.storage_index][i] = false;
             }
           }
+          note_register_write(r.storage_index, r.GetUsedWriteMask());
         }
-      }
+        return true;
+      };
       if (alu.IsVectorOpDefaultNop()) {
+        if (!apply_scalar()) {
+          return false;
+        }
         continue;
       }
       const InstructionResult& r = alu.vector_and_constant_result;
@@ -147,12 +176,16 @@ bool PositionFromFetch(const Shader& vertex_shader) {
         if (r.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute || !move) {
           return false;
         }
+        // All four components in one write: the CPU's run takes w as written, never a default.
+        if (mask != 0b1111) {
+          return false;
+        }
         for (uint32_t i = 0; i < 4; ++i) {
-          if ((mask & (1u << i)) && !value_fetched[i]) {
+          if (!value_fetched[i]) {
             return false;
           }
         }
-        position_written = position_written || mask;
+        position_written = true;
       } else if (r.storage_target == InstructionStorageTarget::kRegister) {
         if (r.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute ||
             r.storage_index >= 64) {
@@ -163,6 +196,10 @@ bool PositionFromFetch(const Shader& vertex_shader) {
             fetched[r.storage_index][i] = value_fetched[i];
           }
         }
+        note_register_write(r.storage_index, mask);
+      }
+      if (!apply_scalar()) {
+        return false;
       }
     }
     if (exec.is_end) {
@@ -170,6 +207,48 @@ bool PositionFromFetch(const Shader& vertex_shader) {
     }
   }
   return false;
+}
+
+Fields FieldsFromRegisters(const RegisterFile& regs, reg::RB_DEPTHCONTROL normalized_depth_control,
+                           uint32_t normalized_color_mask, bool pixel_shader, bool memexport,
+                           bool position_from_fetch) {
+  Fields f;
+  const auto surface = regs.Get<reg::RB_SURFACE_INFO>();
+  f.msaa = uint32_t(surface.msaa_samples);
+  f.surface_pitch = surface.surface_pitch;
+  f.primitive_type = uint32_t(regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type);
+  f.clip_disable = regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable;
+  f.vte = regs.Get<reg::PA_CL_VTE_CNTL>().value;
+  f.z_enable = normalized_depth_control.z_enable;
+  f.z_write = normalized_depth_control.z_write_enable;
+  f.z_function = uint32_t(normalized_depth_control.zfunc);
+  f.stencil_enable = normalized_depth_control.stencil_enable;
+  f.color_mask = normalized_color_mask;
+  f.pixel_shader = pixel_shader;
+  const auto mode = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  f.poly_offset =
+      mode.poly_offset_front_enable || mode.poly_offset_back_enable || mode.poly_offset_para_enable;
+  f.non_solid_fill = mode.poly_mode == xenos::PolygonModeEnable::kDualMode &&
+                     (mode.polymode_front_ptype != xenos::PolygonType::kTriangles ||
+                      mode.polymode_back_ptype != xenos::PolygonType::kTriangles);
+  f.memexport = memexport;
+  f.depth_format = uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_format);
+  f.position_from_fetch = position_from_fetch;
+  return f;
+}
+
+void ReachOffsets(const RegisterFile& regs, bool half_pixel_offset, float& offset_x,
+                  float& offset_y) {
+  offset_x = offset_y = 0.0f;
+  if (regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable) {
+    offset_x += float(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_x_offset);
+    offset_y += float(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset);
+  }
+  if (half_pixel_offset &&
+      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero) {
+    offset_x += 0.5f;
+    offset_y += 0.5f;
+  }
 }
 
 }  // namespace rex::graphics::fh1_clear_view

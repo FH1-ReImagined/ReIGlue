@@ -92,7 +92,6 @@ enum class Verdict : uint8_t {
   kShape,     // not axis-aligned rectangles
   kDepth,     // z not one value in 0...1, or w not 1
   kOwner,     // the 1x key owns none of the range, or the 4x key some (a real 4x surface)
-  kOff,       // vulkan_clear_view_on_owner is off (only the registers are looked at)
   kCount,
 };
 
@@ -120,8 +119,6 @@ inline const char* VerdictName(Verdict v) {
       return "depth";
     case Verdict::kOwner:
       return "owner";
-    case Verdict::kOff:
-      return "switched off";
     default:
       return "?";
   }
