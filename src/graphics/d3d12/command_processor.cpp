@@ -34,6 +34,7 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_x);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
+#include <rex/platform.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/d3d12/graphics_system.h>
@@ -98,7 +99,8 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_address_log, false, "GPU/D3D12",
 REXCVAR_DEFINE_INT32(d3d12_submission_draw_limit, -1, "GPU/D3D12",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into Windows' 2 s GPU timeout): "
-                     "-1 = 1000 on integrated (UMA) GPUs, else none; 0 = none")
+                     "-1 = automatic: 100 on integrated (UMA) GPUs, else none; 0 = none; the "
+                     "log's start says which limit is in force")
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
@@ -114,6 +116,18 @@ namespace {
 // profile and every hook below is a test of that.
 Fh1GpuProfile fh1_d3d12_gpu_profile;
 bool fh1_d3d12_gpu_profile_shaders = false;
+
+// FH1 (#725, #1131): the draws of the open submission (guest draws, copies included; the host
+// draws the deferred command list holds are counted there), the device the automatic limit goes
+// by (set at the context's setup) and the splits (fh1_submission_watch.h).
+uint32_t fh1_draws_in_submission = 0;
+vulkan::fh1_submission_watch::Gpu fh1_submission_gpu;
+vulkan::fh1_submission_watch::SplitCount fh1_split_count;
+int64_t Fh1D3D12NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 // The zone of a draw's render pass: the guest's surface (pitch, MSAA, the depth and color formats
 // the draw uses, as RenderTargetCache::Update chooses them), the same on both render target paths
@@ -1872,6 +1886,24 @@ bool D3D12CommandProcessor::SetupContext() {
 
   occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
 
+  // FH1 (#725, #1131): the automatic draw limit per submission goes by whether the device shares
+  // system memory (an integrated GPU: D3D12_FEATURE_ARCHITECTURE.UMA) and the platform; the
+  // start-up line says which limit is in force and why.
+  {
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
+    const bool uma = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,
+                                                           &architecture, sizeof(architecture))) &&
+                     architecture.UMA;
+    vulkan::fh1_submission_watch::Gpu gpu;
+    gpu.windows = REX_PLATFORM_WIN32 != 0;
+    gpu.integrated = gpu.small_carve_out = uma;
+    fh1_submission_gpu = vulkan::fh1_submission_watch::ApplyTestIntegrated(
+        gpu, std::getenv("FORZA_TEST_INTEGRATED_GPU"));
+    REXGPU_INFO("{}", vulkan::fh1_submission_watch::DescribeLimit(
+                          "Direct3D 12", "d3d12_submission_draw_limit",
+                          REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu));
+  }
+
   // FH1 (#1085): fh1_gpu_profile, when set and the direct queue has timestamps (else a warning,
   // once, and off).
   if (rex::graphics::fh1_gpu_profile::PeriodS() > 0.0 &&
@@ -2555,22 +2587,6 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
 }
 
-namespace {
-// FH1 (#725): the draws of the open submission, and how many submissions were ended early.
-uint32_t fh1_draws_in_submission = 0;
-uint64_t fh1_submission_splits = 0;
-// Whether the device shares system memory (an integrated GPU): D3D12_FEATURE_ARCHITECTURE.UMA.
-bool Fh1Uma(ID3D12Device* device) {
-  static const bool uma = [device] {
-    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
-    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture,
-                                                 sizeof(architecture))) &&
-           architecture.UMA;
-  }();
-  return uma;
-}
-}  // namespace
-
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
@@ -2583,25 +2599,26 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     ++fh1_frame_cost::Current().draws;
   }
 
-  ID3D12Device* device = GetD3D12Provider().GetDevice();
   const RegisterFile& regs = *register_file_;
 
-  // FH1 (#725): as Vulkan's vulkan_submission_draw_limit (#268), on integrated GPUs at most so many
-  // draws in one submission, so that no single ExecuteCommandLists runs past Windows' 2 s GPU
-  // timeout (an Intel UHD drew frames of up to 1.2 s and lost the device as a race started). Not
-  // inside an occlusion query, which the submission's end would cut short, nor while pipelines
-  // are still being created for it (they have to be ready when it is submitted).
-  if (submission_open_ && frame_open_ && !active_occlusion_query_.valid &&
-      CanEndSubmissionImmediately() &&
-      vulkan::fh1_submission_watch::ShouldSplit(
-          fh1_draws_in_submission,
-          vulkan::fh1_submission_watch::DrawLimit(REXCVAR_GET(d3d12_submission_draw_limit),
-                                                  Fh1Uma(device)))) {
-    if (EndSubmission(false) && (++fh1_submission_splits == 1 ||
-                                 fh1_submission_splits % 10000 == 0)) {
-      REXGPU_INFO("D3D12: ended a submission after {} draws on an integrated GPU ({} so far, "
-                  "d3d12_submission_draw_limit)",
-                  fh1_draws_in_submission, fh1_submission_splits);
+  // FH1 (#725, #1131): as Vulkan's vulkan_submission_draw_limit (#268), at most so many draws in
+  // one submission (fh1_submission_watch.h: 100 on integrated GPUs on Windows by default), so that
+  // no single ExecuteCommandLists runs past Windows' 2 s GPU timeout (an Intel UHD drew frames of
+  // up to 1.2 s and lost the device as a race started; a Vega APU hung at 1000). Held: the guest
+  // draws or the host draws the list holds (render target transfers and clears are host draws of
+  // their own), whichever is more. Put off inside an occlusion query, which the submission's end
+  // would cut short, and while pipelines are still being created (ending the submission waits for
+  // them) until it holds twice the limit.
+  if (submission_open_ && frame_open_) {
+    namespace watch = vulkan::fh1_submission_watch;
+    const uint32_t limit =
+        watch::ChooseLimit(REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu).draws;
+    const uint32_t held = std::max(fh1_draws_in_submission, deferred_command_list_.fh1_draws());
+    if (watch::ShouldSplit(held, limit) &&
+        watch::Decide(held, limit, active_occlusion_query_.valid, !CanEndSubmissionImmediately()) ==
+            watch::Split::kNow &&
+        EndSubmission(false) && fh1_split_count.Split(Fh1D3D12NowMs())) {
+      REXGPU_INFO("{}", watch::SplitLine("Direct3D 12", held, limit, fh1_split_count));
     }
   }
   ++fh1_draws_in_submission;
@@ -4014,6 +4031,11 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         command_allocator_writable_first_->command_allocator;
     command_allocator->Reset();
     command_list_->Reset(command_allocator, nullptr);
+    // FH1 (#1131): a submission that held more than the draw limit (put off, see IssueDraw).
+    fh1_split_count.Ended(std::max(fh1_draws_in_submission, deferred_command_list_.fh1_draws()),
+                          vulkan::fh1_submission_watch::ChooseLimit(
+                              REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu)
+                              .draws);
     deferred_command_list_.Execute(command_list_, command_list_1_);
     command_list_->Close();
     ID3D12CommandList* execute_command_lists[] = {command_list_};

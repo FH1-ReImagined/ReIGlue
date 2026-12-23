@@ -27,6 +27,7 @@ DeferredCommandList::DeferredCommandList(const D3D12CommandProcessor& command_pr
 
 void DeferredCommandList::Reset() {
   command_stream_.clear();
+  fh1_draws_ = 0;
 }
 
 void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,

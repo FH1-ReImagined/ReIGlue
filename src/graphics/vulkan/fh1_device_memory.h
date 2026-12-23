@@ -38,6 +38,11 @@ class State {
   // An integrated GPU with a small carve-out, or the test budget cap (whatever the setting).
   bool integrated() const { return device_ && (layout_.integrated || cap_mb_) && layout_.can_move(); }
   const placement::Layout& layout() const { return layout_; }
+  // FH1 (#1131): the device reports itself as an integrated GPU (VkPhysicalDeviceType), whatever
+  // its carve-out.
+  bool integrated_type() const {
+    return device_ && device_type_ == placement::kDeviceTypeIntegrated;
+  }
   // The share of each device-local heap's budget that `use` may fill (the settings).
   static uint32_t SharePercent(Use use);
 
@@ -93,6 +98,7 @@ class State {
 
   const ui::vulkan::VulkanDevice* device_ = nullptr;
   placement::Layout layout_;
+  uint32_t device_type_ = 0;
   uint32_t upload_types_ = 0;
   // FH1 (#858): the upload byte counts' last logged values (fh1_upload_stats.h).
   uint64_t upload_frames_ = 0;

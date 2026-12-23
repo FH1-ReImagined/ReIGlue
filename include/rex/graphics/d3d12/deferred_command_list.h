@@ -35,6 +35,9 @@ class DeferredCommandList {
                       size_t initial_size_bytes = 1_MiB);
 
   void Reset();
+  // FH1 (#1131): the host draws (DrawInstanced and DrawIndexedInstanced) recorded since Reset,
+  // render target transfers and clears included: the draws a device-removed report counts.
+  uint32_t fh1_draws() const { return fh1_draws_; }
   void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1);
 
   // FH1 (#1085): GPU time per kind of work and per pass (rex/graphics/d3d12/fh1_gpu_profile.h),
@@ -175,6 +178,7 @@ class DeferredCommandList {
                                UINT start_instance_location) {
     auto& args = *reinterpret_cast<D3DDrawIndexedInstancedArguments*>(
         WriteCommand(Command::kD3DDrawIndexedInstanced, sizeof(D3DDrawIndexedInstancedArguments)));
+    ++fh1_draws_;
     args.index_count_per_instance = index_count_per_instance;
     args.instance_count = instance_count;
     args.start_index_location = start_index_location;
@@ -186,6 +190,7 @@ class DeferredCommandList {
                         UINT start_vertex_location, UINT start_instance_location) {
     auto& args = *reinterpret_cast<D3DDrawInstancedArguments*>(
         WriteCommand(Command::kD3DDrawInstanced, sizeof(D3DDrawInstancedArguments)));
+    ++fh1_draws_;
     args.vertex_count_per_instance = vertex_count_per_instance;
     args.instance_count = instance_count;
     args.start_vertex_location = start_vertex_location;
@@ -477,6 +482,8 @@ class DeferredCommandList {
   }
 
  private:
+  uint32_t fh1_draws_ = 0;
+
   enum class Command {
     kD3DClearDepthStencilView,
     kD3DClearRenderTargetView,
