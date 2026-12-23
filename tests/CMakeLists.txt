@@ -51,7 +51,8 @@ add_test(NAME graphics.occlusion_query_ends COMMAND occlusion_query_ends_test)
 # FH1 (1390, #1093): when a Direct3D 12 readback buffer that leaves its map may be released,
 # header only.
 add_executable(d3d12_readback_lifetime_test d3d12_readback_lifetime_test.cpp)
-target_include_directories(d3d12_readback_lifetime_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/d3d12)
+target_include_directories(d3d12_readback_lifetime_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/d3d12
+                           ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME d3d12.readback_lifetime COMMAND d3d12_readback_lifetime_test)
 
 # FH1 (1350, #1131): the device-lost report's draws after the unfinished one and the driver's
