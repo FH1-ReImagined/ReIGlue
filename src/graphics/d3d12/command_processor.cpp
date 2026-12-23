@@ -5371,8 +5371,17 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
 void D3D12CommandProcessor::LogReadbackCounts(bool step) {
   // 1540 (FH1 #1229): the same route with d3d12_readback_skip_repeats off and on copies the same
   // resolves into guest memory; the GPU copies are what the switch changes.
-  if (!step && frame_current_ < readback_counts_logged_frame_ + 600) {
-    return;
+  // At 1 and each power of two always (a few lines a session); every 600 frames only while the
+  // GPU profile (fh1_gpu_profile, a diagnostics switch) is on, so a measured run can be compared
+  // off and on by its guest copies without a line every few seconds in every player's log.
+  if (!step) {
+    if (frame_current_ < readback_counts_logged_frame_ + 600) {
+      return;
+    }
+    readback_counts_logged_frame_ = frame_current_;
+    if (!(rex::graphics::fh1_gpu_profile::PeriodS() > 0.0)) {
+      return;
+    }
   }
   readback_counts_logged_frame_ = frame_current_;
   REXGPU_INFO(

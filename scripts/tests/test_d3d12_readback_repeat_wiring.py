@@ -165,7 +165,12 @@ def test_recorded_copy_fresh_read_and_guest_mark():
 
 def test_counts_line_logs_all_three_counts():
     log = squash(function_body(read(D3D12), "LogReadbackCounts"))
-    assert "if(!step&&frame_current_<readback_counts_logged_frame_+600){return;}" in log
+    # The 600-frame line only with the GPU profile on; the power-of-two steps always.
+    assert log.startswith(
+        "{if(!step){if(frame_current_<readback_counts_logged_frame_+600){return;}"
+        "readback_counts_logged_frame_=frame_current_;"
+        "if(!(rex::graphics::fh1_gpu_profile::PeriodS()>0.0)){return;}}"
+    )
     for count in ("readback_copies_to_guest_", "readback_copies_recorded_", "readback_copies_skipped_"):
         assert count in log, count
     flat = resolve_body()

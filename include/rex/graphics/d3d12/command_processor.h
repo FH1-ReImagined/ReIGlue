@@ -391,7 +391,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   };
   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
   // 1540 (FH1 #1229): the resolve readback counts' log line, when `step` (a count reached 1 or a
-  // power of two) or every 600 frames.
+  // power of two) or, with fh1_gpu_profile on, every 600 frames.
   void LogReadbackCounts(bool step);
   // 1450 (FH1 #1093): d3d12_readback_release, a test switch for what happens to a readback
   // buffer that leaves its map or its slot. kNormal: released once its last copy is done (1390).
