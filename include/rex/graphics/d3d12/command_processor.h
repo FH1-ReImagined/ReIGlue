@@ -390,6 +390,9 @@ class D3D12CommandProcessor : public CommandProcessor {
     fh1_readback_repeat::KeyState repeat;
   };
   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
+  // 1540 (FH1 #1229): the resolve readback counts' log line, when `step` (a count reached 1 or a
+  // power of two) or every 600 frames.
+  void LogReadbackCounts(bool step);
   // 1450 (FH1 #1093): d3d12_readback_release, a test switch for what happens to a readback
   // buffer that leaves its map or its slot. kNormal: released once its last copy is done (1390).
   // kKeep: never destroyed while the device lives; handed out again for the same size. kLate:
@@ -683,10 +686,13 @@ class D3D12CommandProcessor : public CommandProcessor {
   size_t readback_buffers_high_water_ = 0;
   size_t memexport_readback_buffers_high_water_ = 0;
   uint64_t readback_buffers_evicted_in_flight_ = 0;
-  // 1540 (FH1 #1229): resolve readback copies recorded and skipped (d3d12_readback_skip_repeats),
-  // for the log line.
+  // 1540 (FH1 #1229): resolve readback copies recorded on the GPU, skipped
+  // (d3d12_readback_skip_repeats) and copied into guest memory, for the log line, and the frame
+  // it was last written in.
   uint64_t readback_copies_recorded_ = 0;
   uint64_t readback_copies_skipped_ = 0;
+  uint64_t readback_copies_to_guest_ = 0;
+  uint64_t readback_counts_logged_frame_ = 0;
   // 1450 (FH1 #1093): d3d12_readback_release and its delay, read once in SetupContext.
   ReadbackReleaseMode readback_release_mode_ = ReadbackReleaseMode::kNormal;
   uint64_t readback_release_delay_ = 0;

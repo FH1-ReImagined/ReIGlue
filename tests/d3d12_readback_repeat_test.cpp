@@ -5,6 +5,11 @@
 // gets the same resolve every time, except right after a switch from "some" to "fast", where 1540
 // gives the newer one; and 1540 records no more copies, none at all in "some" after a key's
 // first.
+//
+// The model is copied by hand from that function and leaves out: buffer sizes (a key holds its
+// length, so a slot is always big enough but after a key collision), Map and creation failures,
+// the scaled path's early returns, and failed waits for the GPU. The wiring checks
+// (scripts/tests/test_d3d12_readback_repeat_wiring.py) pin the real code's order instead.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

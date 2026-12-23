@@ -3302,12 +3302,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
       fh1_readback_repeat::Decide(rb.repeat, some_mode, REXCVAR_GET(d3d12_readback_skip_repeats));
   if (repeat_step == fh1_readback_repeat::Step::kSkip) {
     fh1_readback_repeat::Apply(rb.repeat, repeat_step);
-    if (fh1_readback_lifetime::IsLogStep(++readback_copies_skipped_)) {
-      REXGPU_INFO(
-          "D3D12: readback_resolve some: {} resolve copies skipped so far (their keys are in "
-          "guest memory already), {} recorded (d3d12_readback_skip_repeats)",
-          readback_copies_skipped_, readback_copies_recorded_);
-    }
+    LogReadbackCounts(fh1_readback_lifetime::IsLogStep(++readback_copies_skipped_));
     return true;
   }
 
@@ -3523,6 +3518,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   // 1540: the slots hold this key's latest copies again.
   fh1_readback_repeat::Apply(rb.repeat, repeat_step);
   ++readback_copies_recorded_;
+  LogReadbackCounts(false);
 
   bool use_delayed_sync =
       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
@@ -3554,6 +3550,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
       std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
       // 1540: this key is in guest memory now.
       fh1_readback_repeat::CopiedToGuest(rb.repeat);
+      LogReadbackCounts(fh1_readback_lifetime::IsLogStep(++readback_copies_to_guest_));
     }
   }
 
@@ -5369,6 +5366,20 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
   }
 
   return true;
+}
+
+void D3D12CommandProcessor::LogReadbackCounts(bool step) {
+  // 1540 (FH1 #1229): the same route with d3d12_readback_skip_repeats off and on copies the same
+  // resolves into guest memory; the GPU copies are what the switch changes.
+  if (!step && frame_current_ < readback_counts_logged_frame_ + 600) {
+    return;
+  }
+  readback_counts_logged_frame_ = frame_current_;
+  REXGPU_INFO(
+      "D3D12: resolve readback at frame {}: {} copies into guest memory, {} recorded on the GPU, "
+      "{} skipped (keys already in guest memory; d3d12_readback_skip_repeats {})",
+      frame_current_, readback_copies_to_guest_, readback_copies_recorded_,
+      readback_copies_skipped_, REXCVAR_GET(d3d12_readback_skip_repeats) ? "on" : "off");
 }
 
 void D3D12CommandProcessor::EvictOldReadbackBuffers(

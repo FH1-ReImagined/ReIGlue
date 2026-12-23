@@ -83,8 +83,11 @@ def test_switch_defined_once_on_and_read_once():
         (path, len(re.findall(r"REXCVAR_GET\(d3d12_readback_skip_repeats\)", text)))
         for path, text in all_sources()
     ]
-    assert [(path, count) for path, count in reads if count] == [(D3D12, 1)]
-    assert "REXCVAR_GET(d3d12_readback_skip_repeats)" in resolve_body()
+    # Read where it decides, and named in the counts' log line.
+    assert [(path, count) for path, count in reads if count] == [(D3D12, 2)]
+    assert resolve_body().count("REXCVAR_GET(d3d12_readback_skip_repeats)") == 1
+    log = squash(function_body(read(D3D12), "LogReadbackCounts"))
+    assert log.count("REXCVAR_GET(d3d12_readback_skip_repeats)") == 1
 
 
 def test_mode_worked_out_once_before_the_readback():
@@ -117,7 +120,7 @@ def test_skip_returns_before_any_gpu_work():
     end = flat.index("returntrue;}", skip)
     block = flat[skip:end]
     assert "fh1_readback_repeat::Apply(rb.repeat,repeat_step);" in block
-    assert "++readback_copies_skipped_" in block
+    assert "LogReadbackCounts(fh1_readback_lifetime::IsLogStep(++readback_copies_skipped_));" in block
     for recorded in ("D3DCopyBufferRegion", "CreateCommittedResource", "memcpy", "current_index"):
         assert recorded not in block, recorded
     first_copy = flat.index("D3DCopyBufferRegion")
@@ -138,9 +141,35 @@ def test_recorded_copy_fresh_read_and_guest_mark():
     ) in flat
     # "some" still copies only on a miss.
     assert "boolshould_copy=(readback_mode==ReadbackResolveMode::kSome)?is_cache_miss:true;" in flat
-    memcpy = at(flat, "std::memcpy(destination,")
-    mark = at(flat, "fh1_readback_repeat::CopiedToGuest(rb.repeat);")
-    assert memcpy < mark < flat.index("rb.current_index=1-rb.current_index;")
+    # The mark and the guest copy count come right after the memcpy, inside `if (destination)`:
+    # a mark anywhere else (after the `if (should_copy ...)` block, say) would skip the copies of
+    # a key that never reached guest memory, which is the one way this change could lose a picture.
+    guest = (
+        "uint8_t*destination=memory_->TranslatePhysical(written_address);if(destination){"
+        "std::memcpy(destination,static_cast<uint8_t*>(rb.mapped_data[read_index]),"
+        "written_length);fh1_readback_repeat::CopiedToGuest(rb.repeat);"
+        "LogReadbackCounts(fh1_readback_lifetime::IsLogStep(++readback_copies_to_guest_));}}"
+    )
+    mark = at(flat, guest)
+    assert flat.count("CopiedToGuest(") == 1
+    assert flat.count("++readback_copies_to_guest_") == 1
+    should_copy = at(flat, "if(should_copy&&rb.buffers[read_index]&&")
+    assert should_copy < mark < flat.index("rb.current_index=1-rb.current_index;")
+    # Only the memcpy branch reaches it: nothing between the should_copy test and the guest block
+    # but its condition.
+    assert flat[should_copy:mark] == (
+        "if(should_copy&&rb.buffers[read_index]&&written_length<=rb.sizes[read_index]&&"
+        "rb.mapped_data[read_index]){"
+    )
+
+
+def test_counts_line_logs_all_three_counts():
+    log = squash(function_body(read(D3D12), "LogReadbackCounts"))
+    assert "if(!step&&frame_current_<readback_counts_logged_frame_+600){return;}" in log
+    for count in ("readback_copies_to_guest_", "readback_copies_recorded_", "readback_copies_skipped_"):
+        assert count in log, count
+    flat = resolve_body()
+    assert "++readback_copies_recorded_;LogReadbackCounts(false);" in flat
 
 
 def test_key_state_lives_and_dies_with_the_entry():
