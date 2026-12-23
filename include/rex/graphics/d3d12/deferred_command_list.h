@@ -18,6 +18,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/fh1_gpu_profile.h>
+#include <rex/graphics/uninitialized_allocator.h>
 #include <rex/literals.h>
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_api.h>
@@ -669,8 +670,13 @@ class DeferredCommandList {
 
   const D3D12CommandProcessor& command_processor_;
 
-  // uintmax_t to ensure uint64_t and pointer alignment of all structures.
-  std::vector<uintmax_t> command_stream_;
+  // uintmax_t to ensure uint64_t and pointer alignment of all structures. FH1 (#607, patch
+  // 1470): it grows without zeroing the new words; every command writes the fields Execute
+  // reads, and the padding between and after them is never read.
+  std::vector<uintmax_t, UninitializedAllocator<uintmax_t>> command_stream_;
+  // fh1_deferred_stream_fill's byte for the new words (-1: none), read at each Reset
+  // (DeferredStreamFillByte; a test setting).
+  int fh1_fill_byte_ = -1;
 
   // FH1 (#1085): fh1_gpu_profile.
   Fh1GpuProfile* fh1_gpu_profile_ = nullptr;
