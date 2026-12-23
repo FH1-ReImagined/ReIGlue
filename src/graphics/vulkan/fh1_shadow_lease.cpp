@@ -32,10 +32,11 @@ REXCVAR_DEFINE_STRING(vulkan_shadow_lease, "off", "GPU/Vulkan",
                       "with the loaded texture; keep: the copy to guest memory still runs; lease: "
                       "no copy to guest memory (other readers are counted)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_STRING(vulkan_shadow_lease_write, "copy", "GPU/Vulkan",
-                      "FH1 shadow lease (keep, lease): how the lease writes the texture: copy (a "
-                      "buffer, then a copy into the image, as texture loads do) or storage (the "
-                      "texture gets the storage usage and the lease pass writes it directly)")
+REXCVAR_DEFINE_STRING(vulkan_shadow_lease_write, "storage", "GPU/Vulkan",
+                      "FH1 shadow lease (keep, lease): how the lease writes the texture: storage "
+                      "(the default: the texture gets the storage usage and the lease pass writes "
+                      "it directly) or copy (a buffer, then a copy into the image, as texture "
+                      "loads do)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(vulkan_shadow_lease_ranges, "1D295000", "GPU/Vulkan",
                       "FH1 shadow lease: the guest addresses of the shadow maps it may lease (hex, "
@@ -202,11 +203,11 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   }
   const std::string write = REXCVAR_GET(vulkan_shadow_lease_write);
   if (write != "copy" && write != "storage") {
-    REXGPU_WARN("vulkan_shadow_lease_write={}: not copy or storage; copy", write);
+    REXGPU_WARN("vulkan_shadow_lease_write={}: not copy or storage; storage", write);
   }
   auto* lease =
       new Fh1ShadowLease(command_processor, mode, ranges, perturb, poison, alternate, evict);
-  lease->storage_ = write == "storage" && mode != sl::Mode::kVerify;
+  lease->storage_ = write != "copy" && mode != sl::Mode::kVerify;
   std::string list;
   for (uint32_t base : ranges)
     list += fmt::format("{}{:08X}", list.empty() ? "" : ", ", base);

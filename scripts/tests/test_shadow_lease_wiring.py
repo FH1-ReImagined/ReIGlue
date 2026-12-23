@@ -64,6 +64,7 @@ def test_the_settings_are_read_once_where_the_lease_is_made():
     assert 'REXCVAR_DEFINE_STRING(vulkan_shadow_lease,"off"' in flat
     assert "if(mode==sl::Mode::kOff)returnnullptr;" in create
     assert 'REXCVAR_DEFINE_STRING(vulkan_shadow_lease_ranges,"1D295000"' in flat
+    assert 'REXCVAR_DEFINE_STRING(vulkan_shadow_lease_write,"storage"' in flat
 
 
 def test_active_is_set_and_cleared_only_by_the_lease():
