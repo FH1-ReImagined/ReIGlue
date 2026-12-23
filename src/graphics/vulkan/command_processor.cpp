@@ -9160,14 +9160,16 @@ void VulkanCommandProcessor::Fh1NoteResolve(uint32_t address, uint32_t length) {
 bool VulkanCommandProcessor::Fh1SynchronizeResolve(uint32_t address, uint32_t length) {
   if (!fh1_split_enabled_ || !fh1_other_textures_ ||
       !fh1_other_textures_->IsDrawResolutionScaled() || !length) return true;
+  // FH1 (1580): a leased resolve wrote nothing to guest memory, so there is nothing to mirror; the
+  // UI cache's copy of the range stays as it was (stale like the range, counted by the tripwire
+  // when the UI loads from it) until a write-back or a stock write mirrors it again.
+  if (fh1_shadow_lease_ && render_target_cache_->Fh1ShadowLeaseTaken(address)) [[unlikely]] {
+    return true;
+  }
   if (texture_cache_->IsDrawResolutionScaled() &&
       !texture_cache_->HasScaledResolveRange(address, length)) return true;
   // Resolve storage and the copy shader operate on complete 16-byte quads.
   if ((address | length) & 15u) return false;
-  // FH1 (1580): the UI's mirror of a leased range would copy the memory the lease left.
-  if (fh1_shadow_lease_) [[unlikely]] {
-    fh1_shadow_lease_->Mirrored(address, length);
-  }
   auto& source = *texture_cache_;
   auto& destination = *fh1_other_textures_;
   const auto* vulkan_device = GetVulkanDevice();
@@ -9296,6 +9298,10 @@ R"glsl(  // Preserve the packed-word optimization only where the quad mapping ke
   const uint32_t constants[] = {source_scale,destination_scale,pixel_bytes,uint32_t(dest_length),
       uint32_t(source_start-source_base),uint32_t(dest_start-dest_base),
       copy_mode,endian_masks[endian]};
+  // FH1 (1580): another resolve's mirror over memory a lease left copies stale bytes to the UI.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    fh1_shadow_lease_->Mirrored(address, length);
+  }
   deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fh1_resolve_layout_,0,1,&set,0,nullptr);
   deferred_command_buffer_.CmdVkPushConstants(fh1_resolve_layout_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(constants),constants);
   const uint32_t groups = uint32_t((dest_length+1023)/1024);
@@ -9941,8 +9947,13 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   }
   // FH1 (1580): the CPU gets a copy of this resolve: if the shadow lease skipped its copy to guest
   // memory, the stock resolve runs again first (fh1_shadow_lease.h).
+  // The write-back is a stock resolve, so it is mirrored to the UI as one (the leased resolve was
+  // not, above).
   if (fh1_shadow_lease_) [[unlikely]] {
-    render_target_cache_->Fh1ShadowLeaseWriteBack(*memory_, *shared_memory_, *texture_cache_);
+    if (render_target_cache_->Fh1ShadowLeaseWriteBack(*memory_, *shared_memory_, *texture_cache_) &&
+        !Fh1SynchronizeResolve(written_address, written_length)) {
+      REXGPU_ERROR("FH1 cross-scale resolve synchronization failed");
+    }
   }
   uint32_t write_index = readback.current_index;
   uint32_t readback_size = AlignReadbackBufferSize(written_length);

@@ -265,22 +265,32 @@ void StateCounts() {
   CHECK(s.trip_loads() == 1 && s.tripwire() == 1);
   CHECK(!s.Leasable(0) && s.ranges()[0].retired && s.ranges()[0].retired_frame == 77);
   CHECK(s.Leasable(1) && s.Leasable(2));
-  // Each kind of access counts.
+  // After the retire, accesses over the old stale memory are not counted again.
   s.OtherResolve(start + length - 4, 8);
-  s.MemExport(0, 0xFFFFFFFFu);
-  s.SharedRead(start, 64);
-  s.Mirror(start + 16, 16);
-  CHECK(s.trip_resolves() == 1 && s.trip_memexports() == 1 && s.trip_fetches() == 1 &&
-        s.trip_mirrors() == 1 && s.tripwire() == 5);
-  // The holder loaded again from stale memory: a reload after a lease, and a hit.
   s.TextureLoading(&holder, start, length, 0, 0);
-  CHECK(s.guest_reloads() == 1 && s.stale_reloads() == 1 && s.tripwire() == 6 &&
-        !s.ranges()[0].holder && s.ranges()[0].hits == 6);
+  CHECK(s.tripwire() == 1 && s.ranges()[0].hits == 1 && s.ranges()[0].after_retire == 2 &&
+        s.guest_reloads() == 1 && s.stale_reloads() == 0 && !s.ranges()[0].holder);
   // A stock resolve of all of it: no longer stale (but still retired).
   s.StockWrote(0, start, length);
   CHECK(!s.ranges()[0].stale && !s.Leasable(0));
   s.TextureLoading(&other, start, length, 0, 0);
-  CHECK(s.tripwire() == 6);
+  CHECK(s.tripwire() == 1);
+  // Each kind of access is a hit, once a range (a range of its own for each kind).
+  {
+    sl::State k(sl::Mode::kLease, {0x1000000u, 0x2000000u, 0x3000000u, 0x4000000u, 0x5000000u},
+                sl::Perturb::kNone, false, 0);
+    for (int i = 0; i < 5; ++i)
+      k.Leased(i, &holder, 0x1000000u * uint32_t(i + 1), 0x1000u, true);
+    k.OtherResolve(0x1000000u, 4);
+    k.MemExport(0x2000000u + 8, 4);
+    k.SharedRead(0x3000000u, 64);
+    k.Mirror(0x4000000u + 16, 16);
+    k.TextureLoading(&holder, 0x5000000u, 0x1000u, 0, 0);  // the holder (the last range's)
+    CHECK(k.trip_resolves() == 1 && k.trip_memexports() == 1 && k.trip_fetches() == 1 &&
+          k.trip_mirrors() == 1 && k.stale_reloads() == 1 && k.tripwire() == 5);
+    for (int i = 0; i < 5; ++i)
+      CHECK(!k.Leasable(i));
+  }
   // Eviction and device loss drop the lease.
   s.Leased(1, &holder, 0x1D6C5000u, 0x200000u, false);
   s.TextureGone(&other);
@@ -294,7 +304,7 @@ void StateCounts() {
   s.Leased(2, &holder, 0x1CE95000u, 0x211000u, true);
   s.WrittenBack(2, false);
   CHECK(s.write_backs() == 0 && s.failed_write_backs() == 1 && s.ranges()[2].stale &&
-        !s.Leasable(2) && s.tripwire() == 7);
+        !s.Leasable(2) && s.tripwire() == 2);
   s.WrittenBack(2, true);
   CHECK(s.write_backs() == 1 && !s.ranges()[2].stale);
   // The atlas's quadrants: the stale extent is their union, cleared only by a write over all.
@@ -312,10 +322,11 @@ void StateCounts() {
   // The line carries the counts.
   const std::string line = s.TotalLine();
   CHECK(line.find("vulkan_shadow_lease lease") != std::string::npos);
-  CHECK(line.find("1D295000: 1 leases (written: storage 1, copy 2), NO LONGER LEASED after 6 "
-                  "tripwire hits (kept); stock: no texture 1;") != std::string::npos);
-  CHECK(line.find("tripwire 7 (loads 1, resolves 1, memory exports 1, fetches 1, mirrors 1, stale "
-                  "reloads 1, failed write-backs 1), reloads after a lease 1 (1 from stale "
+  CHECK(line.find("1D295000: 1 leases (written: storage 1, copy 2), NO LONGER LEASED after 1 "
+                  "tripwire hits (kept; 2 accesses over its old stale memory since, not "
+                  "counted); stock: no texture 1;") != std::string::npos);
+  CHECK(line.find("tripwire 2 (loads 1, resolves 0, memory exports 0, fetches 0, mirrors 0, stale "
+                  "reloads 0, failed write-backs 1), reloads after a lease 1 (0 from stale "
                   "memory), dropped 2, written back 1") != std::string::npos);
 
   // keep and verify: nothing is stale, so nothing is a hit and nothing is retired.

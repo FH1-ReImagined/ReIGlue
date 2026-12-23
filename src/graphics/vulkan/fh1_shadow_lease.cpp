@@ -38,7 +38,9 @@ REXCVAR_DEFINE_STRING(vulkan_shadow_lease_write, "storage", "GPU/Vulkan",
                       "FH1 shadow lease: how the lease writes the texture, and which write verify "
                       "checks: storage (the texture gets the storage usage and the lease pass "
                       "writes it directly; the default until the Intel UHD measurement picks one) "
-                      "or copy (a buffer, then a copy into the image, as texture loads do)")
+                      "or copy (a buffer, then a copy into the image, as texture loads do). "
+                      "verify's storage check is the shader's store into a scratch image, not "
+                      "into the texture itself: the pictures of lease and keep check that")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(vulkan_shadow_lease_ranges, "1D295000", "GPU/Vulkan",
                       "FH1 shadow lease: the guest addresses of the shadow maps it may lease (hex, "
@@ -722,7 +724,11 @@ bool Fh1ShadowLease::WriteScratchStorage(VulkanRenderTargetCache& render_target_
       i.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
                                             : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-      i.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+      // Still GENERAL: its last access was the previous lease's write (two resolves before a
+      // load, a compare not made), so write after write.
+      i.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0
+      : i.layout == VK_IMAGE_LAYOUT_GENERAL ? VK_ACCESS_SHADER_WRITE_BIT
+                                            : VK_ACCESS_SHADER_READ_BIT,
       VK_ACCESS_SHADER_WRITE_BIT, i.layout, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
       VK_QUEUE_FAMILY_IGNORED, false);
   i.layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1262,6 +1268,7 @@ bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
   written_address_out = start;
   written_length_out = length;
   rtc.fh1_lease_taken_ = range;
+  rtc.fh1_lease_taken_address_ = start;
   return true;
 }
 
@@ -1306,6 +1313,11 @@ void Fh1ShadowLease::After(VulkanRenderTargetCache& rtc, VulkanTextureCache& tex
     if (write &&
         !(verify_storage_ ? WriteScratchStorage(rtc, bias) : lease.WriteLease(rtc, bias))) {
       lease.Refuse(plan.range, sl::Refusal::kGpu);
+      // The texture loads from this resolve's stock write, not from an older lease.
+      if (lease.pending_[size_t(plan.range)].valid) {
+        lease.pending_[size_t(plan.range)].valid = false;
+        lease.CompareSkipped();
+      }
       return;
     }
     if (write)

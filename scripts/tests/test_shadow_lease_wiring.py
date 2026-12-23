@@ -5,8 +5,11 @@ in one place (the Vulkan command processor's setup, from the setting) and is the
 sets fh1_shadow_lease::active; it is cleared at shutdown, before the caches. Off, the places that
 run in the game each test that null pointer once: a resolve (before the copy, and around the
 copy's invalidation), a texture load (before it is queued, and after it), a texture's
-destruction and creation, a draw's memory export (only when the draw exports), the copy's readback path and
-the swap. Nothing is added to a draw that exports nothing, no log line, nothing on Direct3D 12.
+destruction and creation, a draw's memory export (only when the draw exports), a vertex fetch slot
+that is not in sync, an index buffer fetched from guest memory, the scene/UI split's mirror, the
+copy's readback path and the swap. No log line. Direct3D 12 never sets the pointer: nothing under
+src/graphics/d3d12 mentions the lease, and the code it shares (the texture cache and the
+primitive processor) only tests the null pointer.
 
 Run with: python -m pytest scripts/tests/test_shadow_lease_wiring.py
 """
@@ -114,8 +117,8 @@ def test_off_each_place_tests_the_pointer_once():
     # Every use of the pointer in the command processor, so that a new one (per draw) fails here:
     # made (1), the device-lost report (2), deleted and nulled (2), the swap (2), a vertex buffer
     # that is not in sync (2), a draw's memory export (3), IssueCopy's readback mode (2), the UI
-    # mirror (2), the readback path's write-back (1).
-    assert cp.count("fh1_shadow_lease_") == 17, cp.count("fh1_shadow_lease_")
+    # mirror (3: the leased resolve's skip, the count), the readback path's write-back (1).
+    assert cp.count("fh1_shadow_lease_") == 18, cp.count("fh1_shadow_lease_")
     assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
     assert ("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->SharedRead(vfetch_constant.address"
             "<<2,vfetch_constant.size<<2);}") in cp
@@ -136,10 +139,66 @@ def test_off_each_place_tests_the_pointer_once():
             "[[unlikely]]{") in cp
 
 
-def test_nothing_on_direct3d_12():
+def test_direct3d_12_only_meets_the_null_test():
     for path in (SRC / "graphics/d3d12").rglob("*"):
         if path.suffix in (".cpp", ".h"):
             assert "fh1_shadow_lease" not in read(path), path
+    # Outside the Vulkan backend, only the shared texture cache and primitive processor use it,
+    # and every use there is the null test of `active` (or the header's include).
+    shared = {TEXTURES, SRC / "graphics/primitive_processor.cpp"}
+    users = {p for p in sources() if "fh1_shadow_lease" in read(p)}
+    assert {p for p in users if "/vulkan/" not in str(p)} == shared | {HEADER}
+    test = "if(fh1_shadow_lease::State*constlease=fh1_shadow_lease::active)[[unlikely]]{"
+    for path in shared:
+        flat = code(path)
+        assert flat.count("fh1_shadow_lease::active") == flat.count(test), path
+        # Nothing but the include and the tests' own lines name it.
+        assert flat.count("fh1_shadow_lease") == flat.count(test) * 2 + 1, path
+
+
+def test_what_makes_a_retire_and_a_stock_write_work():
+    flat = code(LEASE)
+    before = body(flat, "boolFh1ShadowLease::Before(")
+    # A retired range is kept, before the mode decides between keep and lease.
+    keep = "if(mode==sl::Mode::kLease&&!Leasable(range))mode=sl::Mode::kKeep;"
+    assert keep in before
+    assert before.index(keep) < before.index("plan.mode=mode;")
+    assert before.index(keep) < before.index("if(mode!=sl::Mode::kLease){")
+    after = body(flat, "voidFh1ShadowLease::After(")
+    # A stock write of the range drops the lease waiting for its load (verify).
+    stock = after[after.index("if(plan.stock){"):]
+    stock = stock[: stock.index("return;}") + 8]
+    assert "lease.pending_[size_t(plan.range)].valid=false;" in stock
+    # So does a lease write that failed.
+    failed = after[after.index("lease.Refuse(plan.range,sl::Refusal::kGpu);"):]
+    assert failed.index("lease.pending_[size_t(plan.range)].valid=false;") < failed.index("return;")
+
+
+def test_the_vertex_hook_is_not_per_draw():
+    cp = code(VULKAN)
+    hook = ("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->SharedRead(vfetch_constant.address"
+            "<<2,vfetch_constant.size<<2);}")
+    in_sync = ("if(state.address==vfetch_constant.address&&state.size==vfetch_constant.size){"
+               "vertex_buffers_in_sync_[vfetch_index>>6]|=vfetch_bit;continue;}")
+    assert cp.count(hook) == 1 and cp.count(in_sync) == 1
+    # After the in-sync skip and right before the request, inside the same fetch loop.
+    assert cp.index(in_sync) < cp.index(hook) < cp.index(
+        "if(!shared_memory_->RequestRange(vfetch_constant.address<<2,vfetch_constant.size<<2)){")
+    assert cp.index(hook) - cp.index(in_sync) < 200
+
+
+def test_a_leased_resolve_is_not_mirrored():
+    sync = body(code(VULKAN), "boolVulkanCommandProcessor::Fh1SynchronizeResolve(")
+    skip = "if(fh1_shadow_lease_&&render_target_cache_->Fh1ShadowLeaseTaken(address))[[unlikely]]{returntrue;}"
+    assert skip in sync
+    # The count of other mirrors where the mirror really runs: after the last early return.
+    mirrored = sync.index("fh1_shadow_lease_->Mirrored(address,length);")
+    assert sync.rindex("returnfalse;", 0, mirrored) < mirrored
+    assert "returnfalse;" not in sync[mirrored:]
+    # A write-back is mirrored as a stock resolve.
+    readback = body(code(VULKAN), "boolVulkanCommandProcessor::IssueCopy_ReadbackResolvePath()")
+    wb = readback.index("render_target_cache_->Fh1ShadowLeaseWriteBack(")
+    assert readback.index("!Fh1SynchronizeResolve(written_address,written_length)", wb) > wb
 
 
 def raw(text, name):

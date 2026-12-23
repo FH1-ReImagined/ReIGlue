@@ -206,6 +206,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // render target has not changed since), so the CPU gets the real bytes. True when it ran.
   bool Fh1ShadowLeaseWriteBack(const memory::Memory& memory, VulkanSharedMemory& shared_memory,
                                VulkanTextureCache& texture_cache);
+  // FH1 (1580): whether the last Resolve, to `address`, was leased (it wrote nothing to guest
+  // memory).
+  bool Fh1ShadowLeaseTaken(uint32_t address) const {
+    return fh1_lease_taken_ >= 0 && fh1_lease_taken_address_ == address;
+  }
 
   bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask, const Shader& vertex_shader) override;
@@ -423,6 +428,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                            const draw_util::ResolveInfo& copy_info);
   int fh1_lease_bypass_ = -1;  // Fh1ShadowLeaseWriteBack's stock resolve: its range
   int fh1_lease_taken_ = -1;   // the range the last Resolve leased, or -1
+  uint32_t fh1_lease_taken_address_ = 0;  // and the start of the memory it was given
 
   // FH1 (0690): see fh1_scene_surface().
   friend class Fh1SceneSurface;

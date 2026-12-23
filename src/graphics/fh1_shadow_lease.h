@@ -19,7 +19,10 @@
 //   loaded image and the lease differ (a line every 30 s, and the first differences); with
 //   `vulkan_shadow_lease_write=storage` (the default) the lease is the storage write into a
 //   scratch R32_SFLOAT storage image, with `copy` the buffer write: verify checks the write
-//   that keep and lease would use;
+//   that keep and lease would use. With storage it proves the shader and the R32_SFLOAT store on
+//   that driver, on its own scratch image (the textures do not even get the storage usage in
+//   verify); it does not prove the texture's own image, its lease view or its move back to the
+//   sampled layout: the paused photo mode pictures of `lease` and `keep` are the check of those;
 // - `keep`: the stock resolve still writes guest memory; the lease writes the texture and marks it
 //   up to date, so it is not loaded again: exact for any reader of that memory;
 // - `lease`: no dump and no copy; the destination is still marked resolved (its textures out of
@@ -29,12 +32,23 @@
 //   from it, the scene/UI split's mirror of it into the UI's scaled resolve buffer, a reload of
 //   the lease's own texture, a readback copy that could not be written back. After a range's
 //   first hit it is no longer leased for the session (kept: the copy runs again), with a line.
-//   Not seen by the tripwire: other GPU passes that read the shared memory directly (the native
-//   shadow mask compare, the scene surface test aid), a vertex buffer bound before the lease and
-//   still in sync, and the CPU, which only gets guest memory through the readback copy: when the
-//   readback path copies a leased range back (the "some" mode's first copy of a key), the stock
-//   resolve runs again first, so the CPU gets the real bytes. `lease` is a measuring setting for
-//   now: only the car cascade is known to be safe with it (the atlas showed stale loads).
+//   Not seen by the tripwire:
+//   - other GPU passes that read the shared memory directly: the native shadow mask compare and the
+//     scene surface test aid;
+//   - a vertex fetch slot whose address and size match its last request: the command processor
+//     skips those (vertex_buffer_states_, reset only by ClearCaches), so a slot that pointed at
+//     the range once and keeps the same address and size is never counted again, in any frame;
+//   - the resolve dump test aid (FORZA_TEST_DUMP_RESOLVE): after a leased resolve to its address it
+//     copies the memory the lease left, so in `lease` it dumps stale bytes (dump in `verify`);
+//   - the CPU, which only gets guest memory through the readback copy: when the readback path
+//     copies a leased range back (the "some" mode's first copy of a key), the stock resolve runs
+//     again first, so the CPU gets the real bytes.
+//   The frame trace (FORZA_GPU_FRAME_TRACE) writes packets and registers, not memory; VR's replay
+//   of a frame is refused (the second eye). With the scene/UI split the leased resolve is not
+//   mirrored into the UI's scaled resolve buffer (there is nothing new to mirror); that copy stays
+//   stale until the range's next stock write or write-back mirrors it, and the UI's loads from it
+//   are counted. `lease` is a measuring setting for now: only the car cascade is known to be safe
+//   with it (the atlas showed stale loads).
 // A resolve is leased only to an address in `vulkan_shadow_lease_ranges` (default the car
 // cascade, 1D295000; any of the four maps may be listed), and only when every guard below holds;
 // a refusal is the stock resolve, counted by reason.
@@ -391,6 +405,7 @@ class State {
     // `lease`: the tripwire's hits over this range. After the first, the range is no longer leased
     // for the session (it is kept: the copy to guest memory runs again, `retired`).
     uint64_t hits = 0;
+    uint64_t after_retire = 0;  // accesses over its stale memory after the retire, not counted
     bool retired = false;
     uint64_t retired_frame = 0;
   };
@@ -619,8 +634,10 @@ class State {
         text += part;
       }
       if (r.retired) {
-        std::snprintf(part, sizeof(part), ", NO LONGER LEASED after %llu tripwire hits (kept)",
-                      u(r.hits));
+        std::snprintf(part, sizeof(part),
+                      ", NO LONGER LEASED after %llu tripwire hits (kept; %llu accesses over its "
+                      "old stale memory since, not counted)",
+                      u(r.hits), u(r.after_retire));
         text += part;
       }
       std::string refused;
@@ -659,6 +676,13 @@ class State {
   // A tripwire hit over `r`: counted, and in `lease` mode the range is retired (kept from its next
   // resolve on: the copy to guest memory runs again and makes the memory right).
   void Hit(Range& r, uint64_t& kind) {
+    // A retired range is kept: guest memory is written again at its resolves, so the leftovers
+    // of the lease (the parts of a union of partial resolves, such as the atlas's quadrants, that
+    // no kept resolve has covered yet) are not counted again: the run's verdict was its retire.
+    if (r.retired) {
+      ++r.after_retire;
+      return;
+    }
     ++kind;
     ++r.hits;
     if (mode_ == Mode::kLease && !r.retired) {
