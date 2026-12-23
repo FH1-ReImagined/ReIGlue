@@ -12223,6 +12223,14 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
       a2m_facts.colorcontrol = rb_colorcontrol.value;
       a2m_facts.color_mask = regs[XE_GPU_REG_RB_COLOR_MASK];
       a2m_facts.depthcontrol = regs[XE_GPU_REG_RB_DEPTHCONTROL];
+      // The draw's own choice of the host pixel shader, made again with the same calls (IssueDraw):
+      // only with rasterization, in the colour+depth EDRAM mode, when the shader is needed.
+      const xenos::EdramMode a2m_edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+      a2m_facts.edram_mode = uint32_t(a2m_edram_mode);
+      a2m_facts.host_pixel_shader =
+          int(a2m_ps && draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal) &&
+              a2m_edram_mode == xenos::EdramMode::kColorDepth && a2m_ps->is_ucode_analyzed() &&
+              draw_util::IsPixelShaderNeededWithRasterization(*a2m_ps, regs));
       a2m_facts.blendcontrol0 = regs[XE_GPU_REG_RB_BLENDCONTROL0];
       a2m_facts.alpha_ref = regs[XE_GPU_REG_RB_ALPHA_REF];
       a2m_facts.surface_info = rb_surface_info.value;

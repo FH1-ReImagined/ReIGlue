@@ -120,6 +120,8 @@ a2m::DrawFacts Facts(uint64_t ps, uint32_t msaa, uint32_t colorcontrol) {
   f.alpha_ref = 0x3E800000u;  // 0.25f
   f.surface_info = (msaa << 16) | 1280;
   f.color_info = (uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT) << 16) | 5;
+  f.edram_mode = uint32_t(xenos::EdramMode::kColorDepth);
+  f.host_pixel_shader = 1;
   return f;
 }
 
@@ -133,8 +135,9 @@ void Lines() {
   CHECK(w.Draw(Facts(0x1122334455667788ull, 0, cc), Constant(cc), 42, &line) == 0);
   CHECK(Has(line,
             "FORZA_TEST_A2M: alpha-to-mask combination 1 in frame 42: pixel shader "
-            "1122334455667788 (writes colour 0: yes), vertex shader 25DFE108A4731139, 1x "
-            "MSAA, offsets 3,1,0,2, RB_COLORCONTROL 87000014 (alpha test off, function 4), "
+            "1122334455667788 (writes colour 0: yes; host pixel shader: yes), vertex shader "
+            "25DFE108A4731139, RB_MODECONTROL EDRAM mode 4 (colour+depth), 1x MSAA, offsets "
+            "3,1,0,2, RB_COLORCONTROL 87000014 (alpha test off, function 4), "
             "RB_COLOR_MASK 00000000, RB_DEPTHCONTROL 087087E7, RB_BLENDCONTROL0 00010001, "
             "RB_ALPHA_REF 0.25, RB_SURFACE_INFO 00000500 (pitch 1280), RB_COLOR_INFO "
             "00030005 (base tile 5, format 3); the shaders get 000"));
@@ -158,15 +161,29 @@ void Lines() {
   other_vs.writes_color0 = -1;
   line.clear();
   w.Draw(other_vs, Constant(cc), 44, &line);
-  CHECK(Has(line, "combination 4 in frame 44") && Has(line,
-                                                      "(writes colour 0: unknown), vertex "
-                                                      "shader 0000000000000007"));
+  CHECK(Has(line, "combination 4 in frame 44") &&
+        Has(line,
+            "(writes colour 0: unknown; host pixel shader: yes), vertex shader "
+            "0000000000000007"));
+  // And the EDRAM mode: a depth-only draw, where the host takes no pixel shader.
+  a2m::DrawFacts depth_only = Facts(0x1122334455667788ull, 0, cc);
+  depth_only.edram_mode = uint32_t(xenos::EdramMode::kDepthOnly);
+  depth_only.host_pixel_shader = 0;
+  line.clear();
+  w.Draw(depth_only, Constant(cc), 44, &line);
+  CHECK(Has(line, "combination 5 in frame 44") &&
+        Has(line, "(writes colour 0: yes; host pixel shader: no)") &&
+        Has(line, "RB_MODECONTROL EDRAM mode 5 (depth only)"));
+  CHECK(std::strcmp(a2m::EdramModeName(uint32_t(xenos::EdramMode::kCopy)), "copy") == 0);
+  CHECK(std::strcmp(a2m::EdramModeName(uint32_t(xenos::EdramMode::kNoOperation)), "no operation") ==
+        0);
+  CHECK(std::strcmp(a2m::EdramModeName(3), "unknown") == 0);
   // Another MSAA: a new line.
   line.clear();
   w.Draw(Facts(0x1122334455667788ull, 2, cc), Constant(cc), 45, &line);
-  CHECK(Has(line, "combination 5 in frame 45") && Has(line, "4x MSAA"));
-  CHECK(w.named() == 5 && w.combinations() == 5);
-  CHECK(w.count(0) == 5 && w.count(1) == 0 && w.count(2) == 1);
+  CHECK(Has(line, "combination 6 in frame 45") && Has(line, "4x MSAA"));
+  CHECK(w.named() == 6 && w.combinations() == 6);
+  CHECK(w.count(0) == 6 && w.count(1) == 0 && w.count(2) == 1);
 
   // nodither: the line names the value the shaders get.
   a2m::Watch n(a2m::Mode::kNoDither, 0);
@@ -186,7 +203,9 @@ void Cap() {
     CHECK(c.Draw(Facts(ps, 0, cc), 0x1AA, ps, &line) == 0x1AA);
     if (Has(line, "alpha-to-mask combination"))
       ++lines;
-    if (Has(line, "256 combinations named in frame 257; more are counted but not named"))
+    if (Has(line,
+            "naming stopped in frame 257, after 256 combinations; more are counted but not "
+            "named"))
       ++cap_lines;
   }
   CHECK(lines == a2m::kMaxLines);
@@ -210,8 +229,27 @@ void Cap() {
     k.Draw(Facts(ps, 0, cc), 0x1AA, 1, &line);
   }
   CHECK(k.combinations() == a2m::kMaxKeys);
+  // A named combination is still found and counted after that (its lookup comes first).
+  line.clear();
+  k.Draw(Facts(1, 0, cc), 0x1AA, 2, &line);
+  CHECK(line.empty() && k.draws_of(0) == 2 && k.last_frame_of(0) == 2);
   out.clear();
   CHECK(k.TakeLines(10000, &out));
+  CHECK(Has(out[0], "4096 or more combinations so far, 256 named"));
+
+  // Exactly kMaxKeys distinct combinations, with repeats of named and unnamed ones: no "or
+  // more"; one more distinct combination: "or more".
+  a2m::Watch x(a2m::Mode::kLog, 0);
+  for (uint64_t ps = 1; ps <= a2m::kMaxKeys; ++ps)
+    x.Draw(Facts(ps, 0, cc), 0x1AA, 1, &line);
+  for (uint64_t ps : {uint64_t(1), uint64_t(300), uint64_t(a2m::kMaxKeys)})
+    x.Draw(Facts(ps, 0, cc), 0x1AA, 2, &line);
+  out.clear();
+  CHECK(x.TakeLines(10000, &out));
+  CHECK(Has(out[0], ", 4096 combinations so far, 256 named"));
+  x.Draw(Facts(a2m::kMaxKeys + 1, 0, cc), 0x1AA, 3, &line);
+  out.clear();
+  CHECK(x.TakeLines(20000, &out));
   CHECK(Has(out[0], "4096 or more combinations so far, 256 named"));
 }
 
@@ -265,6 +303,42 @@ void Counts() {
             "combination 11 (dithered): 1 draws in the last 10.0 s, last in frame 6, 1 in "
             "all"));
   CHECK(Has(out[2], "combination 1: 100 draws"));
+
+  // Order and limits: 10 dithered combinations, the later ones drawn more (a missing sort would
+  // list combination 1 first); 10 undithered ones; and combinations past the naming cap, drawn
+  // most of all, which never appear in these lines.
+  a2m::Watch o(a2m::Mode::kLog, 0);
+  for (uint64_t ps = 1; ps <= 10; ++ps)
+    for (uint64_t i = 0; i < ps; ++i)
+      o.Draw(Facts(ps, 0, dith), Constant(dith), 7, &line);
+  for (uint64_t ps = 11; ps <= 20; ++ps)
+    for (uint64_t i = 0; i < ps; ++i)
+      o.Draw(Facts(ps, 0, flat), Constant(flat), 7, &line);
+  for (uint64_t ps = 21; ps <= a2m::kMaxLines; ++ps)
+    o.Draw(Facts(ps, 0, flat), Constant(flat), 7, &line);
+  for (uint64_t ps = a2m::kMaxLines + 1; ps <= a2m::kMaxLines + 5; ++ps)
+    for (int i = 0; i < 1000; ++i)
+      o.Draw(Facts(ps, 0, dith), Constant(dith), 8, &line);
+  out.clear();
+  CHECK(o.TakeLines(10000, &out));
+  CHECK(out.size() == 1 + 2 * a2m::kTopLines);
+  // The 8 most drawn dithered: combinations 10 down to 3, then the 8 most drawn others: 20 to 13.
+  for (uint32_t k = 0; k < a2m::kTopLines; ++k) {
+    char want[96];
+    std::snprintf(want, sizeof(want), "FORZA_TEST_A2M: combination %u (dithered): %u draws", 10 - k,
+                  10 - k);
+    CHECK(Has(out[1 + k], want));
+    std::snprintf(want, sizeof(want), "FORZA_TEST_A2M: combination %u: %u draws", 20 - k, 20 - k);
+    CHECK(Has(out[1 + a2m::kTopLines + k], want));
+  }
+  for (const std::string& l : out) {
+    char name[48];
+    for (uint32_t c = a2m::kMaxLines + 1; c <= a2m::kMaxLines + 5; ++c) {
+      std::snprintf(name, sizeof(name), "combination %u", c);
+      CHECK(!Has(l, name));
+    }
+  }
+  CHECK(Has(out[0], "5000 of combinations not named"));
 }
 
 void StartLines() {

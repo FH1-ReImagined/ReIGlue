@@ -134,8 +134,13 @@ def test_the_draw_tests_it_once_where_the_constant_is_set():
         assert block.startswith("{if(alpha_to_mask){"), path
         assert "alpha_to_mask=a2m->Draw(a2m_facts,alpha_to_mask,frame_current_,&a2m_line);" in block
         for field in ("pixel_shader", "vertex_shader", "writes_color0", "colorcontrol", "color_mask",
-                      "depthcontrol", "blendcontrol0", "alpha_ref", "surface_info", "color_info"):
+                      "depthcontrol", "blendcontrol0", "alpha_ref", "surface_info", "color_info",
+                      "edram_mode", "host_pixel_shader"):
             assert f"a2m_facts.{field}=" in block, (path, field)
+        # The host pixel shader is decided again with the draw's own calls (IssueDraw's rule).
+        assert ("draw_util::IsRasterizationPotentiallyDone(regs,primitive_polygonal)&&"
+                "a2m_edram_mode==xenos::EdramMode::kColorDepth&&a2m_ps->is_ucode_analyzed()&&"
+                "draw_util::IsPixelShaderNeededWithRasterization(*a2m_ps,regs)") in block, path
         # Nowhere else in the file is it touched: the draw, the swap, setup and shutdown.
         rest = flat
         for function in PLACES[path] + [name]:

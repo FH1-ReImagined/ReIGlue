@@ -23,10 +23,13 @@
 // for a draw and one at the swap, nothing else, no line.
 //
 // The counts are an upper bound of the draws the constant reaches: a draw is counted where its
-// constant is made, also when the host draws it without a pixel shader (Direct3D 12 drops it in
-// some cases) or the shader does not write colour target 0 (the line says what the guest shader's
-// analysis gives). The frame number on the lines is the renderer's own frame counter; the frame
-// trace (FORZA_GPU_FRAME_TRACE) prints none, so a line and a traced draw match by shader hashes.
+// constant is made, also when the host draws it without a pixel shader or the shader does not
+// write colour target 0. Both renderers take the pixel shader only when RB_MODECONTROL's EDRAM
+// mode is colour+depth and draw_util::IsPixelShaderNeededWithRasterization says so; the line gives
+// the EDRAM mode, the same decision ("host pixel shader: yes/no", made with the same calls) and
+// what the guest shader's analysis says of colour target 0. The frame number on the lines is the
+// renderer's own frame counter; the frame trace (FORZA_GPU_FRAME_TRACE) prints none, so a line and
+// a traced draw match by shader hashes.
 //
 // Read once when the command processor starts: Direct3D 12 in its SetupContext, Vulkan with the
 // 0681 test aids (fh1_test_aids.h). Both renderers set the same system constant from the same
@@ -128,18 +131,40 @@ struct DrawFacts {
   uint32_t alpha_ref = 0;      // RB_ALPHA_REF, the float's bits
   uint32_t surface_info = 0;   // RB_SURFACE_INFO
   uint32_t color_info = 0;     // RB_COLOR_INFO (colour target 0)
+  uint32_t edram_mode = 0;     // RB_MODECONTROL's EDRAM mode (xenos::EdramMode)
+  int host_pixel_shader = -1;  // the draw takes the pixel shader on the host: 1, 0, -1 unknown
 };
+
+// xenos::EdramMode's values (rex/graphics/xenos.h) and their names on the line.
+constexpr uint32_t kEdramColorDepth = 4;
+constexpr uint32_t kEdramDepthOnly = 5;
+constexpr uint32_t kEdramCopy = 6;
+inline const char* EdramModeName(uint32_t mode) {
+  switch (mode) {
+    case 0:
+      return "no operation";
+    case kEdramColorDepth:
+      return "colour+depth";
+    case kEdramDepthOnly:
+      return "depth only";
+    case kEdramCopy:
+      return "copy";
+    default:
+      return "unknown";
+  }
+}
 
 // RB_COLORCONTROL's parts in the key: the alpha function and test enable (0-3), alpha to mask (4)
 // and the offsets (24-31).
 constexpr uint32_t kColorControlKeyBits = 0xFF00001Fu;
 
 using Key = std::tuple<uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                       uint32_t, uint32_t>;
+                       uint32_t, uint32_t, uint32_t>;
 
 inline Key KeyOf(const DrawFacts& f) {
   return Key(f.pixel_shader, f.vertex_shader, f.colorcontrol & kColorControlKeyBits, f.color_mask,
-             f.depthcontrol, f.blendcontrol0, f.alpha_ref, f.surface_info, f.color_info);
+             f.depthcontrol, f.blendcontrol0, f.alpha_ref, f.surface_info, f.color_info,
+             f.edram_mode);
 }
 
 inline int64_t NowMs() {
@@ -181,15 +206,17 @@ class Watch {
           cap_line_given_ = true;
           char text[200];
           std::snprintf(text, sizeof(text),
-                        "FORZA_TEST_A2M: %u combinations named in frame %llu; more are counted but "
-                        "not named (the 10 s line gives how many)",
-                        kMaxLines, static_cast<unsigned long long>(frame));
+                        "FORZA_TEST_A2M: naming stopped in frame %llu, after %u combinations; more "
+                        "are counted but not named (the 10 s line gives how many)",
+                        static_cast<unsigned long long>(frame), kMaxLines);
           *line = text;
         }
       }
     } else {
       ++unnamed_draws_;  // past the cap, or past kMaxKeys
-      if (keys_ >= kMaxKeys)
+      // "or more" only when a combination in neither container arrives at kMaxKeys (a repeat of
+      // a counted one is not new).
+      if (keys_ >= kMaxKeys && others_.find(key) == others_.end())
         keys_saturated_ = true;
     }
     return Apply(mode_, alpha_to_mask);
@@ -237,13 +264,13 @@ class Watch {
 
   // The warning when it starts.
   static std::string StartLine(Mode mode) {
-    std::string text = std::string("FORZA_TEST_A2M=") + ModeName(mode) +
-                       ": TEST SWITCH ON, never for play: draws with alpha to mask on are logged "
-                       "(one line per new combination of shaders, RB_COLORCONTROL, RB_COLOR_MASK, "
-                       "RB_DEPTHCONTROL, RB_BLENDCONTROL0, RB_ALPHA_REF, RB_SURFACE_INFO and "
-                       "RB_COLOR_INFO, " +
-                       std::to_string(kMaxLines) +
-                       " named) and counted every 10 s by MSAA and by combination";
+    std::string text =
+        std::string("FORZA_TEST_A2M=") + ModeName(mode) +
+        ": TEST SWITCH ON, never for play: draws with alpha to mask on are logged "
+        "(one line per new combination of shaders, RB_MODECONTROL, RB_COLORCONTROL, RB_COLOR_MASK, "
+        "RB_DEPTHCONTROL, RB_BLENDCONTROL0, RB_ALPHA_REF, RB_SURFACE_INFO and "
+        "RB_COLOR_INFO, " +
+        std::to_string(kMaxLines) + " named) and counted every 10 s by MSAA and by combination";
     switch (mode) {
       case Mode::kOff:
         text +=
@@ -282,22 +309,25 @@ class Watch {
     float alpha_ref;
     std::memcpy(&alpha_ref, &f.alpha_ref, sizeof(alpha_ref));
     const uint32_t offsets = f.colorcontrol >> 24;
-    char text[640];
+    char text[760];
     std::snprintf(
         text, sizeof(text),
         "FORZA_TEST_A2M: alpha-to-mask combination %u in frame %llu: pixel shader %016llX (writes "
-        "colour 0: %s), vertex shader %016llX, %ux MSAA, offsets %u,%u,%u,%u, RB_COLORCONTROL "
+        "colour 0: %s; host pixel shader: %s), vertex shader %016llX, RB_MODECONTROL EDRAM mode %u "
+        "(%s), %ux MSAA, offsets %u,%u,%u,%u, RB_COLORCONTROL "
         "%08X (alpha test %s, function %u), RB_COLOR_MASK %08X, RB_DEPTHCONTROL %08X, "
         "RB_BLENDCONTROL0 %08X, RB_ALPHA_REF %g, RB_SURFACE_INFO %08X (pitch %u), RB_COLOR_INFO "
         "%08X (base tile %u, format %u); the shaders get %03X",
         index, static_cast<unsigned long long>(frame),
         static_cast<unsigned long long>(f.pixel_shader),
         f.writes_color0 > 0 ? "yes" : (f.writes_color0 == 0 ? "no" : "unknown"),
-        static_cast<unsigned long long>(f.vertex_shader), 1u << ((f.surface_info >> 16) & 3),
-        offsets & 3, (offsets >> 2) & 3, (offsets >> 4) & 3, (offsets >> 6) & 3, f.colorcontrol,
-        (f.colorcontrol & 8) ? "on" : "off", f.colorcontrol & 7, f.color_mask, f.depthcontrol,
-        f.blendcontrol0, double(alpha_ref), f.surface_info, f.surface_info & 0x3FFF, f.color_info,
-        f.color_info & 0x7FF, (f.color_info >> 16) & 0xF, Apply(mode_, alpha_to_mask));
+        f.host_pixel_shader > 0 ? "yes" : (f.host_pixel_shader == 0 ? "no" : "unknown"),
+        static_cast<unsigned long long>(f.vertex_shader), f.edram_mode, EdramModeName(f.edram_mode),
+        1u << ((f.surface_info >> 16) & 3), offsets & 3, (offsets >> 2) & 3, (offsets >> 4) & 3,
+        (offsets >> 6) & 3, f.colorcontrol, (f.colorcontrol & 8) ? "on" : "off", f.colorcontrol & 7,
+        f.color_mask, f.depthcontrol, f.blendcontrol0, double(alpha_ref), f.surface_info,
+        f.surface_info & 0x3FFF, f.color_info, f.color_info & 0x7FF, (f.color_info >> 16) & 0xF,
+        Apply(mode_, alpha_to_mask));
     return text;
   }
 
