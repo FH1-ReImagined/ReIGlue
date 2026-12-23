@@ -235,8 +235,8 @@ void Counts() {
             "named), 3 combinations so far, 3 named"));
   // The combinations with draws in the window, most first, with their last frame.
   CHECK(Has(out[1],
-            "FORZA_TEST_A2M: combination 1: 2 draws in the last 10.0 s, last in frame 11, 2 "
-            "in all"));
+            "FORZA_TEST_A2M: combination 1 (dithered): 2 draws in the last 10.0 s, last in frame "
+            "11, 2 in all"));
   CHECK(Has(out[2], "combination 2: 1 draws in the last 10.0 s, last in frame 11, 1 in all"));
   CHECK(Has(out[3], "combination 3: 1 draws in the last 10.0 s, last in frame 12, 1 in all"));
   // Counted from the last lines: only what ran since, at most kTopLines combinations.
@@ -251,6 +251,20 @@ void Counts() {
             "dithered offsets; 0 of combinations not named), 23 combinations so far"));
   CHECK(out.size() == 1 + a2m::kTopLines);
   CHECK(Has(out[1], "combination 2: 1 draws in the last 10.0 s, last in frame 50, 2 in all"));
+
+  // A rare dithered combination is named although undithered ones have far more draws.
+  a2m::Watch r(a2m::Mode::kLog, 0);
+  for (uint64_t ps = 1; ps <= 10; ++ps)
+    for (int i = 0; i < 100; ++i)
+      r.Draw(Facts(ps, 0, flat), Constant(flat), 5, &line);
+  r.Draw(Facts(99, 0, dith), Constant(dith), 6, &line);
+  out.clear();
+  CHECK(r.TakeLines(10000, &out));
+  CHECK(out.size() == 1 + 1 + a2m::kTopLines);
+  CHECK(Has(out[1],
+            "combination 11 (dithered): 1 draws in the last 10.0 s, last in frame 6, 1 in "
+            "all"));
+  CHECK(Has(out[2], "combination 1: 100 draws"));
 }
 
 void StartLines() {

@@ -11,8 +11,8 @@
 // - `log`: nothing changes. Each new combination (Key) among the draws with alpha to mask on gets
 //   one line, up to kMaxLines; past that the combinations are still counted (up to kMaxKeys) but
 //   not named, and the line that says so comes once. Every 10 s a line counts those draws by MSAA,
-//   and one line each names the combinations with the most draws in those 10 s (at most
-//   kTopLines), with the last frame each was seen in;
+//   and one line each names the combinations with the most draws in those 10 s, with the last
+//   frame each was seen in: the dithered ones first, then the others, at most kTopLines of each;
 // - `off`: as `log`, and the system constant is 0 for every draw. That is not a clean frame: every
 //   draw with alpha to mask on then writes every pixel it covers, whatever its alpha (alpha cards
 //   become solid). It can only show whether alpha to mask makes a pattern, not a right picture;
@@ -91,7 +91,7 @@ constexpr uint32_t kUndithered = 0xAA;
 // Combinations named by a line; combinations counted (named or not), which bounds the memory.
 constexpr uint32_t kMaxLines = 256;
 constexpr uint32_t kMaxKeys = 4096;
-// Combinations named in each 10 s window, by their draws in it.
+// Combinations named in each 10 s window, by their draws in it: dithered ones, then the others.
 constexpr uint32_t kTopLines = 8;
 // Milliseconds between the count lines.
 constexpr int64_t kLineMs = 10000;
@@ -172,7 +172,7 @@ class Watch {
       ++keys_;
       if (named_.size() < kMaxLines) {
         named_.emplace(key, uint32_t(stats_.size()));
-        stats_.push_back(Stat{1, 0, frame});
+        stats_.push_back(Stat{1, 0, frame, Dithered((f.colorcontrol >> 24) & kOffsetsMask)});
         *line = CombinationLine(f, alpha_to_mask, frame, uint32_t(stats_.size()));
       } else {
         others_.insert(key);
@@ -211,16 +211,25 @@ class Watch {
     }
     std::stable_sort(window.begin(), window.end(),
                      [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (size_t k = 0; k < window.size() && k < kTopLines; ++k) {
-      const Stat& s = stats_[window[k].second];
-      char text[200];
-      std::snprintf(text, sizeof(text),
-                    "FORZA_TEST_A2M: combination %u: %llu draws in the last %.1f s, last in frame "
-                    "%llu, %llu in all",
-                    window[k].second + 1, static_cast<unsigned long long>(window[k].first), seconds,
-                    static_cast<unsigned long long>(s.last_frame),
-                    static_cast<unsigned long long>(s.draws));
-      lines->push_back(text);
+    // The dithered combinations first (they are rare: the most drawn are the undithered foliage),
+    // then the others, each at most kTopLines.
+    for (int dithered = 1; dithered >= 0; --dithered) {
+      uint32_t taken = 0;
+      for (size_t k = 0; k < window.size() && taken < kTopLines; ++k) {
+        const Stat& s = stats_[window[k].second];
+        if (s.dithered != bool(dithered))
+          continue;
+        ++taken;
+        char text[220];
+        std::snprintf(text, sizeof(text),
+                      "FORZA_TEST_A2M: combination %u%s: %llu draws in the last %.1f s, last in "
+                      "frame %llu, %llu in all",
+                      window[k].second + 1, s.dithered ? " (dithered)" : "",
+                      static_cast<unsigned long long>(window[k].first), seconds,
+                      static_cast<unsigned long long>(s.last_frame),
+                      static_cast<unsigned long long>(s.draws));
+        lines->push_back(text);
+      }
     }
     line_ms_ = now_ms;
     return true;
@@ -265,6 +274,7 @@ class Watch {
     uint64_t draws;
     uint64_t draws_at_line;
     uint64_t last_frame;
+    bool dithered;  // the combination's own offsets (RB_COLORCONTROL) are dithered
   };
 
   std::string CombinationLine(const DrawFacts& f, uint32_t alpha_to_mask, uint64_t frame,
