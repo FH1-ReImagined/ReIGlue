@@ -38,6 +38,12 @@ set_target_properties(fh1_gpu_profile_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME fh1.gpu_profile COMMAND fh1_gpu_profile_test)
 
+# FH1 (1470, #607): the allocator of the record batches and the deferred command streams (it
+# grows without writing the new elements), header only.
+add_executable(uninitialized_allocator_test uninitialized_allocator_test.cpp)
+target_include_directories(uninitialized_allocator_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME graphics.uninitialized_allocator COMMAND uninitialized_allocator_test)
+
 # FH1 (0681): the picture-test aids' parts without the GPU, header only.
 add_executable(fh1_test_aids_test fh1_test_aids_test.cpp)
 target_include_directories(fh1_test_aids_test PRIVATE ${PROJECT_SOURCE_DIR}/include)

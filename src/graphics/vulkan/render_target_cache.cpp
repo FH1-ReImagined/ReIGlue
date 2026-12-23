@@ -5852,6 +5852,9 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
                                                   stencil_clear_rect_write_ptr);
         stencil_clear_attachment->aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         stencil_clear_attachment->colorAttachment = 0;
+        // FH1 (#607, patch 1470): the whole union (the deferred stream is not zeroed any more;
+        // the stencil clear uses only depthStencil, its first 8 bytes).
+        stencil_clear_attachment->clearValue = {};
         stencil_clear_attachment->clearValue.depthStencil.depth = 0.0f;
         stencil_clear_attachment->clearValue.depthStencil.stencil = 0;
         for (const Transfer& transfer : current_transfers) {

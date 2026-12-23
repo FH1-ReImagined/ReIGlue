@@ -62,6 +62,21 @@ REXCVAR_DEFINE_INT32(forza_native_height, 0, "GPU",
     .range(0, 5040)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+// FH1 (#607, patch 1470): a test setting, to be removed once the saving is measured and the
+// pattern runs have passed. The deferred command streams (Vulkan, Direct3D 12) grow without
+// zeroing the new words (0, the default). 1 zeroes every new word as before 1470, so the two can
+// be alternated inside one run to measure the saving. 2 fills every new word with 0xCD bytes
+// before the command writes it: a field a writer forgets then holds a value that breaks
+// something visibly, instead of a plausible old one or a zero. Read at each submission's start
+// (uninitialized_allocator.h DeferredStreamFillByte).
+REXCVAR_DEFINE_INT32(fh1_deferred_stream_fill, 0, "GPU",
+                     "Testing: how the deferred command streams fill their new words: 0 not at "
+                     "all (default), 1 zeroes as before patch 1470 (to measure it), 2 0xCD bytes "
+                     "(to find a field a command does not write)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload)
+    .debug_only();
+
 // FH1 (#164): seam-safe sampling of the car paint's dirt map (SpirvShaderTranslator::
 // Fh1DirtSeamInterpolator), idea from ReGPU's Forza Motorsport 2 port (MIT).
 REXCVAR_DEFINE_BOOL(fh1_dirt_seam_fix, true, "GPU",
