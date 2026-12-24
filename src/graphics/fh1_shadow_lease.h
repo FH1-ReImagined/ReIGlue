@@ -511,23 +511,49 @@ class State {
         Hit(r, trip_mirrors_);
     }
   }
+  // Whether a page of [start, + length) still holds what the GPU wrote there (a resolve: over a
+  // stale range, the lease's, and its stale bytes) and not what the CPU wrote since: the shared
+  // memory's answer, through the texture cache.
+  using GpuWritten = bool (*)(void* context, uint32_t start, uint32_t length);
   // A texture is loaded from guest memory ([base_start, + base_length) and its mips). The holder
   // of a lease loaded again is a guest reload (in `lease` mode from memory the lease did not
-  // write: a hit); any other texture over a stale range is a hit.
+  // write: a hit); any other texture over a stale range is a hit. Pages of the stale memory the
+  // CPU has written since (the game putting another texture there) hold the CPU's bytes, as they
+  // would in stock: a load of only those is no hit, and once the CPU has written all of it the
+  // range is not stale any more.
   void TextureLoading(const void* texture, uint32_t base_start, uint32_t base_length,
-                      uint32_t mip_start, uint32_t mip_length) {
+                      uint32_t mip_start, uint32_t mip_length, GpuWritten gpu_written = nullptr,
+                      void* context = nullptr) {
     for (Range& r : ranges_) {
-      if (r.holder == texture && texture) {
+      const bool holder = r.holder == texture && texture;
+      if (holder) {
         ++guest_reloads_;
-        if (r.stale)
-          Hit(r, stale_reloads_);
         r.holder = nullptr;
+      }
+      if (!r.stale)
         continue;
+      const bool base = Overlaps(base_start, base_length, r.extent_start, r.extent_length);
+      const bool mips = Overlaps(mip_start, mip_length, r.extent_start, r.extent_length);
+      if (!base && !mips)
+        continue;
+      if (gpu_written) {
+        if (!gpu_written(context, r.extent_start, r.extent_length)) {
+          r.stale = false;
+          ++cpu_rewrites_;
+          continue;
+        }
+        auto part = [&](uint32_t start, uint32_t length) {
+          const uint32_t a = std::max(start, r.extent_start);
+          const uint64_t b =
+              std::min(uint64_t(start) + length, uint64_t(r.extent_start) + r.extent_length);
+          return gpu_written(context, a, uint32_t(b - a));
+        };
+        if (!(base && part(base_start, base_length)) && !(mips && part(mip_start, mip_length)))
+          continue;
       }
-      if (r.stale && (Overlaps(base_start, base_length, r.extent_start, r.extent_length) ||
-                      Overlaps(mip_start, mip_length, r.extent_start, r.extent_length))) {
-        Hit(r, trip_loads_);
-      }
+      if (!holder && !r.retired)
+        LoadHit(texture);
+      Hit(r, holder ? stale_reloads_ : trip_loads_);
     }
   }
   // A texture object is destroyed (evicted, or the cache cleared): a lease it held is dropped.
@@ -593,6 +619,7 @@ class State {
   uint64_t guest_reloads() const { return guest_reloads_; }
   uint64_t stale_reloads() const { return stale_reloads_; }
   uint64_t drops() const { return drops_; }
+  uint64_t cpu_rewrites() const { return cpu_rewrites_; }
   uint64_t write_backs() const { return write_backs_; }
   uint64_t poison_fills() const { return poison_fills_; }
   uint64_t compares_skipped() const { return compares_skipped_; }
@@ -602,6 +629,8 @@ class State {
 
   // Called by the texture cache right after a texture's load is recorded (verify compares it).
   virtual void TextureLoaded(void* /*texture*/) {}
+  // A load hit: which texture it was (Vulkan's logs it).
+  virtual void LoadHit(const void* /*texture*/) {}
 
   // The frame the hits are counted in (for the range's retired line).
   void set_frame(uint64_t frame) { frame_ = frame; }
@@ -653,10 +682,12 @@ class State {
     std::snprintf(part, sizeof(part),
                   " tripwire %llu (loads %llu, resolves %llu, memory exports %llu, fetches %llu, "
                   "mirrors %llu, stale reloads %llu, failed write-backs %llu), reloads after a "
-                  "lease %llu (%llu from stale memory), dropped %llu, written back %llu",
+                  "lease %llu (%llu from stale memory), dropped %llu, written back %llu, stale "
+                  "memory rewritten by the CPU %llu",
                   u(tripwire()), u(trip_loads_), u(trip_resolves_), u(trip_memexports_),
                   u(trip_fetches_), u(trip_mirrors_), u(stale_reloads_), u(failed_write_backs_),
-                  u(guest_reloads_), u(stale_reloads_), u(drops_), u(write_backs_));
+                  u(guest_reloads_), u(stale_reloads_), u(drops_), u(write_backs_),
+                  u(cpu_rewrites_));
     text += part;
     if (poison_) {
       std::snprintf(part, sizeof(part), ", poison fills %llu", u(poison_fills_));
@@ -704,6 +735,7 @@ class State {
   uint64_t trip_mirrors_ = 0, failed_write_backs_ = 0;
   uint64_t guest_reloads_ = 0, stale_reloads_ = 0, drops_ = 0, write_backs_ = 0;
   uint64_t poison_fills_ = 0, compares_skipped_ = 0, compares_incomplete_ = 0;
+  uint64_t cpu_rewrites_ = 0;
 };
 
 // Set by the Vulkan command processor when the switch is on, before its first draw, and cleared

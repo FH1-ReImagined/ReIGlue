@@ -38,6 +38,7 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   void Mirrored(uint32_t start, uint32_t length) { Mirror(start, length); }
 
   void TextureLoaded(void* texture) override;
+  void LoadHit(const void* texture) override;
   // VulkanTextureCache::CreateTexture: whether this texture gets the storage usage, so that the
   // lease writes it with imageStore (vulkan_shadow_lease_write=storage, keep and lease): a k_24_8
   // texture of a listed range, R32_SFLOAT, plain 2D, unscaled.
@@ -104,6 +105,7 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   uint32_t evict_idle_ = 0;
   uint64_t last_range_resolve_ = 0;
   bool idle_evicted_ = false;
+  uint32_t load_hit_lines_ = 0;
   bool failed_ = false;
   VkPipelineLayout lease_layout_ = VK_NULL_HANDLE;
   VkPipeline lease_pipeline_ = VK_NULL_HANDLE;

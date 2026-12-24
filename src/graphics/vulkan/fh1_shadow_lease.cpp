@@ -944,6 +944,21 @@ void Fh1ShadowLease::TextureLoaded(void* texture_pointer) {
   slot->height = f.height;
 }
 
+void Fh1ShadowLease::LoadHit(const void* texture_pointer) {
+  if (!texture_pointer || load_hit_lines_ >= 10)
+    return;
+  ++load_hit_lines_;
+  const auto& texture = *static_cast<const VulkanTextureCache::Texture*>(texture_pointer);
+  const VulkanTextureCache::TextureKey& key = texture.key();
+  REXGPU_WARN(
+      "Shadow lease: a load hit in frame {}: a texture at {:08X} (+{} bytes), format {}, {}x{}x{}, "
+      "dimension {}, pitch {}, mips {}, {}{}",
+      command_processor_.GetCurrentFrame(), key.base_page << 12, texture.GetGuestBaseSize(),
+      uint32_t(key.format), key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
+      uint32_t(key.dimension), uint32_t(key.pitch), uint32_t(key.mip_max_level),
+      key.tiled ? "tiled" : "linear", key.scaled_resolve ? ", scaled" : "");
+}
+
 void Fh1ShadowLease::FrameEnd() {
   // The compares that are done.
   if (stats_mapped_) {
@@ -1035,9 +1050,10 @@ void Fh1ShadowLease::FrameEnd() {
     evict_why = "EVICT_IDLE";
   }
   if (evict_why) {
-    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_{}: an eviction pass in frame {} ({} frames since a "
-                "listed range's last resolve)",
-                evict_why, command_processor_.GetCurrentFrame(), frames() - last_range_resolve_);
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_LEASE_{}: an eviction pass in frame {} ({} frames since a "
+        "listed range's last resolve)",
+        evict_why, command_processor_.GetCurrentFrame(), frames() - last_range_resolve_);
     command_processor_.Fh1EvictionPassForTest();
   }
   // Every 30 s the counts since the start (the game ends with a hard exit when its window

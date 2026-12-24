@@ -461,10 +461,15 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
   // vulkan_shadow_lease is on.
   if (fh1_shadow_lease::State* const lease = fh1_shadow_lease::active) [[unlikely]] {
     const TextureKey& key = texture.key();
-    lease->TextureLoading(&texture, base_outdated ? key.base_page << 12 : 0,
-                          base_outdated ? uint32_t(texture.GetGuestBaseSize()) : 0,
-                          mips_outdated ? key.mip_page << 12 : 0,
-                          mips_outdated ? uint32_t(texture.GetGuestMipsSize()) : 0);
+    lease->TextureLoading(
+        &texture, base_outdated ? key.base_page << 12 : 0,
+        base_outdated ? uint32_t(texture.GetGuestBaseSize()) : 0,
+        mips_outdated ? key.mip_page << 12 : 0,
+        mips_outdated ? uint32_t(texture.GetGuestMipsSize()) : 0,
+        [](void* memory, uint32_t start, uint32_t length) {
+          return static_cast<SharedMemory*>(memory)->IsRangeGpuWritten(start, length);
+        },
+        &shared_memory());
   }
 
   pending_load_out.texture = &texture;

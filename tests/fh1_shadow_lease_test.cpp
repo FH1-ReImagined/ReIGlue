@@ -363,6 +363,42 @@ void StateCounts() {
   CHECK(a.TotalLine().find("alternating every 3 frames") != std::string::npos);
 }
 
+// The CPU writing the stale memory (the game streaming another texture there): those pages hold
+// the CPU's bytes in stock too, so loading only them is no hit.
+void CpuRewrites() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, other = 0;
+  struct Pages {
+    uint32_t cpu_start, cpu_end;  // the CPU wrote [cpu_start, cpu_end) since the lease
+  } pages{start, start + length / 2};
+  const sl::State::GpuWritten gpu_written = +[](void* context, uint32_t s, uint32_t l) {
+    const Pages& p = *static_cast<const Pages*>(context);
+    return s < p.cpu_start || uint64_t(s) + l > p.cpu_end;
+  };
+  sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+  s.Leased(0, &holder, start, length, true);
+  s.TextureLoading(&other, start + 0x1000, 0x80000, 0, 0, gpu_written, &pages);
+  CHECK(s.tripwire() == 0 && s.ranges()[0].stale && s.Leasable(0));
+  // A load that reaches the half still holding the lease's stale bytes: a hit.
+  sl::State t(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+  t.Leased(0, &holder, start, length, true);
+  t.TextureLoading(&other, start + length / 2 - 0x1000, 0x2000, 0, 0, gpu_written, &pages);
+  CHECK(t.tripwire() == 1 && t.trip_loads() == 1 && !t.Leasable(0));
+  // The holder reloaded over the stale half: a stale reload.
+  sl::State h(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+  h.Leased(0, &holder, start, length, true);
+  h.TextureLoading(&holder, start, length, 0, 0, gpu_written, &pages);
+  CHECK(h.tripwire() == 1 && h.stale_reloads() == 1 && h.guest_reloads() == 1);
+  // The CPU wrote all of it: not stale any more, nothing is a hit, and that is counted.
+  pages.cpu_end = start + length;
+  s.TextureLoading(&holder, start, length, 0, 0, gpu_written, &pages);
+  CHECK(s.tripwire() == 0 && !s.ranges()[0].stale && s.cpu_rewrites() == 1 &&
+        s.guest_reloads() == 1 && !s.ranges()[0].holder);
+  s.TextureLoading(&other, start, length, 0, 0, gpu_written, &pages);
+  CHECK(s.tripwire() == 0 && s.cpu_rewrites() == 1);
+  CHECK(s.TotalLine().find("stale memory rewritten by the CPU 1") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -372,6 +408,7 @@ int main() {
   Owner();
   Textures();
   StateCounts();
+  CpuRewrites();
   std::printf("shadow lease: all checks passed\n");
   return 0;
 }
