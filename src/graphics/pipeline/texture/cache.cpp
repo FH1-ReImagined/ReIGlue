@@ -284,8 +284,9 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
   bool destroyed_any = false;
   // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT and _EVICT_IDLE): this pass evicts as
   // under the hard limit.
-  const bool fh1_evict_pass = fh1_evict_pass_;
-  fh1_evict_pass_ = false;
+  const bool fh1_evict_pass = fh1_evict_pass_ && completed_submission_index >= fh1_evict_after_;
+  if (fh1_evict_pass)
+    fh1_evict_pass_ = false;
   uint32_t fh1_evicted = 0;
   while (texture_used_first_ != nullptr) {
     uint64_t total_host_memory_usage_mb =

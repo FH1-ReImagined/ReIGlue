@@ -39,6 +39,9 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
 
   void TextureLoaded(void* texture) override;
   void LoadHit(const void* texture) override;
+  // FORZA_TEST_SHADOW_LEASE_EVICT_ON: whether the closed frame now gets an eviction pass with the
+  // GPU idle (the command processor awaits it).
+  bool TakeFrameEviction();
   // VulkanTextureCache::CreateTexture: whether this texture gets the storage usage, so that the
   // lease writes it with imageStore (vulkan_shadow_lease_write=storage, keep and lease): a k_24_8
   // texture of a listed range, R32_SFLOAT, plain 2D, unscaled.
@@ -105,6 +108,11 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   uint32_t evict_idle_ = 0;
   uint64_t last_range_resolve_ = 0;
   bool idle_evicted_ = false;
+  // FORZA_TEST_SHADOW_LEASE_EVICT_ON: the file, the frames of passes it starts and those left.
+  std::string evict_on_;
+  uint32_t evict_on_frames_ = 0, evict_on_left_ = 0;
+  bool evict_on_skip_ = false;  // FORZA_TEST_SHADOW_LEASE_EVICT_ON_SKIP
+  uint64_t skipped_resolves_ = 0;
   uint32_t load_hit_lines_ = 0;
   bool failed_ = false;
   VkPipelineLayout lease_layout_ = VK_NULL_HANDLE;

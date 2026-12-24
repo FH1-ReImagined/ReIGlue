@@ -117,8 +117,9 @@ def test_off_each_place_tests_the_pointer_once():
     # Every use of the pointer in the command processor, so that a new one (per draw) fails here:
     # made (1), the device-lost report (2), deleted and nulled (2), the swap (2), a vertex buffer
     # that is not in sync (2), a draw's memory export (3), IssueCopy's readback mode (2), the UI
-    # mirror (3: the leased resolve's skip, the count), the readback path's write-back (1).
-    assert cp.count("fh1_shadow_lease_") == 18, cp.count("fh1_shadow_lease_")
+    # mirror (3: the leased resolve's skip, the count), the readback path's write-back (1), the
+    # closed frame's test eviction (2).
+    assert cp.count("fh1_shadow_lease_") == 20, cp.count("fh1_shadow_lease_")
     assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
     assert ("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->SharedRead(vfetch_constant.address"
             "<<2,vfetch_constant.size<<2);}") in cp

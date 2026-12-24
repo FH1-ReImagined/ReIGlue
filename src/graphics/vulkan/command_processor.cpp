@@ -7096,6 +7096,12 @@ bool VulkanCommandProcessor::Fh1CreateRenderCaches(uint32_t draw_resolution_scal
 }
 
 void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT_ON): at this closed frame, an eviction pass
+  // with the GPU idle, so every texture the frame used can go.
+  if (fh1_shadow_lease_ && fh1_shadow_lease_->TakeFrameEviction()) [[unlikely]] {
+    Fh1EvictionPassForTest();
+    AwaitAllQueueOperationsCompletion();
+  }
   const std::string request = rex::cvar::GetFlagByName("fh1_graphics_request");
   if (request.empty() || request == fh1_last_graphics_request_) return;
   fh1_last_graphics_request_ = request;
