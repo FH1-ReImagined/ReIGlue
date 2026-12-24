@@ -282,23 +282,15 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       REXCVAR_GET(texture_cache_memory_limit_hard) + limit_scaled_resolve_add_mb;
   uint32_t limit_soft_lifetime = REXCVAR_GET(texture_cache_memory_limit_soft_lifetime) * 1000;
   bool destroyed_any = false;
-  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT): one texture destroyed as an eviction
-  // would, once the GPU is done with it.
-  if (fh1_evict_pending_) [[unlikely]] {
-    auto it = textures_.find(fh1_evict_key_);
-    if (it == textures_.end()) {
-      fh1_evict_pending_ = false;
-    } else if (it->second->last_usage_submission_index() <= completed_submission_index) {
-      fh1_evict_pending_ = false;
-      destroyed_any = true;
-      ResetTextureBindings();
-      textures_.erase(it);
-    }
-  }
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT and _EVICT_IDLE): this pass evicts as
+  // under the hard limit.
+  const bool fh1_evict_pass = fh1_evict_pass_;
+  fh1_evict_pass_ = false;
+  uint32_t fh1_evicted = 0;
   while (texture_used_first_ != nullptr) {
     uint64_t total_host_memory_usage_mb =
         (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
-    bool limit_hard_exceeded = total_host_memory_usage_mb > limit_hard_mb;
+    bool limit_hard_exceeded = fh1_evict_pass || total_host_memory_usage_mb > limit_hard_mb;
     if (total_host_memory_usage_mb <= limit_soft_mb && !limit_hard_exceeded) {
       break;
     }
@@ -324,6 +316,7 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
       ++cost.textures_evicted;
       cost.texture_evicted_bytes += texture->GetHostMemoryUsage();
+      ++fh1_evicted;
     }
     auto found_texture_it = textures_.find(texture->key());
     assert_true(found_texture_it != textures_.end());
@@ -335,6 +328,9 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
   }
   if (destroyed_any) {
     COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
+  }
+  if (fh1_evict_pass) [[unlikely]] {
+    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_EVICT: the eviction pass evicted {} textures", fh1_evicted);
   }
 }
 

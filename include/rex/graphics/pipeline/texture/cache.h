@@ -380,12 +380,10 @@ class TextureCache {
   }
   // Whether texture packs are on or not looked up yet (a replaced texture is not its memory).
   bool Fh1TexturePacksMayReplace() const { return packs_state_ != 0; }
-  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT): the texture of this key is destroyed at
-  // the next CompletedSubmissionUpdated after the GPU is done with it, as an eviction would.
-  void Fh1EvictForTest(const TextureKey& key) {
-    fh1_evict_key_ = key;
-    fh1_evict_pending_ = true;
-  }
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT and _EVICT_IDLE): the next
+  // CompletedSubmissionUpdated evicts as under the hard memory limit (every texture the GPU is
+  // done with), and logs what it evicted.
+  void Fh1EvictionPassForTest() { fh1_evict_pass_ = true; }
 
  protected:
   // Rules of data access in load shaders:
@@ -776,8 +774,7 @@ class TextureCache {
   };
   std::vector<ResolveTarget> resolve_targets_;
   // FH1 (1580, test only): Fh1EvictForTest's request.
-  TextureKey fh1_evict_key_{};
-  bool fh1_evict_pending_ = false;
+  bool fh1_evict_pass_ = false;
   // Counts for the log.
   uint64_t resolve_into_current_count_ = 0;
   uint64_t resolve_into_current_rows_ = 0;

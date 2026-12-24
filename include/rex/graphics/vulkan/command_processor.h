@@ -167,6 +167,12 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   // Returns the deferred drawing command list for the currently open
   // submission.
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT and _EVICT_IDLE): an eviction pass of the
+  // texture caches (both with the scene/UI split) at their next CompletedSubmissionUpdated.
+  void Fh1EvictionPassForTest() {
+    if (texture_cache_) texture_cache_->Fh1EvictionPassForTest();
+    if (fh1_other_textures_) fh1_other_textures_->Fh1EvictionPassForTest();
+  }
   DeferredCommandBuffer& deferred_command_buffer() {
     assert_true(submission_open_);
     return deferred_command_buffer_;

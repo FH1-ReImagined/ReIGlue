@@ -100,6 +100,10 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   VulkanCommandProcessor& command_processor_;
   bool readback_fast_ = false;
   uint32_t evict_ = 0;  // FORZA_TEST_SHADOW_LEASE_EVICT: every n frames
+  // FORZA_TEST_SHADOW_LEASE_EVICT_IDLE: once the listed ranges have had no resolve for n frames.
+  uint32_t evict_idle_ = 0;
+  uint64_t last_range_resolve_ = 0;
+  bool idle_evicted_ = false;
   bool failed_ = false;
   VkPipelineLayout lease_layout_ = VK_NULL_HANDLE;
   VkPipeline lease_pipeline_ = VK_NULL_HANDLE;

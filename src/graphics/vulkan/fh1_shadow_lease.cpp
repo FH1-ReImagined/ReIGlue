@@ -229,6 +229,7 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   };
   const uint32_t alternate = frames_of("FORZA_TEST_SHADOW_LEASE_ALTERNATE");
   const uint32_t evict = frames_of("FORZA_TEST_SHADOW_LEASE_EVICT");
+  const uint32_t evict_idle = frames_of("FORZA_TEST_SHADOW_LEASE_EVICT_IDLE");
   const uint32_t trip = mode == sl::Mode::kLease ? frames_of("FORZA_TEST_SHADOW_LEASE_TRIP") : 0;
   const std::string write = REXCVAR_GET(vulkan_shadow_lease_write);
   if (write != "copy" && write != "storage") {
@@ -239,13 +240,14 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   lease->storage_ = write != "copy" && mode != sl::Mode::kVerify;
   lease->verify_storage_ = write != "copy" && mode == sl::Mode::kVerify;
   lease->trip_frame_ = trip;
+  lease->evict_idle_ = evict_idle;
   lease->bias_ = perturb == sl::Perturb::kDepthPlus2 && mode != sl::Mode::kVerify ? 2 : 0;
   std::string list;
   for (uint32_t base : ranges)
     list += fmt::format("{}{:08X}", list.empty() ? "" : ", ", base);
   REXGPU_WARN(
       "Shadow lease on (vulkan_shadow_lease={}, write {}): the sun shadow map resolves to {} are "
-      "written into their k_24_8 textures from the host depth{}{}{}{}{}{}",
+      "written into their k_24_8 textures from the host depth{}{}{}{}{}{}{}",
       sl::ModeName(mode), write != "copy" ? "storage" : "copy", list,
       mode == sl::Mode::kVerify ? ", and compared with the stock load"
       : mode == sl::Mode::kKeep ? " (the copy to guest memory still runs)"
@@ -260,10 +262,15 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
                               "turn, every {} frames, stock first)",
                               alternate, sl::ModeName(mode), alternate)
                 : std::string(),
-      evict ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_EVICT={} (the first range's texture "
-                          "evicted every {} frames)",
+      evict ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_EVICT={} (an eviction pass of the "
+                          "texture cache as under its hard memory limit every {} frames)",
                           evict, evict)
             : std::string(),
+      evict_idle ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_EVICT_IDLE={} (an eviction pass "
+                               "of the texture cache as under its hard memory limit once the "
+                               "listed ranges have had no resolve for {} frames)",
+                               evict_idle, evict_idle)
+                 : std::string(),
       (trip ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_TRIP={} (the first lease "
                           "from that frame on is followed by a reload of its "
                           "texture from the memory it left: a tripwire hit)",
@@ -1016,13 +1023,22 @@ void Fh1ShadowLease::FrameEnd() {
                 effective_mode() == Mode::kOff ? "stock" : sl::ModeName(mode()),
                 command_processor_.GetCurrentFrame() + 1, TotalLine());
   }
-  // FORZA_TEST_SHADOW_LEASE_EVICT: the first range's texture evicted, as the cache would.
-  if (evict_ && frames() % evict_ == 0 && !ranges().empty() && ranges()[0].holder) {
-    auto& texture =
-        *static_cast<VulkanTextureCache::Texture*>(const_cast<void*>(ranges()[0].holder));
-    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_EVICT: {:08X}'s texture evicted in frame {}", bases()[0],
-                command_processor_.GetCurrentFrame());
-    texture.texture_cache().Fh1EvictForTest(texture.key());
+  // FORZA_TEST_SHADOW_LEASE_EVICT and _EVICT_IDLE: an eviction pass of the texture caches as
+  // under their hard memory limit (every texture the GPU is done with goes, as a real eviction
+  // under memory pressure would), every n frames or once the listed ranges have had no resolve for
+  // n frames (a menu: the moment a real eviction is most likely).
+  const char* evict_why = nullptr;
+  if (evict_ && frames() % evict_ == 0)
+    evict_why = "EVICT";
+  if (evict_idle_ && !idle_evicted_ && frames() - last_range_resolve_ >= evict_idle_) {
+    idle_evicted_ = true;
+    evict_why = "EVICT_IDLE";
+  }
+  if (evict_why) {
+    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_{}: an eviction pass in frame {} ({} frames since a "
+                "listed range's last resolve)",
+                evict_why, command_processor_.GetCurrentFrame(), frames() - last_range_resolve_);
+    command_processor_.Fh1EvictionPassForTest();
   }
   // Every 30 s the counts since the start (the game ends with a hard exit when its window
   // closes, so a line at shutdown is not always written).
@@ -1102,6 +1118,8 @@ bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
   if (range < 0)
     return false;
   set_frame(command_processor_.GetCurrentFrame());
+  last_range_resolve_ = frames();  // FORZA_TEST_SHADOW_LEASE_EVICT_IDLE
+  idle_evicted_ = false;
   // A range with a tripwire hit is no longer leased: kept (exact for any reader).
   if (mode == sl::Mode::kLease && !Leasable(range))
     mode = sl::Mode::kKeep;
