@@ -120,10 +120,10 @@ def test_off_each_place_tests_the_pointer_once():
     # made (1), the device-lost report (2), deleted and nulled (2), the swap (2), a vertex buffer
     # that is not in sync (2), a draw's memory export (3), IssueCopy's readback mode (2), the UI
     # mirror (3: the leased resolve's skip, the count), the readback path's write-back (1), the
-    # closed frame's test eviction (2), the live graphics change's copy (4: the test, the copy, its
-    # refusal's discard), the discards when the change does not happen (2 + 2) and its test
-    # request (2).
-    assert cp.count("fh1_shadow_lease_") == 30, cp.count("fh1_shadow_lease_")
+    # closed frame's test eviction (2), the live graphics change's copy (5: the test, the copy, its
+    # failure's discard, the write-back instead), the discards when the change does not happen
+    # (2 + 2) and its test request (2).
+    assert cp.count("fh1_shadow_lease_") == 31, cp.count("fh1_shadow_lease_")
     assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
     assert ("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->SharedRead(vfetch_constant.address"
             "<<2,vfetch_constant.size<<2);}") in cp
@@ -156,8 +156,9 @@ def test_direct3d_12_only_meets_the_null_test():
     test = "if(fh1_shadow_lease::State*constlease=fh1_shadow_lease::active)[[unlikely]]{"
     # The texture cache's eviction walk reads it once a pass (its keep test is a null test too).
     walk = {TEXTURES: 1}
-    # And the texture cache names the walk's template and the page test's type.
-    names = {TEXTURES: ["fh1_shadow_lease::EvictionWalk(", "fh1_shadow_lease::State::GpuWritten"]}
+    # And the texture cache names the walk's template, the page test's type and the key's facts.
+    names = {TEXTURES: ["fh1_shadow_lease::EvictionWalk(", "fh1_shadow_lease::State::GpuWritten",
+                        "fh1_shadow_lease::TextureFacts"]}
     for path in shared:
         flat = code(path)
         extra = walk.get(path, 0)
@@ -219,13 +220,18 @@ def test_a_cache_teardown_copies_and_the_next_load_is_served():
     cp = code(VULKAN)
     apply = body(cp, "voidVulkanCommandProcessor::Fh1ApplyGraphicsRequest()")
     save = ("if(fh1_shadow_lease_&&fh1_shadow_lease_->HasStaleHolders())[[unlikely]]{"
-            "if(!BeginSubmission(false)||!fh1_shadow_lease_->SaveHolders()){"
+            "constboolbegun=BeginSubmission(false);"
+            "if(!begun||!fh1_shadow_lease_->SaveHolders()){"
             "fh1_shadow_lease_->DiscardSaved();")
     assert save in apply
-    # A copy that could not be made refuses the change, before anything is torn down.
+    # A copy that could not be made: the write-back from the texture instead; only when that
+    # fails too is the change refused, before anything is torn down, in plain words.
     refused = apply[apply.index(save):]
+    fallback = "if(!begun||!fh1_shadow_lease_->WriteBackHolders()){"
+    assert refused.startswith(save + fallback)
     refused = refused[: refused.index("return;}") + 8]
-    assert 'result("error:couldnotkeeptheshadowmap;previoussettingskept");' in refused
+    assert ('result("Couldnotapplythechangerightnow.Theprevioussettingsarekept.Tryagain.");'
+            in refused)
     assert "REXGPU_ERROR(" in refused
     # The copy is recorded before the wait, and the wait comes before the old caches go.
     assert apply.index(save) < apply.index("if(!AwaitAllQueueOperationsCompletion()){")
@@ -263,10 +269,25 @@ def test_a_cache_teardown_copies_and_the_next_load_is_served():
     assert "r.saved=false;" in body(header, "voidStockWrote(")
     assert "r.saved=false;" in body(header, "staticvoidEndStale(Range&r)")
     assert "r.saved=false;" in body(header, "voidHit(Range&r,uint64_t&kind)")
-    # SaveHolders' failures say so and make it false.
+    # SaveHolders' failures say so and make it false; it skips retired ranges.
     save_holders = body(lease, "boolFh1ShadowLease::SaveHolders()")
     assert save_holders.count("all=false;") == 3
     assert save_holders.count("REXGPU_ERROR(") == 3
+    assert "if(!r.stale||!r.holder||r.retired)continue;" in save_holders
+    # The write-back instead: for each stale holder that is not retired, a whole lease only; the
+    # range then not stale, with the written-back mark; every failure says so and makes it false.
+    holders = body(lease, "boolFh1ShadowLease::WriteBackHolders()")
+    assert "if(!r.stale||!r.holder||r.retired)continue;" in holders
+    assert "WriteBackAllowed(int(i))&&WriteBackHolder(int(i),r.holder);" in holders
+    assert "WrittenBackForTeardown(int(i),facts);" in holders
+    assert holders.count("all=false;") == 2 and holders.count("REXGPU_ERROR(") == 2
+    assert "returnr.stale&&r.whole&&r.holder&&!r.retired;" in body(header, "boolWriteBackAllowed(intrange)const")
+    teardown = body(header, "voidWrittenBackForTeardown(intrange,constTextureFacts&t)")
+    assert "EndStale(r);MarkWrittenBack(r,&t);r.holder=nullptr;" in teardown
+    # The gate of the copy skips retired ranges (their copy is never served); the eviction keep
+    # does not (between a retire and the next resolve the holder has the only right texels).
+    assert "if(r.stale&&r.holder&&!r.retired)returntrue;" in body(header, "boolHasStaleHolders()const")
+    assert "if(r.stale&&r.holder==texture)returntrue;" in body(header, "boolPinned(constvoid*texture)const")
 
 
 def test_one_holder_per_range():
@@ -282,8 +303,9 @@ def test_the_write_back_after_a_cpu_write():
     header = code(HEADER)
     loading = body(header, "voidTextureLoading(")
     # Only for the holder, from a whole lease, when the CPU wrote part (not all, not none) of it.
-    wb = ("if(holder&&r.whole&&!gpu_written(context,r.extent_start,r.extent_length,true)&&"
-          "WriteBackHolder(int(i),texture)){EndStale(r);++holder_write_backs_;continue;}")
+    # Never for a retired range: its pages may hold another writer's bytes.
+    wb = ("if(holder&&r.whole&&!r.retired&&!gpu_written(context,r.extent_start,r.extent_length,true)&&"
+          "WriteBackHolder(int(i),texture)){EndStale(r);MarkWrittenBack(r,facts);++holder_write_backs_;continue;}")
     assert wb in loading
     assert loading.index("if(!gpu_written(context,r.extent_start,r.extent_length,false)){") < loading.index(wb)
     assert loading.index(wb) < loading.index("Hit(r,holder?stale_reloads_:trip_loads_);")
@@ -303,7 +325,19 @@ def test_the_write_back_after_a_cpu_write():
     assert "if(offset<pc.range.y||offset>=pc.range.z){return;}" in shader
     lease = code(LEASE)
     holder = body(lease, "boolFh1ShadowLease::WriteBackHolder(")
-    assert "if(!shared_memory.IsRangeAllGpuWritten(base+offset,length))continue;" in holder
+    assert "if(!r.stale||r.retired||base!=r.extent_start||" in holder
+    # The host page walk from the page holding the base, each step inside one host page.
+    assert "sl::PageSteps(base,r.extent_length,page,[&](uint32_tstart,uint32_tlength){" in holder
+    assert "if(!shared_memory.IsRangeAllGpuWritten(start,length))return;" in holder
+    steps = body(header, "uint32_tPageSteps(uint32_tstart,uint32_tlength,uint32_tpage,F&&f)")
+    assert "for(uint64_tp=uint64_t(start)&~uint64_t(page-1);p<end;p+=page){" in steps
+    # The texture's key reaches the state at every load (a load by another key over written-back
+    # memory is a hit).
+    prepare = body(code(TEXTURES), "boolTextureCache::PrepareTextureLoad(")
+    assert "gpu_written,&shared_memory(),&facts);" in prepare
+    # A hit always gets its TRIPWIRE line; the reloads that are no hit have their own budget.
+    frame_end = body(lease, "voidFh1ShadowLease::FrameEnd()")
+    assert "if(hits||(reloads&&reload_lines_<10)){" in frame_end
     assert "shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,{base,r.extent_length});" in holder
 
 

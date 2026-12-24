@@ -58,10 +58,18 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   // submission and waits for it before the teardown). The new cache's first load of the range is
   // written from the copy (ServeCheck, ServeLoad). False when a copy could not be made (the image
   // allocation failed, the texture's layout is not known, FORZA_TEST_SHADOW_LEASE_SAVE_FAIL): then
-  // the command processor refuses the change (the old caches stay, so the texture stays too), as
-  // the range's bytes cannot be written back at a closed frame (the write-back runs the resolve
-  // again, which needs its registers and the render target as they were at the lease).
+  // the command processor writes the textures back instead (WriteBackHolders). Retired ranges are
+  // skipped (State::HasStaleHolders).
   bool SaveHolders();
+  // The fallback when SaveHolders failed: each stale holder's texels written back into guest
+  // memory from the texture (WriteBackHolder; a whole lease of a range that is not retired), so
+  // the range is not stale and the new cache loads the texture from memory. False when one of
+  // them could not be (the last lease did not write all of it, the GPU objects,
+  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2): then the command processor refuses the change (the old
+  // caches stay, so the texture stays too). This is not the readback path's write-back, which
+  // runs the resolve again from its registers and render target, which later draws have changed
+  // by a closed frame.
+  bool WriteBackHolders();
   int ServeCheck(void* texture, GpuWritten gpu_written, void* context) override;
   void ServeLoad(void* texture, int range) override;
   // The holder's texels into the pages of its stale extent that still hold what the GPU wrote
@@ -141,6 +149,7 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   uint32_t apply_idle_ = 0;
   bool idle_applied_ = false;
   std::string apply_request_;
+  std::string apply_waiting_;  // the request whose result is not logged yet
   uint32_t apply_count_ = 0;
   bool LeaseTexture(const VulkanTextureCache::TextureKey& key, VkFormat format) const;
   // The copies SaveHolders made, one per range (State::Range::saved says whether one may be used).
@@ -153,7 +162,9 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   };
   std::vector<Saved> saved_;
   bool served_logged_ = false, kept_logged_ = false;
-  bool save_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL
+  bool save_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=1 or 2
+  bool write_back_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2
+  bool for_teardown_ = false;     // WriteBackHolder called by WriteBackHolders (its line)
   // FORZA_TEST_SHADOW_LEASE_CPU_WRITE: every n-th resolve of a listed range is followed by a CPU
   // write (as the shared memory sees one) of one page in the middle of its memory.
   uint32_t cpu_write_ = 0;
@@ -236,7 +247,7 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   uint64_t incomplete_ = 0;  // compares whose groups did not all run (must stay 0)
   int64_t line_ms_ = 0;
   uint64_t logged_tripwire_ = 0, logged_reloads_ = 0, logged_write_backs_ = 0;
-  uint32_t trip_lines_ = 0;
+  uint32_t reload_lines_ = 0;  // the "loaded again (no hit)" lines (a TRIPWIRE line has none)
 };
 
 }  // namespace rex::graphics::vulkan

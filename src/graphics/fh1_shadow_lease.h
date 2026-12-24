@@ -42,22 +42,33 @@
 //   drew, so it must never be loaded again from memory:
 //   - the texture cache's eviction (memory over its limits, a menu that leaves the map unused)
 //     keeps it (Pinned), until the range's next stock write or write-back, a reload of it, a
-//     cache teardown or a device loss;
+//     cache teardown or a device loss; also after a retire, until the range's next (stock)
+//     resolve: until then the texture is still the only place with the right texels;
 //   - the live graphics change, which replaces the caches, copies it first, and the new cache's
 //     first load of the same texture is written from that copy (ServeCheck, ServeLoad): once, only
 //     if no page of the range was written by the CPU since, only while the range is not retired
 //     and nothing has written it since (a lease, a stock write or a write-back ends the copy), and
-//     counted only once that texture is up to date. When the copy cannot be made, the change is
-//     refused with an error (the old caches and the texture stay): the bytes cannot be written
-//     back at a closed frame, since the write-back runs the resolve again from its registers and
-//     render target, which later draws have changed;
+//     counted only once that texture is up to date. A retired range is not copied (its copy would
+//     never be served). When the copy cannot be made, the texture's texels are written back into
+//     guest memory instead (WriteBackHolder, below; a whole lease of a range that is not retired),
+//     the range is then not stale, and the change goes ahead: the new cache loads the texture from
+//     that memory. Only when that fails too is the change refused (the old caches and the texture
+//     stay; the graphics screen says so in plain words, the log says why);
 //   - a CPU write into part of the range (the map screen) makes the texture out of date: before
 //     its reload, its texels are written back into the pages that still hold the lease's stale
-//     bytes (the depth in bits 8...31 as the copy lays it out, the stencil bits, which the load
-//     shifts out, 0), so the reload reads what stock would, the CPU's bytes and the resolve's; the
-//     range is then not stale (leased again from its next resolve), counted as "written back from
-//     the texture after a CPU write", not as a hit. Only after a lease of the whole texture; else,
-//     or if that write-back cannot be made, it is a stale reload, a hit;
+//     bytes (the depth in bits 8...31 as the copy lays it out, the stencil byte, which the load
+//     shifts out, 0), so the reload reads the texels stock would, the CPU's bytes and the
+//     resolve's; the range is then not stale (leased again from its next resolve), counted as
+//     "written back from the texture after a CPU write", not as a hit. Only after a lease of the
+//     whole texture, and never for a retired range (its GPU-written pages may hold another
+//     writer's bytes by then); else, or if that write-back cannot be made, it is a stale reload,
+//     a hit. The walk over the pages goes in host pages from the page holding the base, so a
+//     16 KB-page host with a 4 KB aligned base is walked right (PageSteps);
+//   - a write-back from the texture (either of the two above) is exact for the texture, not for
+//     the memory: the low byte of each word is 0 where stock has the stencil. Until the range's
+//     next stock write or lease, a texture load over those pages by another key (another format
+//     or size) is a tripwire hit, as a load over stale memory is (Range::written_back); the
+//     texture's own key reloads its texels exactly;
 //   - nothing else destroys a texture while the game runs: ClearCaches has no caller on Vulkan
 //     (and it would drop the shared memory, stock's resolved bytes with it), the split's cache
 //     swap destroys nothing, shutdown and a device loss end the frames.
@@ -436,6 +447,15 @@ class State {
     // write-back ends it). `saved_texture` is what the copy was made of.
     bool saved = false;
     TextureFacts saved_texture;
+    // `lease`: the holder's texels were written back into guest memory (WriteBackHolder: after a
+    // CPU write into part of the range, or at a live graphics change whose copy failed), until the
+    // range's next stock write or lease. That memory reloads the holder's texture exactly, but it
+    // is not stock's memory: the low byte of each word is 0 where stock has the stencil. So while
+    // this is set, a texture load over those pages by another key than `written_back_texture`'s
+    // (another format or size) is a tripwire hit, as a load over stale memory is; a reload of the
+    // holder's own key is not.
+    bool written_back = false;
+    TextureFacts written_back_texture;
     uint64_t leases = 0;  // keep/lease: textures written; verify: private writes
     uint64_t refusals[kRefusals] = {};
     uint64_t compares = 0, texels = 0, mismatches = 0;
@@ -503,6 +523,7 @@ class State {
     r.holder = nullptr;
     r.whole = false;
     r.saved = false;  // the copy is older than this write
+    r.written_back = false;
   }
   // keep/lease: the lease wrote `texture` for a resolve of [start, + length). `whole`: that is
   // all of the texture's base level, from its first byte (see Range::whole).
@@ -512,6 +533,7 @@ class State {
     ++r.leases;
     r.holder = texture;
     r.saved = false;  // the copy is older than this lease
+    r.written_back = false;
     if (stale) {
       // The union with what was stale already (the atlas leases one quadrant at a time).
       if (r.stale && r.extent_length) {
@@ -564,21 +586,25 @@ class State {
   // stale range, the lease's, and its stale bytes) and not what the CPU wrote since: `all` false,
   // at least one page; true, every page. The shared memory's answer, through the texture cache.
   using GpuWritten = bool (*)(void* context, uint32_t start, uint32_t length, bool all);
-  // A texture is loaded from guest memory ([base_start, + base_length) and its mips). The holder
-  // of a lease loaded again is a guest reload (in `lease` mode from memory the lease did not
-  // write: a hit); any other texture over a stale range is a hit. Pages of the stale memory the
-  // CPU has written since (the game putting another texture there) hold the CPU's bytes, as they
-  // would in stock: a load of only those is no hit, and once the CPU has written all of it the
-  // range is not stale any more. When the holder itself is loaded again because the CPU wrote
-  // part of the range (the map screen's texture), its image still holds what the lease wrote:
-  // the pages still holding the lease's stale bytes are written back from it into guest memory
-  // first (WriteBackHolder), so the reload reads what stock would (the CPU's bytes where the CPU
-  // wrote, the resolve's elsewhere), and the range is not stale any more (leased again from its
-  // next resolve): counted on its own, not a hit. Without a whole lease or when the write-back
-  // cannot be made, it is the stale reload it was.
+  // A texture is loaded from guest memory ([base_start, + base_length) and its mips); `facts` is
+  // what its key says (format, size, base, pitch, endian; null: not known, taken as another
+  // key). The holder of a lease loaded again is a guest reload (in `lease` mode from memory the
+  // lease did not write: a hit); any other texture over a stale range is a hit. Pages of the
+  // stale memory the CPU has written since (the game putting another texture there) hold the
+  // CPU's bytes, as they would in stock: a load of only those is no hit, and once the CPU has
+  // written all of it the range is not stale any more. When the holder itself is loaded again
+  // because the CPU wrote part of the range (the map screen's texture), its image still holds
+  // what the lease wrote: the pages still holding the lease's stale bytes are written back from
+  // it into guest memory first (WriteBackHolder), so the reload reads the texels stock would
+  // (the CPU's bytes where the CPU wrote, the resolve's elsewhere), and the range is not stale
+  // any more (leased again from its next resolve): counted on its own, not a hit. Exact for the
+  // texture, not for the memory (the stencil byte is 0): Range::written_back. Never for a
+  // retired range (after a hit by another resolve or a memory export, its GPU-written pages may
+  // hold the other writer's bytes, which the old texels must not overwrite), nor without a whole
+  // lease or when the write-back cannot be made: then it is the stale reload it was.
   void TextureLoading(const void* texture, uint32_t base_start, uint32_t base_length,
                       uint32_t mip_start, uint32_t mip_length, GpuWritten gpu_written = nullptr,
-                      void* context = nullptr) {
+                      void* context = nullptr, const TextureFacts* facts = nullptr) {
     for (size_t i = 0; i < ranges_.size(); ++i) {
       Range& r = ranges_[i];
       const bool holder = r.holder == texture && texture;
@@ -586,31 +612,51 @@ class State {
         ++guest_reloads_;
         r.holder = nullptr;
       }
-      if (!r.stale)
+      if (!r.stale && !r.written_back)
         continue;
       const bool base = Overlaps(base_start, base_length, r.extent_start, r.extent_length);
       const bool mips = Overlaps(mip_start, mip_length, r.extent_start, r.extent_length);
       if (!base && !mips)
         continue;
+      // Whether the load reaches a page of the extent that still holds what the GPU wrote (the
+      // lease's stale bytes, or the write-back's); without the shared memory's answer, yes.
+      auto part = [&](uint32_t start, uint32_t length) {
+        if (!gpu_written)
+          return true;
+        const uint32_t a = std::max(start, r.extent_start);
+        const uint64_t b =
+            std::min(uint64_t(start) + length, uint64_t(r.extent_start) + r.extent_length);
+        return gpu_written(context, a, uint32_t(b - a), false);
+      };
+      const bool gpu_pages = (base && part(base_start, base_length)) ||
+                             (mips && part(mip_start, mip_length));
+      if (!r.stale) {
+        // Written back: the holder's own key reloads its texels exactly; any other key over the
+        // pages the write-back wrote would read words whose stencil byte is not stock's.
+        if (!gpu_pages || (facts && SameKey(*facts, r.written_back_texture)))
+          continue;
+        if (!r.retired) {
+          ++written_back_loads_;
+          LoadHit(texture);
+        }
+        Hit(r, trip_loads_);
+        continue;
+      }
       if (gpu_written) {
         if (!gpu_written(context, r.extent_start, r.extent_length, false)) {
           EndStale(r);
           ++cpu_rewrites_;
           continue;
         }
-        if (holder && r.whole && !gpu_written(context, r.extent_start, r.extent_length, true) &&
+        if (holder && r.whole && !r.retired &&
+            !gpu_written(context, r.extent_start, r.extent_length, true) &&
             WriteBackHolder(int(i), texture)) {
           EndStale(r);
+          MarkWrittenBack(r, facts);
           ++holder_write_backs_;
           continue;
         }
-        auto part = [&](uint32_t start, uint32_t length) {
-          const uint32_t a = std::max(start, r.extent_start);
-          const uint64_t b =
-              std::min(uint64_t(start) + length, uint64_t(r.extent_start) + r.extent_length);
-          return gpu_written(context, a, uint32_t(b - a), false);
-        };
-        if (!(base && part(base_start, base_length)) && !(mips && part(mip_start, mip_length)))
+        if (!gpu_pages)
           continue;
       }
       if (!holder && !r.retired)
@@ -623,7 +669,10 @@ class State {
   // and a load from that memory would sample stale bytes). Bounded by one texture per listed
   // range (a lease that more than one texture would take is refused); it ends with the range's
   // next stock write or write-back, a reload of the texture, its destruction by a cache teardown
-  // and a device loss.
+  // and a device loss. A RETIRED range's holder is kept too, on purpose: between the retire and
+  // the range's next resolve (which is the stock one) its memory is still stale, and the holder
+  // is the only place with the right texels; evicted, the next load would read the stale memory.
+  // (HasStaleHolders skips retired ranges: their copy would never be served.)
   bool Pinned(const void* texture) const {
     if (!texture)
       return false;
@@ -634,13 +683,31 @@ class State {
     return false;
   }
   void EvictionKept() { ++eviction_keeps_; }
-  // Whether a texture holds a stale range (a cache teardown must copy it first).
+  // Whether a texture holds a stale range that is still leased (a cache teardown must copy it
+  // first, or write it back). Not a retired range, as ServableRange: its copy would never be
+  // served, so a copy that fails must not refuse the change for it.
   bool HasStaleHolders() const {
     for (const Range& r : ranges_) {
-      if (r.stale && r.holder)
+      if (r.stale && r.holder && !r.retired)
         return true;
     }
     return false;
+  }
+  // Whether the range's holder may be written back into guest memory (WriteBackHolder): a stale,
+  // whole lease of a range that is not retired.
+  bool WriteBackAllowed(int range) const {
+    const Range& r = ranges_[size_t(range)];
+    return r.stale && r.whole && r.holder && !r.retired;
+  }
+  // The live graphics change's fallback when the copy failed: the holder `t` of `range` was
+  // written back into guest memory (WriteBackHolder), so the memory reloads its texels (the new
+  // cache's first load of it reads them): not stale, and the holder goes with the old caches.
+  void WrittenBackForTeardown(int range, const TextureFacts& t) {
+    Range& r = ranges_[size_t(range)];
+    EndStale(r);
+    MarkWrittenBack(r, &t);
+    r.holder = nullptr;
+    ++teardown_write_backs_;
   }
   // The range whose saved copy a new texture over `base` may be written from: stale, not retired,
   // without a holder (its texture went with a cache teardown after the copy was saved) and with a
@@ -672,6 +739,14 @@ class State {
     if (!gpu_written || !gpu_written(context, r.extent_start, r.extent_length, true))
       return -1;
     return range;
+  }
+  // The same texture key: what the texture cache knows of any texture (the host format and the
+  // upload image are the Vulkan part's, and the same for the same key).
+  static bool SameKey(const TextureFacts& a, const TextureFacts& b) {
+    return a.format == b.format && a.width == b.width && a.height == b.height &&
+           a.plain_2d == b.plain_2d && a.scaled == b.scaled &&
+           a.signed_separate == b.signed_separate && a.base == b.base && a.pitch == b.pitch &&
+           a.endian == b.endian;
   }
   static bool SameTexture(const TextureFacts& a, const TextureFacts& b) {
     return a.format == b.format && a.width == b.width && a.height == b.height &&
@@ -716,6 +791,8 @@ class State {
   uint64_t saves() const { return saves_; }
   uint64_t serves() const { return serves_; }
   uint64_t holder_write_backs() const { return holder_write_backs_; }
+  uint64_t teardown_write_backs() const { return teardown_write_backs_; }
+  uint64_t written_back_loads() const { return written_back_loads_; }
 
   // A texture object is destroyed (evicted, or the cache cleared): a lease it held is dropped.
   void TextureGone(const void* texture) {
@@ -746,6 +823,7 @@ class State {
     }
     ++write_backs_;
     EndStale(r);
+    r.written_back = false;  // the stock resolve's own bytes
     r.holder = nullptr;
   }
   void PoisonFilled() { ++poison_fills_; }
@@ -846,12 +924,14 @@ class State {
                   "mirrors %llu, stale reloads %llu, failed write-backs %llu), reloads after a "
                   "lease %llu (%llu from stale memory), dropped %llu, written back %llu, stale "
                   "memory rewritten by the CPU %llu, kept from eviction %llu, saved %llu, loaded "
-                  "from a saved copy %llu, written back from the texture after a CPU write %llu",
+                  "from a saved copy %llu, written back from the texture after a CPU write %llu, "
+                  "written back from the texture at a live graphics change %llu (loads by another "
+                  "texture over written-back memory %llu, in the loads)",
                   u(tripwire()), u(trip_loads_), u(trip_resolves_), u(trip_memexports_),
                   u(trip_fetches_), u(trip_mirrors_), u(stale_reloads_), u(failed_write_backs_),
                   u(guest_reloads_), u(stale_reloads_), u(drops_), u(write_backs_),
                   u(cpu_rewrites_), u(eviction_keeps_), u(saves_), u(serves_),
-                  u(holder_write_backs_));
+                  u(holder_write_backs_), u(teardown_write_backs_), u(written_back_loads_));
     text += part;
     if (poison_) {
       std::snprintf(part, sizeof(part), ", poison fills %llu", u(poison_fills_));
@@ -874,6 +954,14 @@ class State {
     r.stale = false;
     r.whole = false;
     r.saved = false;
+  }
+  // The holder's texels were written back (Range::written_back); `t` is its key's facts (null:
+  // not known, so every later load over those pages counts as another key's).
+  static void MarkWrittenBack(Range& r, const TextureFacts* t) {
+    r.written_back = true;
+    r.written_back_texture = t ? *t : TextureFacts{};
+    if (!t)
+      r.written_back_texture.format = ~0u;  // no key has this format
   }
   // A tripwire hit over `r`: counted, and in `lease` mode the range is retired (kept from its next
   // resolve on: the copy to guest memory runs again and makes the memory right).
@@ -909,7 +997,25 @@ class State {
   uint64_t poison_fills_ = 0, compares_skipped_ = 0, compares_incomplete_ = 0;
   uint64_t cpu_rewrites_ = 0;
   uint64_t eviction_keeps_ = 0, saves_ = 0, serves_ = 0, holder_write_backs_ = 0;
+  uint64_t teardown_write_backs_ = 0, written_back_loads_ = 0;
 };
+
+// The steps of a walk over the guest memory [start, + length) in host pages of `page` bytes (a
+// power of two: 4 KB, or 16 KB on some ARM hosts): from the host page holding `start`, each step
+// clamped to the range, so that no step covers parts of two host pages (a CPU-written page then
+// fails only its own step). f(step_start, step_length) for each; returns the steps.
+template <typename F>
+uint32_t PageSteps(uint32_t start, uint32_t length, uint32_t page, F&& f) {
+  const uint64_t end = uint64_t(start) + length;
+  uint32_t steps = 0;
+  for (uint64_t p = uint64_t(start) & ~uint64_t(page - 1); p < end; p += page) {
+    const uint64_t a = std::max<uint64_t>(p, start);
+    const uint64_t b = std::min<uint64_t>(p + page, end);
+    f(uint32_t(a), uint32_t(b - a));
+    ++steps;
+  }
+  return steps;
+}
 
 // The texture cache's eviction walk (TextureCache::CompletedSubmissionUpdated), a template so that
 // the unit test runs the code the cache runs, without a GPU. From the least recently used texture

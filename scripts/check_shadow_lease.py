@@ -529,6 +529,21 @@ for fmt_name, fmt in FORMATS:
                     fmt_name, rect_name, way, status, "kept" if kept else "CHANGED"), flush=True)
                 if not kept:
                     failures += 1
+                # The memory itself: the write-back puts the depth in bits 8...31 and 0 in the low
+                # (stencil) byte, which stock's dump fills and the load shifts out. So the reload
+                # above is exact for the texture; the memory is not stock's in that byte.
+                v_stock = stock_memory.byteswap()
+                v_written = written.byteswap()
+                outside = np.ones(SIZE * SIZE, dtype=bool)
+                outside[hole] = False
+                depth_differ = int(np.count_nonzero((v_stock[outside] >> 8) != (v_written[outside] >> 8)))
+                low_differ = int(np.count_nonzero((v_stock[outside] & 0xFF) != (v_written[outside] & 0xFF)))
+                print("%-19s %-34s %-7s write-back, the memory vs stock's (the texture's words outside the CPU's pages): "
+                      "depth bits differ in %d of %d words, the low (stencil) byte in %d: exact for the texture, "
+                      "not for the memory's low byte" % (fmt_name, rect_name, way, depth_differ, int(outside.sum()), low_differ),
+                      flush=True)
+                if depth_differ and not args.control:
+                    failures += 1
                 if differ:
                     seen += 1
                     if not args.control:

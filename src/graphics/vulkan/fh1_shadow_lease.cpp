@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 REXCVAR_DEFINE_STRING(vulkan_shadow_lease, "off", "GPU/Vulkan",
                       "FH1 shadow lease (off, verify, keep, lease), off by default: at the resolve "
@@ -290,9 +291,13 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   // memory, as the shared memory sees one (its texture is then loaded again at its next use).
   const uint32_t cpu_write = frames_of("FORZA_TEST_SHADOW_LEASE_CPU_WRITE");
   // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=1 (test only, `lease`): the copies before a cache teardown
-  // fail as if their image could not be made.
-  const bool save_fail = mode == sl::Mode::kLease &&
-                         fh1_test_aids::ParseOn(std::getenv("FORZA_TEST_SHADOW_LEASE_SAVE_FAIL"));
+  // fail as if their image could not be made (the write-back fallback then runs); =2: the
+  // write-backs fail too (the change is refused).
+  const char* save_fail_value = std::getenv("FORZA_TEST_SHADOW_LEASE_SAVE_FAIL");
+  const bool write_back_fail = mode == sl::Mode::kLease && save_fail_value &&
+                               std::string_view(save_fail_value) == "2";
+  const bool save_fail =
+      mode == sl::Mode::kLease && (fh1_test_aids::ParseOn(save_fail_value) || write_back_fail);
   const std::string write = REXCVAR_GET(vulkan_shadow_lease_write);
   if (write != "copy" && write != "storage") {
     REXGPU_WARN("vulkan_shadow_lease_write={}: not copy or storage; storage", write);
@@ -315,6 +320,7 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   lease->apply_idle_ = apply_idle;
   lease->cpu_write_ = cpu_write;
   lease->save_fail_ = save_fail;
+  lease->write_back_fail_ = write_back_fail;
   lease->bias_ = perturb == sl::Perturb::kDepthPlus2 && mode != sl::Mode::kVerify ? 2 : 0;
   std::string list;
   for (uint32_t base : ranges)
@@ -368,9 +374,11 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
                               "page in the middle of its memory)",
                               cpu_write, cpu_write)
                 : std::string(),
-      save_fail ? "; TEST: FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=1 (the copies before a cache "
-                  "teardown fail)"
-                : "");
+      write_back_fail ? "; TEST: FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2 (the copies before a cache "
+                        "teardown fail, and so do the write-backs instead of them)"
+      : save_fail     ? "; TEST: FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=1 (the copies before a cache "
+                        "teardown fail; the write-backs instead of them run)"
+                      : "");
   sl::active = lease;
   return lease;
 }
@@ -698,8 +706,8 @@ bool Fh1ShadowLease::SaveHolders() {
   bool all = true;
   for (size_t i = 0; i < ranges().size(); ++i) {
     const Range& r = ranges()[i];
-    if (!r.stale || !r.holder)
-      continue;
+    if (!r.stale || !r.holder || r.retired)
+      continue;  // as HasStaleHolders
     auto& vt = *static_cast<VulkanTextureCache::VulkanTexture*>(
         static_cast<VulkanTextureCache::Texture*>(const_cast<void*>(r.holder)));
     auto& cache = static_cast<VulkanTextureCache&>(vt.texture_cache());
@@ -921,26 +929,31 @@ bool Fh1ShadowLease::WriteBackHolder(int range, const void* texture_pointer) {
   const VulkanTextureCache::TextureKey& key = vt.key();
   const uint32_t base = key.base_page << 12;
   const sl::TextureFacts facts = Facts(cache, vt);
-  if (base != r.extent_start || facts.format != sl::kTextureFormat24_8 || !facts.r32_float ||
-      !facts.plain_2d || facts.scaled || !WriteBackPipeline()) {
+  // Never over a retired range: its GPU-written pages may hold another writer's bytes.
+  if (!r.stale || r.retired || base != r.extent_start ||
+      facts.format != sl::kTextureFormat24_8 || !facts.r32_float || !facts.plain_2d ||
+      facts.scaled || !WriteBackPipeline()) {
     return false;
   }
-  // The pages of the extent that still hold what the GPU wrote (the CPU's are uploaded from its
-  // memory by the load that follows), as runs from the texture's base.
+  // The host pages of the extent that still hold what the GPU wrote (the CPU's are uploaded from
+  // its memory by the load that follows), as runs of bytes from the texture's base. The steps
+  // start at the host page holding the base and never cover parts of two host pages (16 KB
+  // pages and a base that is only 4 KB aligned: sl::PageSteps).
   const uint32_t page = UINT32_C(1) << shared_memory.page_size_log2();
   std::vector<std::pair<uint32_t, uint32_t>> runs;
   uint32_t pages = 0;
-  for (uint32_t offset = 0; offset < r.extent_length; offset += page) {
-    const uint32_t length = std::min(page, r.extent_length - offset);
-    if (!shared_memory.IsRangeAllGpuWritten(base + offset, length))
-      continue;
-    ++pages;
-    if (!runs.empty() && runs.back().second == offset) {
-      runs.back().second = offset + length;
-    } else {
-      runs.emplace_back(offset, offset + length);
-    }
-  }
+  const uint32_t steps =
+      sl::PageSteps(base, r.extent_length, page, [&](uint32_t start, uint32_t length) {
+        if (!shared_memory.IsRangeAllGpuWritten(start, length))
+          return;
+        ++pages;
+        const uint32_t offset = start - base;
+        if (!runs.empty() && runs.back().second == offset) {
+          runs.back().second = offset + length;
+        } else {
+          runs.emplace_back(offset, offset + length);
+        }
+      });
   if (runs.empty() || runs.size() > 16)
     return false;
   const uint64_t completed = command_processor_.GetCompletedSubmission();
@@ -1010,17 +1023,55 @@ bool Fh1ShadowLease::WriteBackHolder(int range, const void* texture_pointer) {
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage, 0, 0, new_layout, new_layout,
       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
   slot->submission = command_processor_.GetCurrentSubmission();
-  if (write_back_lines_ < 10) {
+  if (for_teardown_) {
+    REXGPU_WARN(
+        "Shadow lease: {:08X}'s texels written back from its texture into the {} of {} pages "
+        "that still held the lease ({} runs) in frame {}, before a cache teardown (its copy could "
+        "not be made): not stale any more, the new cache loads it from that memory",
+        r.base, pages, steps, runs.size(), command_processor_.GetCurrentFrame());
+  } else if (write_back_lines_ < 10) {
     ++write_back_lines_;
     REXGPU_WARN(
         "Shadow lease: {:08X}'s texture went out of date through a CPU write into part of its "
         "stale memory in frame {}: its texels written back into the {} of {} pages that still "
         "held the lease ({} runs) before its reload; not stale any more, leased again from the "
         "next resolve",
-        r.base, command_processor_.GetCurrentFrame(), pages, (r.extent_length + page - 1) / page,
-        runs.size());
+        r.base, command_processor_.GetCurrentFrame(), pages, steps, runs.size());
   }
   return true;
+}
+
+bool Fh1ShadowLease::WriteBackHolders() {
+  bool all = true;
+  for (size_t i = 0; i < ranges().size(); ++i) {
+    const Range& r = ranges()[i];
+    if (!r.stale || !r.holder || r.retired)
+      continue;  // as HasStaleHolders
+    if (write_back_fail_) {
+      REXGPU_ERROR(
+          "Shadow lease: TEST: FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2: the write-back of {:08X}'s "
+          "texture before a cache teardown not made",
+          r.base);
+      all = false;
+      continue;
+    }
+    auto& vt = *static_cast<VulkanTextureCache::VulkanTexture*>(
+        static_cast<VulkanTextureCache::Texture*>(const_cast<void*>(r.holder)));
+    auto& cache = static_cast<VulkanTextureCache&>(vt.texture_cache());
+    const sl::TextureFacts facts = Facts(cache, vt);
+    for_teardown_ = true;
+    const bool written = WriteBackAllowed(int(i)) && WriteBackHolder(int(i), r.holder);
+    for_teardown_ = false;
+    if (!written) {
+      REXGPU_ERROR(
+          "Shadow lease: {:08X}'s texture could not be written back before a cache teardown{}",
+          r.base, r.whole ? "" : " (the last lease did not write all of it)");
+      all = false;
+      continue;
+    }
+    WrittenBackForTeardown(int(i), facts);
+  }
+  return all;
 }
 
 void Fh1ShadowLease::CpuWriteForTest(VulkanSharedMemory& shared_memory, uint32_t start,
@@ -1503,14 +1554,14 @@ void Fh1ShadowLease::FrameEnd() {
           r.base, r.retired_frame, r.hits);
     }
   }
-  // A tripwire hit is logged when it happens (the first 10): it makes a `lease` run invalid. A
-  // reload of a lease's texture that is no hit gets its own line, unless the write-back after a
-  // CPU write (which has its line) explains it.
+  // A tripwire hit is always logged when it happens: it makes a `lease` run invalid (and there
+  // are few: the first hit retires its range, and a retired range's accesses are not counted).
+  // A reload of a lease's texture that is no hit gets its own line, the first 10 (the map screen
+  // makes one a visit), unless the write-back after a CPU write (which has its line) explains it.
   const bool hits = tripwire() != logged_tripwire_;
   const bool reloads =
       guest_reloads() != logged_reloads_ && holder_write_backs() == logged_write_backs_;
-  if ((hits || reloads) && trip_lines_ < 10) {
-    ++trip_lines_;
+  if (hits || (reloads && reload_lines_ < 10)) {
     if (hits) {
       REXGPU_WARN(
           "Shadow lease: TRIPWIRE in frame {}: {} hits (loads {}, resolves {}, memory exports {}, "
@@ -1520,6 +1571,7 @@ void Fh1ShadowLease::FrameEnd() {
           trip_memexports(), trip_fetches(), trip_mirrors(), stale_reloads(), failed_write_backs(),
           guest_reloads());
     } else {
+      ++reload_lines_;
       REXGPU_WARN(
           "Shadow lease: a leased texture loaded again in frame {} (no hit): {} reloads after a "
           "lease so far, {} from stale memory",
@@ -1565,6 +1617,15 @@ void Fh1ShadowLease::FrameEnd() {
   }
   // With _ALTERNATE, only in the mode's periods (a stock period then shows the same output size
   // as the lease period before it, for the pictures).
+  // The answer to the last request (what the graphics screen would show), once.
+  if (!apply_waiting_.empty()) {
+    const std::string answer = rex::cvar::GetFlagByName("fh1_graphics_result");
+    if (answer.rfind(apply_waiting_ + "|", 0) == 0) {
+      REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: the change's result in frame {}: {}",
+                  command_processor_.GetCurrentFrame(), answer.substr(apply_waiting_.size() + 1));
+      apply_waiting_.clear();
+    }
+  }
   if (apply_idle_ && !idle_applied_ && effective_mode() != Mode::kOff &&
       frames() - last_range_resolve_ >= apply_idle_) {
     idle_applied_ = true;
@@ -1574,6 +1635,7 @@ void Fh1ShadowLease::FrameEnd() {
                     REXCVAR_GET(fh1_native_scene_scale), REXCVAR_GET(fh1_upscaler));
     REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: a live graphics change in frame {}: {}",
                 command_processor_.GetCurrentFrame(), apply_request_);
+    apply_waiting_ = apply_request_;
   }
   if (eviction_keeps() && !kept_logged_) {
     kept_logged_ = true;

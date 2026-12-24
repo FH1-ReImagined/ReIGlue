@@ -495,11 +495,24 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
       }
     }
     const TextureKey& key = texture.key();
+    // What the key says (a load by another key over written-back memory is a hit).
+    fh1_shadow_lease::TextureFacts facts;
+    facts.format = uint32_t(key.format);
+    facts.width = key.GetWidth();
+    facts.height = key.GetHeight();
+    facts.plain_2d = key.dimension == xenos::DataDimension::k2DOrStacked &&
+                     key.GetDepthOrArraySize() == 1 && key.tiled && !key.mip_max_level &&
+                     !key.packed_mips;
+    facts.scaled = key.scaled_resolve;
+    facts.signed_separate = key.signed_separate;
+    facts.base = key.base_page << 12;
+    facts.pitch = key.pitch * 32;
+    facts.endian = uint32_t(key.endianness);
     lease->TextureLoading(&texture, base_outdated ? key.base_page << 12 : 0,
                           base_outdated ? uint32_t(texture.GetGuestBaseSize()) : 0,
                           mips_outdated ? key.mip_page << 12 : 0,
                           mips_outdated ? uint32_t(texture.GetGuestMipsSize()) : 0, gpu_written,
-                          &shared_memory());
+                          &shared_memory(), &facts);
   }
 
   pending_load_out.texture = &texture;

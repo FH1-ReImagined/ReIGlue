@@ -7151,16 +7151,25 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
   }
   // FH1 (1580): a texture holding a shadow lease's stale memory goes with the old caches: copied
   // first (this wait covers the copy), and the new cache's first load of it comes from the copy.
-  // When it cannot be copied, the change is refused (the texture is then the only copy of that
-  // shadow map, and its bytes cannot be written back at a closed frame).
+  // When it cannot be copied, its texels are written back into guest memory from the texture
+  // instead (a whole lease; the range is then not stale, and the new cache loads it from memory).
+  // Only when that fails too is the change refused (the texture is then the only copy of that
+  // shadow map, and the old caches stay).
   if (fh1_shadow_lease_ && fh1_shadow_lease_->HasStaleHolders()) [[unlikely]] {
-    if (!BeginSubmission(false) || !fh1_shadow_lease_->SaveHolders()) {
+    const bool begun = BeginSubmission(false);
+    if (!begun || !fh1_shadow_lease_->SaveHolders()) {
       fh1_shadow_lease_->DiscardSaved();
-      REXGPU_ERROR(
+      if (!begun || !fh1_shadow_lease_->WriteBackHolders()) {
+        REXGPU_ERROR(
+            "Shadow lease: a leased shadow map could not be copied or written back before the "
+            "live graphics change ({}), so the change is refused (the previous settings stay)",
+            begun ? "the copy and the write-back failed" : "no submission could be opened");
+        result("Could not apply the change right now. The previous settings are kept. Try again.");
+        return;
+      }
+      REXGPU_WARN(
           "Shadow lease: a leased shadow map could not be copied before the live graphics "
-          "change, so the change is refused (the previous settings stay)");
-      result("error: could not keep the shadow map; previous settings kept");
-      return;
+          "change: written back into guest memory instead, the change goes ahead");
     }
   }
   if (!AwaitAllQueueOperationsCompletion()) {
