@@ -165,8 +165,6 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool CompileGlslToSpirv(VkShaderStageFlagBits stage, std::string_view source,
                           std::vector<uint32_t>& spirv_out, std::string& error_out) const;
 
-  // Returns the deferred drawing command list for the currently open
-  // submission.
   // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT, _EVICT_IDLE and _EVICT_ON): an eviction
   // pass of the texture caches (both with the scene/UI split) once the submissions so far are done.
   void Fh1EvictionPassForTest() {
@@ -174,6 +172,8 @@ class VulkanCommandProcessor : public CommandProcessor {
     if (texture_cache_) texture_cache_->Fh1EvictionPassForTest(after);
     if (fh1_other_textures_) fh1_other_textures_->Fh1EvictionPassForTest(after);
   }
+  // Returns the deferred drawing command list for the currently open
+  // submission.
   DeferredCommandBuffer& deferred_command_buffer() {
     assert_true(submission_open_);
     return deferred_command_buffer_;

@@ -32,6 +32,19 @@
 //   from it, the scene/UI split's mirror of it into the UI's scaled resolve buffer, a reload of
 //   the lease's own texture, a readback copy that could not be written back. After a range's
 //   first hit it is no longer leased for the session (kept: the copy runs again), with a line.
+//   Pages of the stale memory the CPU has written since hold the CPU's bytes in stock too (the
+//   game puts the map screen's texture there): a load of only those is no hit, and once the CPU
+//   has written all of it the range is not stale any more.
+//   While its memory is stale, the lease's texture is the only copy of what the last resolve
+//   drew, so it must never be loaded again from memory:
+//   - the texture cache's eviction (memory over its limits, a menu that leaves the map unused)
+//     keeps it (Pinned), until the range's next stock write or write-back, a reload of it, a
+//     cache teardown or a device loss: one texture per listed range at most;
+//   - the live graphics change, which replaces the caches, copies it first, and the new cache's
+//     first load of the range is written from that copy (ServeLoad);
+//   - nothing else destroys a texture while the game runs: ClearCaches has no caller on Vulkan
+//     (and it would drop the shared memory, stock's resolved bytes with it), the split's cache
+//     swap destroys nothing, shutdown and a device loss end the frames.
 //   Not seen by the tripwire:
 //   - other GPU passes that read the shared memory directly: the native shadow mask compare and the
 //     scene surface test aid;
