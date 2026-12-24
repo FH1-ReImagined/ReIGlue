@@ -11,6 +11,7 @@
 
 #include "../../fh1_frame_cost.h"
 #include "../../fh1_shadow_ceiling.h"
+#include "../../fh1_shadow_lease.h"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -281,46 +282,73 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       REXCVAR_GET(texture_cache_memory_limit_hard) + limit_scaled_resolve_add_mb;
   uint32_t limit_soft_lifetime = REXCVAR_GET(texture_cache_memory_limit_soft_lifetime) * 1000;
   bool destroyed_any = false;
-  while (texture_used_first_ != nullptr) {
-    uint64_t total_host_memory_usage_mb =
-        (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
-    bool limit_hard_exceeded = total_host_memory_usage_mb > limit_hard_mb;
-    if (total_host_memory_usage_mb <= limit_soft_mb && !limit_hard_exceeded) {
-      break;
-    }
-    Texture* texture = texture_used_first_;
-    if (texture->last_usage_submission_index() > completed_submission_index) {
-      break;
-    }
-    if (!limit_hard_exceeded && (texture->last_usage_time() + limit_soft_lifetime) > current_time) {
-      break;
-    }
-    if (!destroyed_any) {
-      destroyed_any = true;
-      // The texture being destroyed might have been bound in the previous
-      // submissions, and nothing has overwritten the binding yet, so completion
-      // of the submission where the texture was last actually used on the GPU
-      // doesn't imply that it's not bound currently. Reset bindings if
-      // any texture has been destroyed.
-      ResetTextureBindings();
-    }
-    // Remove the texture from the map and destroy it via its unique_ptr.
-    {
-      // FH1 (#45): textures evicted in a frame (fh1_frame_cost.h).
-      fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
-      ++cost.textures_evicted;
-      cost.texture_evicted_bytes += texture->GetHostMemoryUsage();
-    }
-    auto found_texture_it = textures_.find(texture->key());
-    assert_true(found_texture_it != textures_.end());
-    if (found_texture_it != textures_.end()) {
-      assert_true(found_texture_it->second.get() == texture);
-      textures_.erase(found_texture_it);
-      // `texture` is invalid now.
-    }
-  }
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT, _EVICT_IDLE and _EVICT_ON): once the
+  // submissions up to its request are done, this pass evicts as under the hard limit.
+  const bool fh1_evict_pass = fh1_evict_pass_ && completed_submission_index >= fh1_evict_after_;
+  if (fh1_evict_pass)
+    fh1_evict_pass_ = false;
+  uint32_t fh1_kept = 0;
+  // FH1 (1580): a texture holding a shadow lease's stale range is the only copy of that shadow map
+  // (fh1_shadow_lease.h): kept, and the walk goes on to the next one in the usage order. The walk
+  // is fh1_shadow_lease::EvictionWalk (its unit test runs it); with the lease off it does what the
+  // loop here did: the least recently used texture is evicted until a check stops the walk.
+  fh1_shadow_lease::State* const fh1_lease = fh1_shadow_lease::active;
+  const uint32_t fh1_evicted = fh1_shadow_lease::EvictionWalk(
+      texture_used_first_, [](Texture* texture) { return texture->fh1_used_next(); },
+      [&](Texture* texture) {
+        uint64_t total_host_memory_usage_mb =
+            (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
+        bool limit_hard_exceeded = fh1_evict_pass || total_host_memory_usage_mb > limit_hard_mb;
+        if (total_host_memory_usage_mb <= limit_soft_mb && !limit_hard_exceeded) {
+          return true;
+        }
+        if (texture->last_usage_submission_index() > completed_submission_index) {
+          return true;
+        }
+        return !limit_hard_exceeded &&
+               (texture->last_usage_time() + limit_soft_lifetime) > current_time;
+      },
+      [&](Texture* texture) {
+        if (!fh1_lease || !fh1_lease->Pinned(texture)) {
+          return false;
+        }
+        fh1_lease->EvictionKept();
+        ++fh1_kept;
+        return true;
+      },
+      [&](Texture* texture) {
+        if (!destroyed_any) {
+          destroyed_any = true;
+          // The texture being destroyed might have been bound in the previous
+          // submissions, and nothing has overwritten the binding yet, so completion
+          // of the submission where the texture was last actually used on the GPU
+          // doesn't imply that it's not bound currently. Reset bindings if
+          // any texture has been destroyed.
+          ResetTextureBindings();
+        }
+        // Remove the texture from the map and destroy it via its unique_ptr.
+        {
+          // FH1 (#45): textures evicted in a frame (fh1_frame_cost.h).
+          fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
+          ++cost.textures_evicted;
+          cost.texture_evicted_bytes += texture->GetHostMemoryUsage();
+        }
+        auto found_texture_it = textures_.find(texture->key());
+        assert_true(found_texture_it != textures_.end());
+        if (found_texture_it != textures_.end()) {
+          assert_true(found_texture_it->second.get() == texture);
+          textures_.erase(found_texture_it);
+          // `texture` is invalid now.
+        }
+      });
   if (destroyed_any) {
     COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
+  }
+  if (fh1_evict_pass) [[unlikely]] {
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_LEASE_EVICT: the eviction pass evicted {} textures and kept {} "
+        "for a shadow lease",
+        fh1_evicted, fh1_kept);
   }
 }
 
@@ -447,6 +475,45 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
       ceiling->ReloadAfterCpuWrite();
     }
   }
+  // FH1 (1580): the shadow lease's tripwire and reload count (fh1_shadow_lease.h). Null unless
+  // vulkan_shadow_lease is on.
+  if (fh1_shadow_lease::State* const lease = fh1_shadow_lease::active) [[unlikely]] {
+    const fh1_shadow_lease::State::GpuWritten gpu_written = [](void* memory, uint32_t start,
+                                                               uint32_t length, bool all) {
+      SharedMemory& shared = *static_cast<SharedMemory*>(memory);
+      return all ? shared.IsRangeAllGpuWritten(start, length)
+                 : shared.IsRangeGpuWritten(start, length);
+    };
+    // A texture over a range whose leased texture went with a cache teardown: written from the
+    // copy the lease saved before it, not from the memory the lease left stale; a serve only once
+    // the texture is up to date (else the load goes ahead from memory, and is counted as a load).
+    if (base_outdated && !mips_outdated) {
+      const int served = lease->ServeCheck(&texture, gpu_written, &shared_memory());
+      if (served >= 0 && texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())) {
+        lease->ServeLoad(&texture, served);
+        return false;
+      }
+    }
+    const TextureKey& key = texture.key();
+    // What the key says (a load by another key over written-back memory is a hit).
+    fh1_shadow_lease::TextureFacts facts;
+    facts.format = uint32_t(key.format);
+    facts.width = key.GetWidth();
+    facts.height = key.GetHeight();
+    facts.plain_2d = key.dimension == xenos::DataDimension::k2DOrStacked &&
+                     key.GetDepthOrArraySize() == 1 && key.tiled && !key.mip_max_level &&
+                     !key.packed_mips;
+    facts.scaled = key.scaled_resolve;
+    facts.signed_separate = key.signed_separate;
+    facts.base = key.base_page << 12;
+    facts.pitch = key.pitch * 32;
+    facts.endian = uint32_t(key.endianness);
+    lease->TextureLoading(&texture, base_outdated ? key.base_page << 12 : 0,
+                          base_outdated ? uint32_t(texture.GetGuestBaseSize()) : 0,
+                          mips_outdated ? key.mip_page << 12 : 0,
+                          mips_outdated ? uint32_t(texture.GetGuestMipsSize()) : 0, gpu_written,
+                          &shared_memory(), &facts);
+  }
 
   pending_load_out.texture = &texture;
   pending_load_out.load_base = base_outdated;
@@ -510,6 +577,10 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
   }
   texture.LogAction("Loaded");
   if (packs_state_) TexturePackOnLoad(texture, pending_load.load_base);
+  // FH1 (1580): `verify` compares the loaded texture with the lease (fh1_shadow_lease.h).
+  if (fh1_shadow_lease::State* const lease = fh1_shadow_lease::active) [[unlikely]] {
+    lease->TextureLoaded(&texture);
+  }
 
   return true;
 }
@@ -873,6 +944,10 @@ TextureCache::Texture::Texture(TextureCache& texture_cache, const TextureKey& ke
 
 TextureCache::Texture::~Texture() {
   fh1_frame_cost::Count(fh1_frame_cost::GetSizes().textures, -1);
+  // FH1 (1580): a shadow lease this texture held is dropped (fh1_shadow_lease.h).
+  if (fh1_shadow_lease::State* const lease = fh1_shadow_lease::active) [[unlikely]] {
+    lease->TextureGone(this);
+  }
   // FH1 (#677): the replacement can be freed (the base cache's destructor calls its own no-op).
   if (pack_state_.held) texture_cache_.OnTexturePackRelease(pack_state_.held);
   if (mips_watch_handle_) {
@@ -1431,6 +1506,18 @@ void TextureCache::BeginResolveIntoTextures(uint32_t extent_start, uint32_t exte
   resolve_extent_start_ = extent_start;
   resolve_extent_length_ = extent_length;
   resolve_capture_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+}
+
+// FH1 (1580): the shadow lease's capture (see the header), 1280's without its row loads.
+void TextureCache::Fh1BeginLeaseCapture() {
+  resolve_captured_.clear();
+  resolve_capture_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+}
+
+void TextureCache::Fh1EndLeaseCapture(std::vector<Texture*>& captured_out) {
+  resolve_capture_thread_.store(std::thread::id(), std::memory_order_relaxed);
+  captured_out.swap(resolve_captured_);
+  resolve_captured_.clear();
 }
 
 void TextureCache::EndResolveIntoTextures() {

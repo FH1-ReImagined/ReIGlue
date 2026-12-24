@@ -56,6 +56,7 @@
 #include "../fh1_frame_cost_csv.h"
 #include "../fh1_pass_ledger.h"
 #include "../fh1_shadow_ceiling.h"
+#include "fh1_shadow_lease.h"
 #include "../fh1_test_a2m.h"
 #include "../fh1_test_aids.h"
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
@@ -1778,6 +1779,8 @@ bool VulkanCommandProcessor::SetupContext() {
   }
   // 0681 (test only): the picture-test aids, when their environment variables are set.
   Fh1TestAidsSetup();
+  // FH1 (1580): the shadow lease, when vulkan_shadow_lease is not off (fh1_shadow_lease.h).
+  fh1_shadow_lease_ = Fh1ShadowLease::Create(*this);
 
   // 16384 is bigger than any single uniform buffer that Xenia needs, but is the
   // minimum maxUniformBufferRange, thus the safe minimum amount.
@@ -3081,6 +3084,10 @@ void Fh1LogDeviceFault(PFN_vkGetDeviceFaultInfoEXT get_fault, VkDevice device) {
 }  // namespace
 
 void VulkanCommandProcessor::Fh1ReportDeviceLost(const char* source) {
+  // FH1 (1580): the shadow lease's leases are dropped.
+  if (fh1_shadow_lease_) {
+    fh1_shadow_lease_->DeviceLost();
+  }
   if (fh1_breadcrumbs_on) {
     Fh1ReportBreadcrumbs(source);
   }
@@ -3330,6 +3337,9 @@ void VulkanCommandProcessor::ShutdownContext() {
   fh1_device_lost_report::Set({});
   fh1_pending_readbacks_.clear();
   Fh1TestAidsShutdown();
+  // FH1 (1580): before the caches, whose textures tell it when they go.
+  delete fh1_shadow_lease_;
+  fh1_shadow_lease_ = nullptr;
   Fh1WorldAoShutdown();
   Fh1ShadowCompareShutdown();
   ShutdownSubmissionThread();
@@ -5431,6 +5441,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   if (fh1_test_aids_) [[unlikely]] {
     Fh1TestAidsSwap();
   }
+  // FH1 (1580): the shadow lease's compares, alternation and minute line.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    fh1_shadow_lease_->FrameEnd();
+  }
   // FH1 (0690, 0691): the scene surface's frame end; the split and VR stereo refuse it.
   if (render_target_cache_ && render_target_cache_->fh1_scene_surface()) {
     render_target_cache_->fh1_scene_surface()->Swap(frame_current_,
@@ -7082,6 +7096,18 @@ bool VulkanCommandProcessor::Fh1CreateRenderCaches(uint32_t draw_resolution_scal
 }
 
 void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT_ON): at this closed frame, an eviction pass
+  // with the GPU idle, so every texture the frame used can go.
+  if (fh1_shadow_lease_ && fh1_shadow_lease_->TakeFrameEviction()) [[unlikely]] {
+    Fh1EvictionPassForTest();
+    AwaitAllQueueOperationsCompletion();
+  }
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_APPLY_IDLE): the lease's request.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    const std::string test_request = fh1_shadow_lease_->TakeApplyRequest();
+    if (!test_request.empty())
+      rex::cvar::SetFlagByName("fh1_graphics_request", test_request);
+  }
   const std::string request = rex::cvar::GetFlagByName("fh1_graphics_request");
   if (request.empty() || request == fh1_last_graphics_request_) return;
   fh1_last_graphics_request_ = request;
@@ -7123,7 +7149,33 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
     result("error: live graphics currently requires standard 16:9 host rendering");
     return;
   }
+  // FH1 (1580): a texture holding a shadow lease's stale memory goes with the old caches: copied
+  // first (this wait covers the copy), and the new cache's first load of it comes from the copy.
+  // When it cannot be copied, its texels are written back into guest memory from the texture
+  // instead (a whole lease; the range is then not stale, and the new cache loads it from memory).
+  // Only when that fails too is the change refused (the texture is then the only copy of that
+  // shadow map, and the old caches stay).
+  if (fh1_shadow_lease_ && fh1_shadow_lease_->HasStaleHolders()) [[unlikely]] {
+    const bool begun = BeginSubmission(false);
+    if (!begun || !fh1_shadow_lease_->SaveHolders()) {
+      fh1_shadow_lease_->DiscardSaved();
+      if (!begun || !fh1_shadow_lease_->WriteBackHolders()) {
+        REXGPU_ERROR(
+            "Shadow lease: a leased shadow map could not be copied or written back before the "
+            "live graphics change ({}), so the change is refused (the previous settings stay)",
+            begun ? "the copy and the write-back failed" : "no submission could be opened");
+        result("Could not apply the change right now. The previous settings are kept. Try again.");
+        return;
+      }
+      REXGPU_WARN(
+          "Shadow lease: a leased shadow map could not be copied before the live graphics "
+          "change: written back into guest memory instead, the change goes ahead");
+    }
+  }
   if (!AwaitAllQueueOperationsCompletion()) {
+    if (fh1_shadow_lease_) [[unlikely]] {
+      fh1_shadow_lease_->DiscardSaved();  // the old caches stay
+    }
     result("error: could not finish pending GPU work");
     return;
   }
@@ -7178,6 +7230,10 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
     fh1_other_textures_ = std::move(old_scene_textures);
     fh1_other_pipelines_ = std::move(old_scene_pipelines);
     fh1_split_enabled_ = old_split;
+    // FH1 (1580): the old caches stay, so the shadow lease's textures stay too.
+    if (fh1_shadow_lease_) [[unlikely]] {
+      fh1_shadow_lease_->DiscardSaved();
+    }
     if (had_dlss) {
       fh1_dlss_ = std::make_unique<Fh1Dlss>(GetVulkanDevice(), std::stoul(previous[1]),
           std::stoul(previous[2]), previous[0]);
@@ -8124,6 +8180,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
         continue;
       }
+      // FH1 (1580): the shadow lease's tripwire counts a vertex fetch from a leased range (only a
+      // vertex buffer that is not in sync gets here, not every draw).
+      if (fh1_shadow_lease_) [[unlikely]] {
+        fh1_shadow_lease_->SharedRead(vfetch_constant.address << 2, vfetch_constant.size << 2);
+      }
       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
         REXGPU_ERROR(
             "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
@@ -8365,6 +8426,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     CaptureHdrScene();
   }
 
+  // FH1 (1580): the shadow lease's tripwire counts memory exports over a leased range.
+  if (fh1_shadow_lease_ && (!memexport_ranges_.empty() || memexport_writes_possible)) [[unlikely]] {
+    for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+      fh1_shadow_lease_->MemExport(memexport_range.base_address_dwords << 2,
+                                   memexport_range.size_bytes);
+    }
+    if (memexport_ranges_.empty())
+      fh1_shadow_lease_->MemExport(0, 0xFFFFFFFFu);
+  }
   // Invalidate textures in memexported memory and watch for changes.
   if (!memexport_ranges_.empty()) {
     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
@@ -8756,6 +8826,11 @@ bool VulkanCommandProcessor::IssueCopy() {
   Fh1GpuZoneScope gpu_zone(deferred_command_buffer_, Fh1GpuProfile::kResolve);
 
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
+  // FH1 (1580): "fast" copies every resolve back for the CPU: the shadow lease stays out of it.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    fh1_shadow_lease_->set_readback_fast(readback_mode == ReadbackResolveMode::kFast ||
+                                         readback_mode == ReadbackResolveMode::kFull);
+  }
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
     const bool resolved = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
@@ -9127,6 +9202,12 @@ void VulkanCommandProcessor::Fh1NoteResolve(uint32_t address, uint32_t length) {
 bool VulkanCommandProcessor::Fh1SynchronizeResolve(uint32_t address, uint32_t length) {
   if (!fh1_split_enabled_ || !fh1_other_textures_ ||
       !fh1_other_textures_->IsDrawResolutionScaled() || !length) return true;
+  // FH1 (1580): a leased resolve wrote nothing to guest memory, so there is nothing to mirror; the
+  // UI cache's copy of the range stays as it was (stale like the range, counted by the tripwire
+  // when the UI loads from it) until a write-back or a stock write mirrors it again.
+  if (fh1_shadow_lease_ && render_target_cache_->Fh1ShadowLeaseTaken(address)) [[unlikely]] {
+    return true;
+  }
   if (texture_cache_->IsDrawResolutionScaled() &&
       !texture_cache_->HasScaledResolveRange(address, length)) return true;
   // Resolve storage and the copy shader operate on complete 16-byte quads.
@@ -9259,6 +9340,10 @@ R"glsl(  // Preserve the packed-word optimization only where the quad mapping ke
   const uint32_t constants[] = {source_scale,destination_scale,pixel_bytes,uint32_t(dest_length),
       uint32_t(source_start-source_base),uint32_t(dest_start-dest_base),
       copy_mode,endian_masks[endian]};
+  // FH1 (1580): another resolve's mirror over memory a lease left copies stale bytes to the UI.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    fh1_shadow_lease_->Mirrored(address, length);
+  }
   deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,fh1_resolve_layout_,0,1,&set,0,nullptr);
   deferred_command_buffer_.CmdVkPushConstants(fh1_resolve_layout_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(constants),constants);
   const uint32_t groups = uint32_t((dest_length+1023)/1024);
@@ -9901,6 +9986,16 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   // Touch last_used_frame first so active entries retain the existing lifetime.
   if (readback_mode == ReadbackResolveMode::kSome && readback.resolve_cpu_copy_valid) {
     return true;
+  }
+  // FH1 (1580): the CPU gets a copy of this resolve: if the shadow lease skipped its copy to guest
+  // memory, the stock resolve runs again first (fh1_shadow_lease.h).
+  // The write-back is a stock resolve, so it is mirrored to the UI as one (the leased resolve was
+  // not, above).
+  if (fh1_shadow_lease_) [[unlikely]] {
+    if (render_target_cache_->Fh1ShadowLeaseWriteBack(*memory_, *shared_memory_, *texture_cache_) &&
+        !Fh1SynchronizeResolve(written_address, written_length)) {
+      REXGPU_ERROR("FH1 cross-scale resolve synchronization failed");
+    }
   }
   uint32_t write_index = readback.current_index;
   uint32_t readback_size = AlignReadbackBufferSize(written_length);
