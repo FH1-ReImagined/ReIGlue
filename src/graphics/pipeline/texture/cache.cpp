@@ -282,25 +282,35 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       REXCVAR_GET(texture_cache_memory_limit_hard) + limit_scaled_resolve_add_mb;
   uint32_t limit_soft_lifetime = REXCVAR_GET(texture_cache_memory_limit_soft_lifetime) * 1000;
   bool destroyed_any = false;
-  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT and _EVICT_IDLE): this pass evicts as
-  // under the hard limit.
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT, _EVICT_IDLE and _EVICT_ON): once the
+  // submissions up to its request are done, this pass evicts as under the hard limit.
   const bool fh1_evict_pass = fh1_evict_pass_ && completed_submission_index >= fh1_evict_after_;
   if (fh1_evict_pass)
     fh1_evict_pass_ = false;
-  uint32_t fh1_evicted = 0;
-  while (texture_used_first_ != nullptr) {
+  uint32_t fh1_evicted = 0, fh1_kept = 0;
+  // FH1 (1580): a texture holding a shadow lease's stale range is the only copy of that shadow map
+  // (fh1_shadow_lease.h): kept, and the walk goes on to the next one in the usage order.
+  fh1_shadow_lease::State* const fh1_lease = fh1_shadow_lease::active;
+  Texture* texture = texture_used_first_;
+  while (texture != nullptr) {
     uint64_t total_host_memory_usage_mb =
         (textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20;
     bool limit_hard_exceeded = fh1_evict_pass || total_host_memory_usage_mb > limit_hard_mb;
     if (total_host_memory_usage_mb <= limit_soft_mb && !limit_hard_exceeded) {
       break;
     }
-    Texture* texture = texture_used_first_;
     if (texture->last_usage_submission_index() > completed_submission_index) {
       break;
     }
     if (!limit_hard_exceeded && (texture->last_usage_time() + limit_soft_lifetime) > current_time) {
       break;
+    }
+    Texture* const next = texture->fh1_used_next();
+    if (fh1_lease && fh1_lease->Pinned(texture)) [[unlikely]] {
+      fh1_lease->EvictionKept();
+      ++fh1_kept;
+      texture = next;
+      continue;
     }
     if (!destroyed_any) {
       destroyed_any = true;
@@ -326,12 +336,16 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       textures_.erase(found_texture_it);
       // `texture` is invalid now.
     }
+    texture = next;
   }
   if (destroyed_any) {
     COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
   }
   if (fh1_evict_pass) [[unlikely]] {
-    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_EVICT: the eviction pass evicted {} textures", fh1_evicted);
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_LEASE_EVICT: the eviction pass evicted {} textures and kept {} "
+        "for a shadow lease",
+        fh1_evicted, fh1_kept);
   }
 }
 
@@ -461,6 +475,12 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
   // FH1 (1580): the shadow lease's tripwire and reload count (fh1_shadow_lease.h). Null unless
   // vulkan_shadow_lease is on.
   if (fh1_shadow_lease::State* const lease = fh1_shadow_lease::active) [[unlikely]] {
+    // A texture over a range whose leased texture went with a cache teardown: written from the
+    // copy the lease saved before it, not from the memory the lease left stale.
+    if (base_outdated && !mips_outdated && lease->ServeLoad(&texture) &&
+        texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())) {
+      return false;
+    }
     const TextureKey& key = texture.key();
     lease->TextureLoading(
         &texture, base_outdated ? key.base_page << 12 : 0,

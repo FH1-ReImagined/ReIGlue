@@ -50,6 +50,9 @@ REXCVAR_DEFINE_STRING(vulkan_shadow_lease_ranges, "1D295000", "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DECLARE(uint64_t, readback_resolve_wait_range);
+REXCVAR_DECLARE(uint32_t, fh1_output_width);  // FORZA_TEST_SHADOW_LEASE_APPLY_IDLE's request
+REXCVAR_DECLARE(uint32_t, fh1_native_scene_scale);
+REXCVAR_DECLARE(std::string, fh1_upscaler);
 
 namespace rex::graphics::vulkan {
 
@@ -232,6 +235,8 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   const uint32_t evict = frames_of("FORZA_TEST_SHADOW_LEASE_EVICT");
   const uint32_t evict_idle = frames_of("FORZA_TEST_SHADOW_LEASE_EVICT_IDLE");
   const uint32_t evict_on_frames = frames_of("FORZA_TEST_SHADOW_LEASE_EVICT_ON_FRAMES");
+  const uint32_t apply_idle =
+      mode == sl::Mode::kOff ? 0 : frames_of("FORZA_TEST_SHADOW_LEASE_APPLY_IDLE");
   const uint32_t trip = mode == sl::Mode::kLease ? frames_of("FORZA_TEST_SHADOW_LEASE_TRIP") : 0;
   const std::string write = REXCVAR_GET(vulkan_shadow_lease_write);
   if (write != "copy" && write != "storage") {
@@ -252,13 +257,14 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
     lease->evict_on_skip_ =
         fh1_test_aids::ParseOn(std::getenv("FORZA_TEST_SHADOW_LEASE_EVICT_ON_SKIP"));
   }
+  lease->apply_idle_ = apply_idle;
   lease->bias_ = perturb == sl::Perturb::kDepthPlus2 && mode != sl::Mode::kVerify ? 2 : 0;
   std::string list;
   for (uint32_t base : ranges)
     list += fmt::format("{}{:08X}", list.empty() ? "" : ", ", base);
   REXGPU_WARN(
       "Shadow lease on (vulkan_shadow_lease={}, write {}): the sun shadow map resolves to {} are "
-      "written into their k_24_8 textures from the host depth{}{}{}{}{}{}{}{}",
+      "written into their k_24_8 textures from the host depth{}{}{}{}{}{}{}{}{}",
       sl::ModeName(mode), write != "copy" ? "storage" : "copy", list,
       mode == sl::Mode::kVerify ? ", and compared with the stock load"
       : mode == sl::Mode::kKeep ? " (the copy to guest memory still runs)"
@@ -290,6 +296,10 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
                 "end of each of the next {} frames{})",
                 lease->evict_on_, lease->evict_on_frames_,
                 lease->evict_on_skip_ ? ", and the listed ranges' resolves dropped meanwhile" : ""),
+      apply_idle ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_APPLY_IDLE={} (a live graphics "
+                               "change once the listed ranges have had no resolve for {} frames)",
+                               apply_idle, apply_idle)
+                 : std::string(),
       (trip ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_TRIP={} (the first lease "
                           "from that frame on is followed by a reload of its "
                           "texture from the memory it left: a tripwire hit)",
@@ -310,6 +320,7 @@ Fh1ShadowLease::Fh1ShadowLease(VulkanCommandProcessor& command_processor, Mode m
   first_logged_.resize(ranges.size());
   retired_logged_.resize(ranges.size());
   images_.resize(ranges.size());
+  saved_.resize(ranges.size());
   line_ms_ = NowMs();
 }
 
@@ -332,6 +343,8 @@ Fh1ShadowLease::~Fh1ShadowLease() {
   if (compare_set_layout_)
     f.vkDestroyDescriptorSetLayout(d, compare_set_layout_, nullptr);
   retired_images_.insert(retired_images_.end(), images_.begin(), images_.end());
+  for (const Saved& s : saved_)
+    retired_images_.push_back({s.image, s.memory});
   for (const Image& i : retired_images_) {
     if (i.view)
       f.vkDestroyImageView(d, i.view, nullptr);
@@ -575,17 +588,177 @@ void Fh1ShadowLease::CopyToTexture(VulkanTextureCache& texture_cache,
   region->imageExtent = {p.facts.width, p.facts.height, 1};
 }
 
+bool Fh1ShadowLease::LeaseTexture(const VulkanTextureCache::TextureKey& key,
+                                  VkFormat format) const {
+  if (format != VK_FORMAT_R32_SFLOAT || uint32_t(key.format) != sl::kTextureFormat24_8 ||
+      key.scaled_resolve || key.dimension != xenos::DataDimension::k2DOrStacked ||
+      key.GetDepthOrArraySize() != 1 || key.mip_max_level || !key.tiled) {
+    return false;
+  }
+  return sl::RangeOf(key.base_page << 12, bases()) >= 0;
+}
+
 bool Fh1ShadowLease::WantsStorage(VulkanTextureCache& texture_cache,
                                   const VulkanTextureCache::TextureKey& key,
                                   VkFormat format) const {
   (void)texture_cache;
-  if (!storage_ || format != VK_FORMAT_R32_SFLOAT ||
-      uint32_t(key.format) != sl::kTextureFormat24_8 || key.scaled_resolve ||
-      key.dimension != xenos::DataDimension::k2DOrStacked || key.GetDepthOrArraySize() != 1 ||
-      key.mip_max_level || !key.tiled) {
-    return false;
+  return storage_ && LeaseTexture(key, format);
+}
+
+bool Fh1ShadowLease::WantsCopySource(const VulkanTextureCache::TextureKey& key,
+                                     VkFormat format) const {
+  return mode() == sl::Mode::kLease && LeaseTexture(key, format);
+}
+
+PFN_vkCmdCopyImage Fh1ShadowLease::CopyImageFunction() {
+  if (!copy_image_) {
+    const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+    copy_image_ = reinterpret_cast<PFN_vkCmdCopyImage>(
+        device->vulkan_instance()->functions().vkGetDeviceProcAddr(device->device(),
+                                                                   "vkCmdCopyImage"));
   }
-  return sl::RangeOf(key.base_page << 12, bases()) >= 0;
+  return copy_image_;
+}
+
+bool Fh1ShadowLease::HasStaleHolders() const {
+  for (const Range& r : ranges()) {
+    if (r.stale && r.holder)
+      return true;
+  }
+  return false;
+}
+
+void Fh1ShadowLease::SaveHolders() {
+  const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
+  DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
+  for (size_t i = 0; i < ranges().size(); ++i) {
+    const Range& r = ranges()[i];
+    if (!r.stale || !r.holder)
+      continue;
+    auto& vt = *static_cast<VulkanTextureCache::VulkanTexture*>(const_cast<void*>(r.holder));
+    auto& cache = static_cast<VulkanTextureCache&>(vt.texture_cache());
+    const VulkanTextureCache::TextureKey key = vt.key();
+    const uint32_t width = key.GetWidth(), height = key.GetHeight();
+    Saved& s = saved_[i];
+    s.valid = false;
+    if (!s.image || s.width != width || s.height != height) {
+      if (s.image)
+        retired_images_.push_back({s.image, s.memory});
+      s = {};
+      VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      info.imageType = VK_IMAGE_TYPE_2D;
+      info.format = VK_FORMAT_R32_SFLOAT;  // LeaseTexture's
+      info.extent = {width, height, 1};
+      info.mipLevels = 1;
+      info.arrayLayers = 1;
+      info.samples = VK_SAMPLE_COUNT_1_BIT;
+      info.tiling = VK_IMAGE_TILING_OPTIMAL;
+      info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      if (!ui::vulkan::util::CreateDedicatedAllocationImage(
+              device, info, ui::vulkan::util::MemoryPurpose::kDeviceLocal, s.image, s.memory)) {
+        REXGPU_ERROR("Shadow lease: a {}x{} image for the copy of {:08X}'s texture", width, height,
+                     r.base);
+        s = {};
+        continue;
+      }
+      s.width = width;
+      s.height = height;
+    }
+    // The texture: into the transfer source layout and back (if the teardown fails, the old
+    // caches stay in use).
+    VkPipelineStageFlags stage;
+    VkAccessFlags access;
+    VkImageLayout layout;
+    const VulkanTextureCache::VulkanTexture::Usage usage =
+        vt.SetUsage(VulkanTextureCache::VulkanTexture::Usage::kTransferDestination);
+    vt.SetUsage(usage);  // read only: the copy leaves it as it was
+    cache.GetTextureUsageMasks(usage, stage, access, layout);
+    if (layout == VK_IMAGE_LAYOUT_UNDEFINED)
+      continue;
+    command_processor_.PushImageMemoryBarrier(
+        vt.image(), ui::vulkan::util::InitializeSubresourceRange(), stage,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, access, VK_ACCESS_TRANSFER_READ_BIT, layout,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        false);
+    command_processor_.PushImageMemoryBarrier(
+        s.image, ui::vulkan::util::InitializeSubresourceRange(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        false);
+    command_processor_.SubmitBarriers(true);
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {width, height, 1};
+    commands.CmdVkCopyImage(CopyImageFunction(), vt.image(), s.image, region);
+    command_processor_.PushImageMemoryBarrier(
+        vt.image(), ui::vulkan::util::InitializeSubresourceRange(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+        stage, 0, access, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED, false);
+    command_processor_.PushImageMemoryBarrier(
+        s.image, ui::vulkan::util::InitializeSubresourceRange(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+    command_processor_.SubmitBarriers(true);
+    s.valid = true;
+    s.key = key;
+    SavedCopy();
+    REXGPU_WARN(
+        "Shadow lease: {:08X}'s texture copied before a cache teardown in frame {} (its memory is "
+        "stale): the new cache's first load of it is written from the copy",
+        r.base, command_processor_.GetCurrentFrame());
+  }
+}
+
+bool Fh1ShadowLease::ServeLoad(void* texture_pointer) {
+  auto& vt = *static_cast<VulkanTextureCache::VulkanTexture*>(
+      static_cast<VulkanTextureCache::Texture*>(texture_pointer));
+  const VulkanTextureCache::TextureKey& key = vt.key();
+  const int range = ServableRange(key.base_page << 12);
+  if (range < 0)
+    return false;
+  Saved& s = saved_[size_t(range)];
+  if (!s.valid || !(s.key == key))
+    return false;
+  auto& cache = static_cast<VulkanTextureCache&>(vt.texture_cache());
+  vt.MarkAsUsed();
+  // As a load: into the transfer destination usage.
+  const VulkanTextureCache::VulkanTexture::Usage old_usage =
+      vt.SetUsage(VulkanTextureCache::VulkanTexture::Usage::kTransferDestination);
+  VkPipelineStageFlags stage;
+  VkAccessFlags access;
+  VkImageLayout layout;
+  cache.GetTextureUsageMasks(old_usage, stage, access, layout);
+  command_processor_.PushImageMemoryBarrier(
+      vt.image(), ui::vulkan::util::InitializeSubresourceRange(), stage,
+      VK_PIPELINE_STAGE_TRANSFER_BIT, access, VK_ACCESS_TRANSFER_WRITE_BIT, layout,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+      false);
+  command_processor_.SubmitBarriers(true);
+  VkImageCopy region{};
+  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.extent = {s.width, s.height, 1};
+  command_processor_.deferred_command_buffer().CmdVkCopyImage(CopyImageFunction(), s.image,
+                                                              vt.image(), region);
+  Served(range, texture_pointer);
+  if (!served_logged_) {
+    served_logged_ = true;
+    REXGPU_WARN(
+        "Shadow lease: {:08X}'s new texture written from the copy saved before the cache "
+        "teardown in frame {} (not loaded from the memory the lease left)",
+        bases()[size_t(range)], command_processor_.GetCurrentFrame());
+  }
+  return true;
+}
+
+std::string Fh1ShadowLease::TakeApplyRequest() {
+  std::string request;
+  request.swap(apply_request_);
+  return request;
 }
 
 bool Fh1ShadowLease::WriteLeaseStorage(VulkanRenderTargetCache& render_target_cache,
@@ -1095,6 +1268,22 @@ void Fh1ShadowLease::FrameEnd() {
         evict_why, command_processor_.GetCurrentFrame(), frames() - last_range_resolve_);
     command_processor_.Fh1EvictionPassForTest();
   }
+  if (apply_idle_ && !idle_applied_ && frames() - last_range_resolve_ >= apply_idle_) {
+    idle_applied_ = true;
+    const bool big = REXCVAR_GET(fh1_output_width) != 2560;
+    apply_request_ =
+        fmt::format("{} {} {} {} {}", 9000 + ++apply_count_, big ? 2560 : 1920, big ? 1440 : 1080,
+                    REXCVAR_GET(fh1_native_scene_scale), REXCVAR_GET(fh1_upscaler));
+    REXGPU_WARN("FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: a live graphics change in frame {}: {}",
+                command_processor_.GetCurrentFrame(), apply_request_);
+  }
+  if (eviction_keeps() && !kept_logged_) {
+    kept_logged_ = true;
+    REXGPU_WARN(
+        "Shadow lease: a leased texture was kept from an eviction in frame {} (its memory "
+        "is stale)",
+        command_processor_.GetCurrentFrame());
+  }
   // Every 30 s the counts since the start (the game ends with a hard exit when its window
   // closes, so a line at shutdown is not always written).
   const int64_t now = NowMs();
@@ -1184,8 +1373,9 @@ bool Fh1ShadowLease::Before(VulkanRenderTargetCache& rtc,
     written_length_out = 0;
     return true;
   }
-  last_range_resolve_ = frames();  // FORZA_TEST_SHADOW_LEASE_EVICT_IDLE
+  last_range_resolve_ = frames();  // FORZA_TEST_SHADOW_LEASE_EVICT_IDLE and _APPLY_IDLE
   idle_evicted_ = false;
+  idle_applied_ = false;
   // A range with a tripwire hit is no longer leased: kept (exact for any reader).
   if (mode == sl::Mode::kLease && !Leasable(range))
     mode = sl::Mode::kKeep;
@@ -1369,6 +1559,7 @@ void Fh1ShadowLease::After(VulkanRenderTargetCache& rtc, VulkanTextureCache& tex
     lease.OtherResolve(start, length);
     return;
   }
+  saved_[size_t(plan.range)].valid = false;  // what it saved is older than this resolve
   lease.StockWrote(plan.range, start, length);
   if (plan.stock) {
     // verify: the texture now loads from this stock write, not from the last lease.

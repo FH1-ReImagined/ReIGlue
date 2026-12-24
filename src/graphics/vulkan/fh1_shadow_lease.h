@@ -47,6 +47,17 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   // texture of a listed range, R32_SFLOAT, plain 2D, unscaled.
   bool WantsStorage(VulkanTextureCache& texture_cache, const VulkanTextureCache::TextureKey& key,
                     VkFormat format) const;
+  // And whether it gets the copy source usage (`lease`: SaveHolders copies it).
+  bool WantsCopySource(const VulkanTextureCache::TextureKey& key, VkFormat format) const;
+  // Before a cache teardown (the live graphics change): whether a texture holding a stale range
+  // goes with it, and the copies of those textures (the command processor opens a submission and
+  // waits for it before the teardown). The new cache's first load of the range is written from
+  // the copy (ServeLoad).
+  bool HasStaleHolders() const;
+  void SaveHolders();
+  bool ServeLoad(void* texture) override;
+  // FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: the live graphics request it makes, or empty.
+  std::string TakeApplyRequest();
 
  private:
   friend class VulkanRenderTargetCache;
@@ -113,7 +124,27 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   uint32_t evict_on_frames_ = 0, evict_on_left_ = 0;
   bool evict_on_skip_ = false;  // FORZA_TEST_SHADOW_LEASE_EVICT_ON_SKIP
   uint64_t skipped_resolves_ = 0;
+  // FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: a live graphics change once the ranges have had no resolve
+  // for n frames (the output size switched between 1920x1080 and 2560x1440).
+  uint32_t apply_idle_ = 0;
+  bool idle_applied_ = false;
+  std::string apply_request_;
+  uint32_t apply_count_ = 0;
+  bool LeaseTexture(const VulkanTextureCache::TextureKey& key, VkFormat format) const;
+  // The copies SaveHolders made, one per range: valid until the range's next resolve.
+  struct Saved {
+    bool valid = false;
+    VulkanTextureCache::TextureKey key{};
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0, height = 0;
+  };
+  std::vector<Saved> saved_;
+  bool served_logged_ = false, kept_logged_ = false;
   uint32_t load_hit_lines_ = 0;
+  PFN_vkCmdCopyImage copy_image_ = nullptr;
+  PFN_vkCmdCopyImage CopyImageFunction();
   bool failed_ = false;
   VkPipelineLayout lease_layout_ = VK_NULL_HANDLE;
   VkPipeline lease_pipeline_ = VK_NULL_HANDLE;

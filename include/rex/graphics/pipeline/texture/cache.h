@@ -276,6 +276,8 @@ class TextureCache {
     uint64_t GetHostMemoryUsage() const { return host_memory_usage_; }
 
     uint64_t last_usage_submission_index() const { return last_usage_submission_index_; }
+    // FH1 (1580): the next (more recently used) texture in the usage list, for the eviction walk.
+    Texture* fh1_used_next() const { return used_next_; }
     uint64_t last_usage_time() const { return last_usage_time_; }
     static constexpr uint32_t kOutdatedBitBase = UINT32_C(1) << 0;
     static constexpr uint32_t kOutdatedBitMips = UINT32_C(1) << 1;

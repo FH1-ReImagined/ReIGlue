@@ -399,6 +399,60 @@ void CpuRewrites() {
   CHECK(s.TotalLine().find("stale memory rewritten by the CPU 1") != std::string::npos);
 }
 
+// The eviction hole (a texture holding a stale range evicted while unused, then sampled before
+// any new resolve, loaded from the stale memory) and what closes it.
+void PinAndServe() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, other = 0;
+  {
+    // Without the pin: the texture goes, a new one loads from the stale memory: a hit, retired.
+    sl::State o(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    o.Leased(0, &holder, start, length, true);
+    o.TextureGone(&holder);
+    o.TextureLoading(&other, start, length, 0, 0);
+    CHECK(o.tripwire() == 1 && o.trip_loads() == 1 && !o.Leasable(0));
+  }
+  sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+  CHECK(!s.Pinned(&holder) && !s.Pinned(nullptr));
+  s.Leased(0, &holder, start, length, true);
+  // Evicted while leased, then sampled before any new resolve: the cache keeps the texture (the
+  // only copy of the map), so the sample needs no load and reads what the lease wrote.
+  CHECK(s.Pinned(&holder) && !s.Pinned(&other));
+  s.EvictionKept();
+  CHECK(s.tripwire() == 0 && s.drops() == 0 && s.eviction_keeps() == 1 &&
+        s.ServableRange(start) == -1);
+  // A cache teardown: the texture goes after its copy was saved; the new cache's texture is
+  // written from the copy, not loaded: no hit, and it holds the lease (and the pin) from then on.
+  s.SavedCopy();
+  s.TextureGone(&holder);
+  CHECK(!s.Pinned(&holder) && s.drops() == 1 && s.ServableRange(start) == 0 &&
+        s.ServableRange(start + 0x1000) == -1);
+  s.Served(0, &other);
+  CHECK(s.tripwire() == 0 && s.serves() == 1 && s.Pinned(&other) && s.ServableRange(start) == -1 &&
+        s.Leasable(0));
+  // A reload of that texture (the CPU wrote the memory, say) is still a hit.
+  s.TextureLoading(&other, start, length, 0, 0);
+  CHECK(s.tripwire() == 1 && s.stale_reloads() == 1 && !s.Pinned(&other));
+  // The pin ends with the range's next stock write, a write-back and a device loss.
+  s.Leased(0, &holder, start, length, true);
+  CHECK(s.Pinned(&holder));
+  s.StockWrote(0, start, length);
+  CHECK(!s.Pinned(&holder) && s.ServableRange(start) == -1);
+  s.Leased(0, &holder, start, length, true);
+  s.WrittenBack(0, true);
+  CHECK(!s.Pinned(&holder));
+  s.Leased(0, &holder, start, length, true);
+  s.DropAll();
+  CHECK(!s.Pinned(&holder));
+  CHECK(s.TotalLine().find("kept from eviction 1, saved 1, loaded from a saved copy 1") !=
+        std::string::npos);
+  // keep and verify: nothing is stale, nothing is pinned or served.
+  sl::State k(sl::Mode::kKeep, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+  k.Leased(0, &holder, start, length, false);
+  k.TextureGone(&holder);
+  CHECK(!k.Pinned(&holder) && k.ServableRange(start) == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -409,6 +463,7 @@ int main() {
   Textures();
   StateCounts();
   CpuRewrites();
+  PinAndServe();
   std::printf("shadow lease: all checks passed\n");
   return 0;
 }

@@ -1340,6 +1340,9 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
                             ->WantsStorage(*this, key, formats[0]);
     if (fh1_lease_storage)
       image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    // And in `lease` mode the copy source usage: a cache teardown copies it first.
+    if (static_cast<Fh1ShadowLease*>(fh1_shadow_lease::active)->WantsCopySource(key, formats[0]))
+      image_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   }
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;

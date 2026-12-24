@@ -108,18 +108,20 @@ def test_off_each_place_tests_the_pointer_once():
     assert hook in body(tex, "boolTextureCache::CommitPreparedTextureLoad(")
     assert hook in body(tex, "TextureCache::Texture::~Texture()")
     assert tex.count(hook) == 3
+    # And the eviction walk's own test of the pointer (once per pass, not per draw).
+    assert tex.count("fh1_shadow_lease::State*constfh1_lease=fh1_shadow_lease::active;") == 1
     # A texture's creation: only with the switch on can it get the storage usage.
     vtc = code(VULKAN_TC)
     create = body(vtc, "std::unique_ptr<TextureCache::Texture>VulkanTextureCache::CreateTexture(")
     assert create.count("if(fh1_shadow_lease::active)[[unlikely]]{") == 1
-    assert vtc.count("fh1_shadow_lease::active") == 2
+    assert vtc.count("fh1_shadow_lease::active") == 3
     cp = code(VULKAN)
     # Every use of the pointer in the command processor, so that a new one (per draw) fails here:
     # made (1), the device-lost report (2), deleted and nulled (2), the swap (2), a vertex buffer
     # that is not in sync (2), a draw's memory export (3), IssueCopy's readback mode (2), the UI
     # mirror (3: the leased resolve's skip, the count), the readback path's write-back (1), the
-    # closed frame's test eviction (2).
-    assert cp.count("fh1_shadow_lease_") == 20, cp.count("fh1_shadow_lease_")
+    # closed frame's test eviction (2), the live graphics change's copy (3) and its test request (2).
+    assert cp.count("fh1_shadow_lease_") == 25, cp.count("fh1_shadow_lease_")
     assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
     assert ("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->SharedRead(vfetch_constant.address"
             "<<2,vfetch_constant.size<<2);}") in cp
@@ -150,11 +152,14 @@ def test_direct3d_12_only_meets_the_null_test():
     users = {p for p in sources() if "fh1_shadow_lease" in read(p)}
     assert {p for p in users if "/vulkan/" not in str(p)} == shared | {HEADER}
     test = "if(fh1_shadow_lease::State*constlease=fh1_shadow_lease::active)[[unlikely]]{"
+    # The texture cache's eviction walk reads it once a pass (its keep test is a null test too).
+    walk = {TEXTURES: 1}
     for path in shared:
         flat = code(path)
-        assert flat.count("fh1_shadow_lease::active") == flat.count(test), path
+        extra = walk.get(path, 0)
+        assert flat.count("fh1_shadow_lease::active") == flat.count(test) + extra, path
         # Nothing but the include and the tests' own lines name it.
-        assert flat.count("fh1_shadow_lease") == flat.count(test) * 2 + 1, path
+        assert flat.count("fh1_shadow_lease") == flat.count(test) * 2 + 1 + extra * 2, path
 
 
 def test_what_makes_a_retire_and_a_stock_write_work():
@@ -173,6 +178,51 @@ def test_what_makes_a_retire_and_a_stock_write_work():
     # So does a lease write that failed.
     failed = after[after.index("lease.Refuse(plan.range,sl::Refusal::kGpu);"):]
     assert failed.index("lease.pending_[size_t(plan.range)].valid=false;") < failed.index("return;")
+
+
+def test_a_leased_texture_is_not_evicted():
+    tex = code(TEXTURES)
+    loop = body(tex, "voidTextureCache::CompletedSubmissionUpdated(")
+    walk = "Texture*texture=texture_used_first_;while(texture!=nullptr){"
+    keep = ("Texture*constnext=texture->fh1_used_next();if(fh1_lease&&fh1_lease->Pinned(texture))"
+            "[[unlikely]]{fh1_lease->EvictionKept();++fh1_kept;texture=next;continue;}")
+    assert walk in loop and keep in loop
+    # After the checks that end the walk, before the texture is destroyed.
+    assert loop.index(walk) < loop.rindex("if(texture->last_usage_submission_index()>"
+                                          "completed_submission_index){break;}") < loop.index(keep)
+    assert loop.index(keep) < loop.index("textures_.erase(found_texture_it);")
+    assert loop.index("textures_.erase(found_texture_it);") < loop.rindex("texture=next;}")
+    # Nothing else in the walk erases a texture.
+    assert loop.count("textures_.erase(") == 1
+
+
+def test_a_cache_teardown_copies_and_the_next_load_is_served():
+    cp = code(VULKAN)
+    apply = body(cp, "voidVulkanCommandProcessor::Fh1ApplyGraphicsRequest()")
+    save = ("if(fh1_shadow_lease_&&fh1_shadow_lease_->HasStaleHolders()&&BeginSubmission(false))"
+            "[[unlikely]]{fh1_shadow_lease_->SaveHolders();}")
+    assert save in apply
+    # The copy is recorded before the wait, and the wait comes before the old caches go.
+    assert apply.index(save) < apply.index("if(!AwaitAllQueueOperationsCompletion()){")
+    assert apply.index("if(!AwaitAllQueueOperationsCompletion()){") < apply.index(
+        "old_textures.reset();")
+    assert apply.index("if(!AwaitAllQueueOperationsCompletion()){") < apply.index(
+        "old_scene_textures.reset();")
+    prepare = body(code(TEXTURES), "boolTextureCache::PrepareTextureLoad(")
+    serve = ("if(base_outdated&&!mips_outdated&&lease->ServeLoad(&texture)&&"
+             "texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())){returnfalse;}")
+    assert serve in prepare
+    assert prepare.index(serve) < prepare.index("lease->TextureLoading(")
+    # The copy needs the copy source usage on the textures `lease` may hold.
+    create = body(code(VULKAN_TC), "std::unique_ptr<TextureCache::Texture>VulkanTextureCache::CreateTexture(")
+    assert ("->WantsCopySource(key,formats[0]))image_create_info.usage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;"
+            in create)
+    lease = code(LEASE)
+    assert "returnmode()==sl::Mode::kLease&&LeaseTexture(key,format);" in lease
+    # A saved copy is older than the range's next resolve.
+    after = body(lease, "voidFh1ShadowLease::After(")
+    assert after.index("saved_[size_t(plan.range)].valid=false;") < after.index(
+        "lease.StockWrote(plan.range,start,length);")
 
 
 def test_the_vertex_hook_is_not_per_draw():

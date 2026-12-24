@@ -7102,6 +7102,12 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
     Fh1EvictionPassForTest();
     AwaitAllQueueOperationsCompletion();
   }
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_APPLY_IDLE): the lease's request.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    const std::string test_request = fh1_shadow_lease_->TakeApplyRequest();
+    if (!test_request.empty())
+      rex::cvar::SetFlagByName("fh1_graphics_request", test_request);
+  }
   const std::string request = rex::cvar::GetFlagByName("fh1_graphics_request");
   if (request.empty() || request == fh1_last_graphics_request_) return;
   fh1_last_graphics_request_ = request;
@@ -7142,6 +7148,12 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
       REXCVAR_GET(forza_native_width) > 0) {
     result("error: live graphics currently requires standard 16:9 host rendering");
     return;
+  }
+  // FH1 (1580): a texture holding a shadow lease's stale memory goes with the old caches: copied
+  // first (this wait covers the copy), and the new cache's first load of it comes from the copy.
+  if (fh1_shadow_lease_ && fh1_shadow_lease_->HasStaleHolders() && BeginSubmission(false))
+      [[unlikely]] {
+    fh1_shadow_lease_->SaveHolders();
   }
   if (!AwaitAllQueueOperationsCompletion()) {
     result("error: could not finish pending GPU work");

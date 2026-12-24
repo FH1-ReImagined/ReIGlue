@@ -556,6 +556,44 @@ class State {
       Hit(r, holder ? stale_reloads_ : trip_loads_);
     }
   }
+  // Whether the texture cache must keep `texture` when it evicts: it holds a lease whose guest
+  // memory is stale, so it is the only copy of what the range's last resolve drew (an eviction
+  // and a load from that memory would sample stale bytes). Bounded by one texture per listed range;
+  // it ends with the range's next stock write or write-back, a reload of the texture, its
+  // destruction by a cache teardown and a device loss.
+  bool Pinned(const void* texture) const {
+    if (!texture)
+      return false;
+    for (const Range& r : ranges_) {
+      if (r.stale && r.holder == texture)
+        return true;
+    }
+    return false;
+  }
+  void EvictionKept() { ++eviction_keeps_; }
+  // The range whose saved copy a new texture over `base` may be loaded from: stale and without a
+  // holder (its texture went with a cache teardown after the copy was saved), or -1.
+  int ServableRange(uint32_t base) const {
+    for (size_t i = 0; i < ranges_.size(); ++i) {
+      const Range& r = ranges_[i];
+      if (r.stale && !r.holder && r.base == base)
+        return int(i);
+    }
+    return -1;
+  }
+  // The texture was loaded from the range's saved copy: the lease's texture again.
+  void Served(int range, const void* texture) {
+    ranges_[size_t(range)].holder = texture;
+    ++serves_;
+  }
+  void SavedCopy() { ++saves_; }
+  // The texture cache, before it loads a texture from guest memory: true when the lease wrote it
+  // from its saved copy instead (Vulkan's), so it is up to date without the load.
+  virtual bool ServeLoad(void* /*texture*/) { return false; }
+  uint64_t eviction_keeps() const { return eviction_keeps_; }
+  uint64_t saves() const { return saves_; }
+  uint64_t serves() const { return serves_; }
+
   // A texture object is destroyed (evicted, or the cache cleared): a lease it held is dropped.
   void TextureGone(const void* texture) {
     for (Range& r : ranges_) {
@@ -683,11 +721,12 @@ class State {
                   " tripwire %llu (loads %llu, resolves %llu, memory exports %llu, fetches %llu, "
                   "mirrors %llu, stale reloads %llu, failed write-backs %llu), reloads after a "
                   "lease %llu (%llu from stale memory), dropped %llu, written back %llu, stale "
-                  "memory rewritten by the CPU %llu",
+                  "memory rewritten by the CPU %llu, kept from eviction %llu, saved %llu, loaded "
+                  "from a saved copy %llu",
                   u(tripwire()), u(trip_loads_), u(trip_resolves_), u(trip_memexports_),
                   u(trip_fetches_), u(trip_mirrors_), u(stale_reloads_), u(failed_write_backs_),
                   u(guest_reloads_), u(stale_reloads_), u(drops_), u(write_backs_),
-                  u(cpu_rewrites_));
+                  u(cpu_rewrites_), u(eviction_keeps_), u(saves_), u(serves_));
     text += part;
     if (poison_) {
       std::snprintf(part, sizeof(part), ", poison fills %llu", u(poison_fills_));
@@ -736,6 +775,7 @@ class State {
   uint64_t guest_reloads_ = 0, stale_reloads_ = 0, drops_ = 0, write_backs_ = 0;
   uint64_t poison_fills_ = 0, compares_skipped_ = 0, compares_incomplete_ = 0;
   uint64_t cpu_rewrites_ = 0;
+  uint64_t eviction_keeps_ = 0, saves_ = 0, serves_ = 0;
 };
 
 // Set by the Vulkan command processor when the switch is on, before its first draw, and cleared
