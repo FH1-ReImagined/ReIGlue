@@ -7,10 +7,12 @@
 
 #include <rex/graphics/xenos.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace sl = rex::graphics::fh1_shadow_lease;
 namespace xenos = rex::graphics::xenos;
@@ -363,18 +365,25 @@ void StateCounts() {
   CHECK(a.TotalLine().find("alternating every 3 frames") != std::string::npos);
 }
 
+// The CPU wrote [cpu_start, cpu_end) since the lease (whole 4 KB pages); the rest still holds what
+// the GPU wrote. The shared memory's answers as the texture cache passes them on.
+struct Pages {
+  uint32_t cpu_start, cpu_end;
+};
+bool PagesGpuWritten(void* context, uint32_t s, uint32_t l, bool all) {
+  const Pages& p = *static_cast<const Pages*>(context);
+  const bool inside = s >= p.cpu_start && uint64_t(s) + l <= p.cpu_end;  // only CPU pages
+  const bool apart = uint64_t(s) + l <= p.cpu_start || s >= p.cpu_end;   // no CPU page
+  return all ? apart : !inside;
+}
+
 // The CPU writing the stale memory (the game streaming another texture there): those pages hold
 // the CPU's bytes in stock too, so loading only them is no hit.
 void CpuRewrites() {
   const uint32_t start = 0x1D295000u, length = 0x400000u;
   int holder = 0, other = 0;
-  struct Pages {
-    uint32_t cpu_start, cpu_end;  // the CPU wrote [cpu_start, cpu_end) since the lease
-  } pages{start, start + length / 2};
-  const sl::State::GpuWritten gpu_written = +[](void* context, uint32_t s, uint32_t l) {
-    const Pages& p = *static_cast<const Pages*>(context);
-    return s < p.cpu_start || uint64_t(s) + l > p.cpu_end;
-  };
+  Pages pages{start, start + length / 2};
+  const sl::State::GpuWritten gpu_written = PagesGpuWritten;
   sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
   s.Leased(0, &holder, start, length, true);
   s.TextureLoading(&other, start + 0x1000, 0x80000, 0, 0, gpu_written, &pages);
@@ -384,7 +393,8 @@ void CpuRewrites() {
   t.Leased(0, &holder, start, length, true);
   t.TextureLoading(&other, start + length / 2 - 0x1000, 0x2000, 0, 0, gpu_written, &pages);
   CHECK(t.tripwire() == 1 && t.trip_loads() == 1 && !t.Leasable(0));
-  // The holder reloaded over the stale half: a stale reload.
+  // The holder reloaded over the stale half, from a lease that did not write all of it: a stale
+  // reload (with a whole lease its texels are written back first: HolderWriteBack).
   sl::State h(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
   h.Leased(0, &holder, start, length, true);
   h.TextureLoading(&holder, start, length, 0, 0, gpu_written, &pages);
@@ -413,8 +423,9 @@ void PinAndServe() {
     CHECK(o.tripwire() == 1 && o.trip_loads() == 1 && !o.Leasable(0));
   }
   sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
-  CHECK(!s.Pinned(&holder) && !s.Pinned(nullptr));
-  s.Leased(0, &holder, start, length, true);
+  CHECK(!s.Pinned(&holder) && !s.Pinned(nullptr) && !s.HasStaleHolders());
+  s.Leased(0, &holder, start, length, true, true);
+  CHECK(s.HasStaleHolders());
   // Evicted while leased, then sampled before any new resolve: the cache keeps the texture (the
   // only copy of the map), so the sample needs no load and reads what the lease wrote.
   CHECK(s.Pinned(&holder) && !s.Pinned(&other));
@@ -423,16 +434,23 @@ void PinAndServe() {
         s.ServableRange(start) == -1);
   // A cache teardown: the texture goes after its copy was saved; the new cache's texture is
   // written from the copy, not loaded: no hit, and it holds the lease (and the pin) from then on.
-  s.SavedCopy();
+  s.SavedCopy(0, CarTexture());
+  CHECK(s.ServableRange(start) == -1);  // the holder is still there
   s.TextureGone(&holder);
   CHECK(!s.Pinned(&holder) && s.drops() == 1 && s.ServableRange(start) == 0 &&
-        s.ServableRange(start + 0x1000) == -1);
+        s.ServableRange(start + 0x1000) == -1 && !s.HasStaleHolders());
+  Pages none{0, 0};  // no CPU write since the lease
+  CHECK(s.ServeRange(CarTexture(), length, PagesGpuWritten, &none) == 0);
   s.Served(0, &other);
   CHECK(s.tripwire() == 0 && s.serves() == 1 && s.Pinned(&other) && s.ServableRange(start) == -1 &&
         s.Leasable(0));
-  // A reload of that texture (the CPU wrote the memory, say) is still a hit.
-  s.TextureLoading(&other, start, length, 0, 0);
-  CHECK(s.tripwire() == 1 && s.stale_reloads() == 1 && !s.Pinned(&other));
+  // The copy is used once: when the served texture goes too, nothing is served again (the next
+  // load of the range is a load from the stale memory, a hit).
+  s.TextureGone(&other);
+  CHECK(s.ServableRange(start) == -1 &&
+        s.ServeRange(CarTexture(), length, PagesGpuWritten, &none) == -1);
+  s.TextureLoading(&holder, start, length, 0, 0, PagesGpuWritten, &none);
+  CHECK(s.tripwire() == 1 && s.trip_loads() == 1 && !s.Leasable(0));
   // The pin ends with the range's next stock write, a write-back and a device loss.
   s.Leased(0, &holder, start, length, true);
   CHECK(s.Pinned(&holder));
@@ -449,8 +467,331 @@ void PinAndServe() {
   // keep and verify: nothing is stale, nothing is pinned or served.
   sl::State k(sl::Mode::kKeep, {0x1D295000u}, sl::Perturb::kNone, false, 0);
   k.Leased(0, &holder, start, length, false);
+  k.SavedCopy(0, CarTexture());
   k.TextureGone(&holder);
-  CHECK(!k.Pinned(&holder) && k.ServableRange(start) == -1);
+  CHECK(!k.Pinned(&holder) && k.ServableRange(start) == -1 && !k.HasStaleHolders());
+}
+
+// The review's sequence: a teardown's copy served, play goes on; the copy must never be used again
+// for a later, different state of the range, and never for a retired range.
+void SavedCopyOnce() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, served = 0, other = 0;
+  Pages none{0, 0};
+  {
+    // Served, then more leases (they write the served texture), then a stale reload of it retires
+    // the range; the texture goes out of date again or is evicted: nothing is served from the old
+    // copy (made at the settings change).
+    sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    s.SavedCopy(0, CarTexture());
+    s.TextureGone(&holder);
+    s.Served(0, &served);
+    s.Leased(0, &served, start, length, true, true);
+    s.Leased(0, &served, start, length, true, true);
+    s.TextureLoading(&served, start, length, 0, 0);  // a stale reload (no page model: all GPU's)
+    CHECK(s.tripwire() == 1 && s.stale_reloads() == 1 && !s.Leasable(0));
+    CHECK(s.ranges()[0].stale && !s.ranges()[0].holder);  // the state the review describes
+    CHECK(s.ServableRange(start) == -1 &&
+          s.ServeRange(CarTexture(), length, PagesGpuWritten, &none) == -1);
+  }
+  {
+    // Saved, then a lease before the teardown's load: the copy is older than that lease.
+    sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    s.SavedCopy(0, CarTexture());
+    s.Leased(0, &holder, start, length, true, true);
+    s.TextureGone(&holder);
+    CHECK(s.ServableRange(start) == -1);
+  }
+  {
+    // Saved and the holder gone, but the range retired (another texture loaded the stale memory):
+    // never served.
+    sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    s.SavedCopy(0, CarTexture());
+    s.TextureLoading(&other, start, length, 0, 0);
+    CHECK(!s.Leasable(0));
+    s.TextureGone(&holder);
+    CHECK(s.ServableRange(start) == -1);
+  }
+  {
+    // The teardown did not happen (the old caches stay): the copy is discarded.
+    sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    s.SavedCopy(0, CarTexture());
+    s.DiscardSaved();
+    s.TextureGone(&holder);
+    CHECK(s.ServableRange(start) == -1);
+  }
+}
+
+// ServeRange's own checks: the same texture, a whole lease, no CPU write since; a refused texture
+// loads from the stale memory and that load is a hit.
+void ServeChecks() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, other = 0;
+  Pages none{0, 0};
+  auto torn_down = [&](bool whole) {
+    sl::State* s = new sl::State(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s->Leased(0, &holder, start, length, true, whole);
+    s->SavedCopy(0, CarTexture());
+    s->TextureGone(&holder);
+    return s;
+  };
+  {
+    sl::State& s = *torn_down(true);
+    CHECK(s.ServeRange(CarTexture(), length, PagesGpuWritten, &none) == 0);
+    // Another height over the same memory: not the saved texture.
+    sl::TextureFacts taller = CarTexture();
+    taller.height = 2048;
+    CHECK(s.ServeRange(taller, 2 * length, PagesGpuWritten, &none) == -1);
+    s.TextureLoading(&other, start, 2 * length, 0, 0, PagesGpuWritten, &none);
+    CHECK(s.tripwire() == 1 && s.trip_loads() == 1 && !s.Leasable(0) &&
+          s.ServeRange(CarTexture(), length, PagesGpuWritten, &none) == -1);
+    delete &s;
+  }
+  for (int change = 0; change < 3; ++change) {
+    sl::State& s = *torn_down(true);
+    sl::TextureFacts t = CarTexture();
+    if (change == 0)
+      t.format = 0x12;  // another format (DXT1)
+    if (change == 1)
+      t.pitch = 2048;
+    if (change == 2)
+      t.endian = 0;
+    CHECK(s.ServeRange(t, length, PagesGpuWritten, &none) == -1);
+    delete &s;
+  }
+  {
+    // A page the CPU wrote since the lease: the copy has the lease's bytes there, stock the CPU's.
+    sl::State& s = *torn_down(true);
+    Pages cpu{start + 0x58000u, start + 0xD8000u};
+    CHECK(s.ServeRange(CarTexture(), length, PagesGpuWritten, &cpu) == -1);
+    CHECK(s.ServeRange(CarTexture(), length, nullptr, nullptr) == -1);
+    delete &s;
+  }
+  {
+    // A lease that wrote only part of the texture.
+    sl::State& s = *torn_down(false);
+    CHECK(s.ServeRange(CarTexture(), length, PagesGpuWritten, &none) == -1);
+    delete &s;
+  }
+  {
+    // The texture's base reaches past what the lease made stale.
+    sl::State& s = *torn_down(true);
+    CHECK(s.ServeRange(CarTexture(), length + 0x1000, PagesGpuWritten, &none) == -1);
+    delete &s;
+  }
+}
+
+// The holder of a stale range out of date through a CPU write into part of its memory (the map
+// screen's texture streamed there): its texels are written back into the pages still holding the
+// lease's stale bytes before its reload, so the reload reads what stock would; not a hit.
+class WriteBackModel : public sl::State {
+ public:
+  using sl::State::State;
+  bool ok = true;
+  int calls = 0, range = -1;
+  const void* texture = nullptr;
+  bool WriteBackHolder(int r, const void* t) override {
+    ++calls;
+    range = r;
+    texture = t;
+    return ok;
+  }
+};
+
+void HolderWriteBack() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, other = 0;
+  Pages map{start + 0x58000u, start + 0xD8000u};  // the map screen's DXT1 texture (512 KB)
+  {
+    WriteBackModel s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    // A load of only the CPU's pages (the map texture itself): no hit, no write-back.
+    s.TextureLoading(&other, start + 0x58000u, 0x80000u, 0, 0, PagesGpuWritten, &map);
+    CHECK(s.calls == 0 && s.tripwire() == 0 && s.ranges()[0].stale);
+    // The holder sampled again: written back first, then loaded; not stale, still leasable.
+    s.TextureLoading(&holder, start, length, 0, 0, PagesGpuWritten, &map);
+    CHECK(s.calls == 1 && s.range == 0 && s.texture == &holder);
+    CHECK(s.tripwire() == 0 && s.holder_write_backs() == 1 && s.guest_reloads() == 1 &&
+          !s.ranges()[0].stale && !s.ranges()[0].holder && s.Leasable(0) && !s.Pinned(&holder));
+    // Loads after it see memory as stock has it: nothing is counted.
+    s.TextureLoading(&other, start, length, 0, 0, PagesGpuWritten, &map);
+    CHECK(s.tripwire() == 0 && s.calls == 1);
+    CHECK(s.TotalLine().find("written back from the texture after a CPU write 1") !=
+          std::string::npos);
+    // The next lease leases again.
+    s.Leased(0, &holder, start, length, true, true);
+    CHECK(s.ranges()[0].stale && s.Pinned(&holder));
+  }
+  {
+    // The write-back could not be made: the stale reload it was.
+    WriteBackModel s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.ok = false;
+    s.Leased(0, &holder, start, length, true, true);
+    s.TextureLoading(&holder, start, length, 0, 0, PagesGpuWritten, &map);
+    CHECK(s.calls == 1 && s.tripwire() == 1 && s.stale_reloads() == 1 && !s.Leasable(0) &&
+          s.holder_write_backs() == 0);
+  }
+  {
+    // A lease that wrote only part of the texture: not written back, a stale reload.
+    WriteBackModel s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, false);
+    s.TextureLoading(&holder, start, length, 0, 0, PagesGpuWritten, &map);
+    CHECK(s.calls == 0 && s.stale_reloads() == 1);
+  }
+  {
+    // A reload with no CPU write at all (FORZA_TEST_SHADOW_LEASE_TRIP's): the tripwire's case.
+    WriteBackModel s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    Pages none{0, 0};
+    s.Leased(0, &holder, start, length, true, true);
+    s.TextureLoading(&holder, start, length, 0, 0, PagesGpuWritten, &none);
+    CHECK(s.calls == 0 && s.stale_reloads() == 1 && !s.Leasable(0));
+  }
+  {
+    // Another texture over the lease's pages while the holder is fine: a hit, not a write-back.
+    WriteBackModel s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    s.TextureLoading(&other, start, length, 0, 0, PagesGpuWritten, &map);
+    CHECK(s.calls == 0 && s.trip_loads() == 1);
+  }
+  {
+    // The CPU wrote all of it: not stale any more, nothing to write back.
+    WriteBackModel s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    Pages all{start, start + length};
+    s.Leased(0, &holder, start, length, true, true);
+    s.TextureLoading(&holder, start, length, 0, 0, PagesGpuWritten, &all);
+    CHECK(s.calls == 0 && s.tripwire() == 0 && s.cpu_rewrites() == 1 && !s.ranges()[0].stale);
+  }
+  {
+    // keep: nothing is stale, so nothing is written back.
+    WriteBackModel s(sl::Mode::kKeep, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, false, true);
+    s.TextureLoading(&holder, start, length, 0, 0, PagesGpuWritten, &map);
+    CHECK(s.calls == 0 && s.tripwire() == 0);
+  }
+}
+
+// The cache's eviction walk (the template TextureCache::CompletedSubmissionUpdated runs) over a
+// model of its usage list: least recently used first; evicting a texture unlinks it and frees its
+// memory, as the cache's does.
+struct ModelTexture {
+  int id = 0;
+  uint64_t last_submission = 0;  // the GPU may use it until this submission is done
+  uint64_t mb = 1;
+  ModelTexture* next = nullptr;
+  ModelTexture* prev = nullptr;
+  bool gone = false;
+};
+
+struct ModelCache {
+  std::vector<ModelTexture*> all;
+  ModelTexture* first = nullptr;
+  uint64_t total_mb = 0;
+  std::string order;  // "e<id>" evicted, "k<id>" kept
+  void Add(int id, uint64_t last_submission) {
+    auto* t = new ModelTexture{id, last_submission};
+    all.push_back(t);
+    ModelTexture* last = first;
+    while (last && last->next)
+      last = last->next;
+    (last ? last->next : first) = t;
+    t->prev = last;
+    total_mb += t->mb;
+  }
+  void Destroy(ModelTexture* t) {
+    (t->prev ? t->prev->next : first) = t->next;
+    if (t->next)
+      t->next->prev = t->prev;
+    t->next = t->prev = reinterpret_cast<ModelTexture*>(uintptr_t(0xDEAD));  // read after: a crash
+    t->gone = true;
+    total_mb -= t->mb;
+  }
+  ~ModelCache() {
+    for (ModelTexture* t : all)
+      delete t;
+  }
+  // The cache's walk with a hard limit `limit_mb` and the GPU done with submission `completed`,
+  // the lease pinning `pinned`.
+  uint32_t Walk(uint64_t limit_mb, uint64_t completed, const sl::State& lease, uint32_t* kept) {
+    return sl::EvictionWalk(
+        first, [](ModelTexture* t) { return t->next; },
+        [&](ModelTexture* t) { return total_mb <= limit_mb || t->last_submission > completed; },
+        [&](ModelTexture* t) {
+          if (!lease.Pinned(t))
+            return false;
+          ++*kept;
+          order += "k" + std::to_string(t->id);
+          return true;
+        },
+        [&](ModelTexture* t) {
+          order += "e" + std::to_string(t->id);
+          Destroy(t);
+        });
+  }
+};
+
+void EvictionWalk() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  {
+    // The pinned texture first in the list: kept, the walk goes on and evicts what is behind it,
+    // and stops at the first texture the GPU may still use.
+    ModelCache c;
+    for (int i = 1; i <= 5; ++i)
+      c.Add(i, i <= 4 ? 10 : 20);
+    sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, c.all[0], start, length, true, true);
+    uint32_t kept = 0;
+    CHECK(c.Walk(0, 10, s, &kept) == 3 && kept == 1);
+    CHECK(c.order == "k1e2e3e4" && !c.all[0]->gone && c.all[3]->gone && !c.all[4]->gone);
+    CHECK(c.first == c.all[0] && c.all[0]->next == c.all[4]);
+  }
+  {
+    // Every texture done with but the limit cannot be met (all kept or evicted): the walk ends at
+    // the end of the list.
+    ModelCache c;
+    for (int i = 1; i <= 3; ++i)
+      c.Add(i, 1);
+    sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, c.all[2], start, length, true, true);
+    uint32_t kept = 0;
+    CHECK(c.Walk(0, 5, s, &kept) == 2 && kept == 1 && c.order == "e1e2k3");
+    // Again: only the kept texture is left, and the walk still ends.
+    kept = 0;
+    c.order.clear();
+    CHECK(c.Walk(0, 5, s, &kept) == 0 && kept == 1 && c.order == "k3");
+  }
+  {
+    // Under the limit after two evictions: the walk stops there, as before.
+    ModelCache c;
+    for (int i = 1; i <= 4; ++i)
+      c.Add(i, 1);
+    sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    uint32_t kept = 0;
+    CHECK(c.Walk(2, 5, s, &kept) == 2 && kept == 0 && c.order == "e1e2");
+  }
+  {
+    // With nothing pinned (the lease off, or not stale: keep), the least recently used texture is
+    // evicted until a check stops the walk: the loop the cache had before.
+    ModelCache c;
+    for (int i = 1; i <= 4; ++i)
+      c.Add(i, i == 3 ? 9 : 1);
+    sl::State k(sl::Mode::kKeep, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+    k.Leased(0, c.all[0], start, length, false);
+    uint32_t kept = 0;
+    CHECK(c.Walk(0, 5, k, &kept) == 2 && kept == 0 && c.order == "e1e2" && c.first == c.all[2]);
+  }
+}
+
+// A lease that more than one texture would take is refused with its own reason (one holder per
+// range): the reason's name in the counts line.
+void ManyTextures() {
+  sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
+  s.Refuse(0, sl::Refusal::kManyTextures);
+  CHECK(std::string(sl::RefusalName(sl::Refusal::kManyTextures)) == "more than one texture");
+  CHECK(s.TotalLine().find("stock: more than one texture 1;") != std::string::npos);
 }
 
 }  // namespace
@@ -464,6 +805,11 @@ int main() {
   StateCounts();
   CpuRewrites();
   PinAndServe();
+  SavedCopyOnce();
+  ServeChecks();
+  HolderWriteBack();
+  EvictionWalk();
+  ManyTextures();
   std::printf("shadow lease: all checks passed\n");
   return 0;
 }

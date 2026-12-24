@@ -32,6 +32,9 @@
 //   from it, the scene/UI split's mirror of it into the UI's scaled resolve buffer, a reload of
 //   the lease's own texture, a readback copy that could not be written back. After a range's
 //   first hit it is no longer leased for the session (kept: the copy runs again), with a line.
+//   One texture per listed range holds the lease: when more than one up-to-date texture would
+//   take it (another height over the same memory, say), the resolve is the stock one (refused,
+//   "more than one texture").
 //   Pages of the stale memory the CPU has written since hold the CPU's bytes in stock too (the
 //   game puts the map screen's texture there): a load of only those is no hit, and once the CPU
 //   has written all of it the range is not stale any more.
@@ -39,9 +42,22 @@
 //   drew, so it must never be loaded again from memory:
 //   - the texture cache's eviction (memory over its limits, a menu that leaves the map unused)
 //     keeps it (Pinned), until the range's next stock write or write-back, a reload of it, a
-//     cache teardown or a device loss: one texture per listed range at most;
+//     cache teardown or a device loss;
 //   - the live graphics change, which replaces the caches, copies it first, and the new cache's
-//     first load of the range is written from that copy (ServeLoad);
+//     first load of the same texture is written from that copy (ServeCheck, ServeLoad): once, only
+//     if no page of the range was written by the CPU since, only while the range is not retired
+//     and nothing has written it since (a lease, a stock write or a write-back ends the copy), and
+//     counted only once that texture is up to date. When the copy cannot be made, the change is
+//     refused with an error (the old caches and the texture stay): the bytes cannot be written
+//     back at a closed frame, since the write-back runs the resolve again from its registers and
+//     render target, which later draws have changed;
+//   - a CPU write into part of the range (the map screen) makes the texture out of date: before
+//     its reload, its texels are written back into the pages that still hold the lease's stale
+//     bytes (the depth in bits 8...31 as the copy lays it out, the stencil bits, which the load
+//     shifts out, 0), so the reload reads what stock would, the CPU's bytes and the resolve's; the
+//     range is then not stale (leased again from its next resolve), counted as "written back from
+//     the texture after a CPU write", not as a hit. Only after a lease of the whole texture; else,
+//     or if that write-back cannot be made, it is a stale reload, a hit;
 //   - nothing else destroys a texture while the game runs: ClearCaches has no caller on Vulkan
 //     (and it would drop the shared memory, stock's resolved bytes with it), the split's cache
 //     swap destroys nothing, shutdown and a device loss end the frames.
@@ -269,6 +285,7 @@ enum class Refusal : uint8_t {
   kOwner,                // not one 1x D24S8 host render target owning all of the rectangle
   kNoTexture,            // keep/lease: no up-to-date texture of the range the lease can write
   kOtherTexture,         // lease: another up-to-date texture over the range needs the memory
+  kManyTextures,         // lease: more than one texture would take it (one holder per range)
   kGpu,                  // a pipeline, buffer or descriptor could not be made
   kCount,
 };
@@ -287,6 +304,7 @@ inline const char* RefusalName(Refusal refusal) {
       "owner",
       "no texture",
       "other texture",
+      "more than one texture",
       "gpu",
   };
   static_assert(sizeof(kNames) / sizeof(kNames[0]) == size_t(Refusal::kCount));
@@ -408,6 +426,16 @@ class State {
     uint32_t extent_start = 0, extent_length = 0;
     // The texture the last lease wrote (keep and lease), or null: an identity only, never read.
     const void* holder = nullptr;
+    // `lease`: the stale extent is exactly the base level of the holder, all of whose texels the
+    // last lease wrote, so its image holds every byte of that memory as the lease would have
+    // written it (what the saved copy and the write-back after a CPU write rely on).
+    bool whole = false;
+    // `lease`: a copy of the holder saved before a cache teardown (SaveHolders), which the new
+    // cache's first load of the same texture may be written from: once, and only while the range
+    // is stale, not retired, and nothing has written it since (its next lease, a stock write or a
+    // write-back ends it). `saved_texture` is what the copy was made of.
+    bool saved = false;
+    TextureFacts saved_texture;
     uint64_t leases = 0;  // keep/lease: textures written; verify: private writes
     uint64_t refusals[kRefusals] = {};
     uint64_t compares = 0, texels = 0, mismatches = 0;
@@ -473,12 +501,17 @@ class State {
       r.stale = false;
     }
     r.holder = nullptr;
+    r.whole = false;
+    r.saved = false;  // the copy is older than this write
   }
-  // keep/lease: the lease wrote `texture` for a resolve of [start, + length).
-  void Leased(int range, const void* texture, uint32_t start, uint32_t length, bool stale) {
+  // keep/lease: the lease wrote `texture` for a resolve of [start, + length). `whole`: that is
+  // all of the texture's base level, from its first byte (see Range::whole).
+  void Leased(int range, const void* texture, uint32_t start, uint32_t length, bool stale,
+              bool whole = false) {
     Range& r = ranges_[size_t(range)];
     ++r.leases;
     r.holder = texture;
+    r.saved = false;  // the copy is older than this lease
     if (stale) {
       // The union with what was stale already (the atlas leases one quadrant at a time).
       if (r.stale && r.extent_length) {
@@ -491,6 +524,9 @@ class State {
         r.extent_length = length;
       }
       r.stale = true;
+      r.whole = whole && r.extent_start == start && r.extent_length == length;
+    } else {
+      r.whole = false;
     }
   }
 
@@ -524,20 +560,27 @@ class State {
         Hit(r, trip_mirrors_);
     }
   }
-  // Whether a page of [start, + length) still holds what the GPU wrote there (a resolve: over a
-  // stale range, the lease's, and its stale bytes) and not what the CPU wrote since: the shared
-  // memory's answer, through the texture cache.
-  using GpuWritten = bool (*)(void* context, uint32_t start, uint32_t length);
+  // Whether the pages of [start, + length) still hold what the GPU wrote there (a resolve: over a
+  // stale range, the lease's, and its stale bytes) and not what the CPU wrote since: `all` false,
+  // at least one page; true, every page. The shared memory's answer, through the texture cache.
+  using GpuWritten = bool (*)(void* context, uint32_t start, uint32_t length, bool all);
   // A texture is loaded from guest memory ([base_start, + base_length) and its mips). The holder
   // of a lease loaded again is a guest reload (in `lease` mode from memory the lease did not
   // write: a hit); any other texture over a stale range is a hit. Pages of the stale memory the
   // CPU has written since (the game putting another texture there) hold the CPU's bytes, as they
   // would in stock: a load of only those is no hit, and once the CPU has written all of it the
-  // range is not stale any more.
+  // range is not stale any more. When the holder itself is loaded again because the CPU wrote
+  // part of the range (the map screen's texture), its image still holds what the lease wrote:
+  // the pages still holding the lease's stale bytes are written back from it into guest memory
+  // first (WriteBackHolder), so the reload reads what stock would (the CPU's bytes where the CPU
+  // wrote, the resolve's elsewhere), and the range is not stale any more (leased again from its
+  // next resolve): counted on its own, not a hit. Without a whole lease or when the write-back
+  // cannot be made, it is the stale reload it was.
   void TextureLoading(const void* texture, uint32_t base_start, uint32_t base_length,
                       uint32_t mip_start, uint32_t mip_length, GpuWritten gpu_written = nullptr,
                       void* context = nullptr) {
-    for (Range& r : ranges_) {
+    for (size_t i = 0; i < ranges_.size(); ++i) {
+      Range& r = ranges_[i];
       const bool holder = r.holder == texture && texture;
       if (holder) {
         ++guest_reloads_;
@@ -550,16 +593,22 @@ class State {
       if (!base && !mips)
         continue;
       if (gpu_written) {
-        if (!gpu_written(context, r.extent_start, r.extent_length)) {
-          r.stale = false;
+        if (!gpu_written(context, r.extent_start, r.extent_length, false)) {
+          EndStale(r);
           ++cpu_rewrites_;
+          continue;
+        }
+        if (holder && r.whole && !gpu_written(context, r.extent_start, r.extent_length, true) &&
+            WriteBackHolder(int(i), texture)) {
+          EndStale(r);
+          ++holder_write_backs_;
           continue;
         }
         auto part = [&](uint32_t start, uint32_t length) {
           const uint32_t a = std::max(start, r.extent_start);
           const uint64_t b =
               std::min(uint64_t(start) + length, uint64_t(r.extent_start) + r.extent_length);
-          return gpu_written(context, a, uint32_t(b - a));
+          return gpu_written(context, a, uint32_t(b - a), false);
         };
         if (!(base && part(base_start, base_length)) && !(mips && part(mip_start, mip_length)))
           continue;
@@ -571,9 +620,10 @@ class State {
   }
   // Whether the texture cache must keep `texture` when it evicts: it holds a lease whose guest
   // memory is stale, so it is the only copy of what the range's last resolve drew (an eviction
-  // and a load from that memory would sample stale bytes). Bounded by one texture per listed range;
-  // it ends with the range's next stock write or write-back, a reload of the texture, its
-  // destruction by a cache teardown and a device loss.
+  // and a load from that memory would sample stale bytes). Bounded by one texture per listed
+  // range (a lease that more than one texture would take is refused); it ends with the range's
+  // next stock write or write-back, a reload of the texture, its destruction by a cache teardown
+  // and a device loss.
   bool Pinned(const void* texture) const {
     if (!texture)
       return false;
@@ -584,28 +634,88 @@ class State {
     return false;
   }
   void EvictionKept() { ++eviction_keeps_; }
-  // The range whose saved copy a new texture over `base` may be loaded from: stale and without a
-  // holder (its texture went with a cache teardown after the copy was saved), or -1.
+  // Whether a texture holds a stale range (a cache teardown must copy it first).
+  bool HasStaleHolders() const {
+    for (const Range& r : ranges_) {
+      if (r.stale && r.holder)
+        return true;
+    }
+    return false;
+  }
+  // The range whose saved copy a new texture over `base` may be written from: stale, not retired,
+  // without a holder (its texture went with a cache teardown after the copy was saved) and with a
+  // copy saved since its last lease that has not been used yet, or -1.
   int ServableRange(uint32_t base) const {
     for (size_t i = 0; i < ranges_.size(); ++i) {
       const Range& r = ranges_[i];
-      if (r.stale && !r.holder && r.base == base)
+      if (r.stale && !r.retired && !r.holder && r.saved && r.base == base)
         return int(i);
     }
     return -1;
   }
-  // The texture was loaded from the range's saved copy: the lease's texture again.
+  // Whether `t` (a texture about to be loaded, whose base level is [t.base, + base_size)) may be
+  // written from a saved copy instead, and from which range's, or -1: the copy must be of the same
+  // texture (the same facts), the lease must have written all of it, and every page of the stale
+  // extent must still hold what the GPU wrote (a page the CPU wrote since has the CPU's bytes in
+  // stock, which the copy does not). A refused texture is loaded from memory as usual (and that
+  // load over the stale range is the tripwire's).
+  int ServeRange(const TextureFacts& t, uint32_t base_size, GpuWritten gpu_written,
+                 void* context) const {
+    const int range = ServableRange(t.base);
+    if (range < 0)
+      return -1;
+    const Range& r = ranges_[size_t(range)];
+    if (!SameTexture(t, r.saved_texture) || !r.whole || r.extent_start != t.base ||
+        r.extent_length < base_size) {
+      return -1;
+    }
+    if (!gpu_written || !gpu_written(context, r.extent_start, r.extent_length, true))
+      return -1;
+    return range;
+  }
+  static bool SameTexture(const TextureFacts& a, const TextureFacts& b) {
+    return a.format == b.format && a.width == b.width && a.height == b.height &&
+           a.plain_2d == b.plain_2d && a.scaled == b.scaled &&
+           a.signed_separate == b.signed_separate && a.one_image == b.one_image &&
+           a.r32_float == b.r32_float && a.base == b.base && a.pitch == b.pitch &&
+           a.endian == b.endian;
+  }
+  // The texture was written from the range's saved copy (after its load was made up to date):
+  // the lease's texture again, and the copy is used up.
   void Served(int range, const void* texture) {
-    ranges_[size_t(range)].holder = texture;
+    Range& r = ranges_[size_t(range)];
+    r.holder = texture;
+    r.saved = false;
     ++serves_;
   }
-  void SavedCopy() { ++saves_; }
-  // The texture cache, before it loads a texture from guest memory: true when the lease wrote it
-  // from its saved copy instead (Vulkan's), so it is up to date without the load.
-  virtual bool ServeLoad(void* /*texture*/) { return false; }
+  // The copy of the range's holder `t` saved before a cache teardown.
+  void SavedCopy(int range, const TextureFacts& t) {
+    Range& r = ranges_[size_t(range)];
+    r.saved = true;
+    r.saved_texture = t;
+    ++saves_;
+  }
+  // The teardown the copies were saved for did not happen (the old caches stay): no copy is used.
+  void DiscardSaved() {
+    for (Range& r : ranges_)
+      r.saved = false;
+  }
+  // The texture cache, before it loads a texture from guest memory (Vulkan's): the range whose
+  // saved copy it may be written from instead (ServeRange and the texture's own key), or -1; and,
+  // once the cache has made it up to date, the copy itself (ServeLoad), so a load that goes ahead
+  // from memory is never also a serve.
+  virtual int ServeCheck(void* /*texture*/, GpuWritten /*gpu_written*/, void* /*context*/) {
+    return -1;
+  }
+  virtual void ServeLoad(void* /*texture*/, int /*range*/) {}
+  // `lease`, Vulkan's: the holder of `range` is about to be loaded again after a CPU write into
+  // part of its memory: its texels written back into the pages of the stale extent that still
+  // hold what the GPU wrote, before the load reads them. False when that cannot be done.
+  virtual bool WriteBackHolder(int /*range*/, const void* /*texture*/) { return false; }
   uint64_t eviction_keeps() const { return eviction_keeps_; }
   uint64_t saves() const { return saves_; }
   uint64_t serves() const { return serves_; }
+  uint64_t holder_write_backs() const { return holder_write_backs_; }
 
   // A texture object is destroyed (evicted, or the cache cleared): a lease it held is dropped.
   void TextureGone(const void* texture) {
@@ -623,6 +733,7 @@ class State {
       if (r.holder)
         ++drops_;
       r.holder = nullptr;
+      r.saved = false;
     }
   }
   // `lease`: the CPU asked for a copy of a leased range, so the stock resolve ran again. When it
@@ -634,7 +745,7 @@ class State {
       return;
     }
     ++write_backs_;
-    r.stale = false;
+    EndStale(r);
     r.holder = nullptr;
   }
   void PoisonFilled() { ++poison_fills_; }
@@ -693,7 +804,7 @@ class State {
       text += std::string(", perturbed ") + PerturbName(perturb_);
     if (poison_)
       text += ", poison";
-    char part[320];
+    char part[512];
     if (alternate_) {
       std::snprintf(part, sizeof(part), ", alternating every %u frames", alternate_);
       text += part;
@@ -735,11 +846,12 @@ class State {
                   "mirrors %llu, stale reloads %llu, failed write-backs %llu), reloads after a "
                   "lease %llu (%llu from stale memory), dropped %llu, written back %llu, stale "
                   "memory rewritten by the CPU %llu, kept from eviction %llu, saved %llu, loaded "
-                  "from a saved copy %llu",
+                  "from a saved copy %llu, written back from the texture after a CPU write %llu",
                   u(tripwire()), u(trip_loads_), u(trip_resolves_), u(trip_memexports_),
                   u(trip_fetches_), u(trip_mirrors_), u(stale_reloads_), u(failed_write_backs_),
                   u(guest_reloads_), u(stale_reloads_), u(drops_), u(write_backs_),
-                  u(cpu_rewrites_), u(eviction_keeps_), u(saves_), u(serves_));
+                  u(cpu_rewrites_), u(eviction_keeps_), u(saves_), u(serves_),
+                  u(holder_write_backs_));
     text += part;
     if (poison_) {
       std::snprintf(part, sizeof(part), ", poison fills %llu", u(poison_fills_));
@@ -756,6 +868,13 @@ class State {
   }
 
  private:
+  // Guest memory over the range holds what stock would have again: not stale, and nothing the
+  // lease saved or wrote whole is used any more.
+  static void EndStale(Range& r) {
+    r.stale = false;
+    r.whole = false;
+    r.saved = false;
+  }
   // A tripwire hit over `r`: counted, and in `lease` mode the range is retired (kept from its next
   // resolve on: the copy to guest memory runs again and makes the memory right).
   void Hit(Range& r, uint64_t& kind) {
@@ -771,6 +890,7 @@ class State {
     if (mode_ == Mode::kLease && !r.retired) {
       r.retired = true;
       r.retired_frame = frame_;
+      r.saved = false;  // a retired range is never served
     }
   }
 
@@ -788,8 +908,34 @@ class State {
   uint64_t guest_reloads_ = 0, stale_reloads_ = 0, drops_ = 0, write_backs_ = 0;
   uint64_t poison_fills_ = 0, compares_skipped_ = 0, compares_incomplete_ = 0;
   uint64_t cpu_rewrites_ = 0;
-  uint64_t eviction_keeps_ = 0, saves_ = 0, serves_ = 0;
+  uint64_t eviction_keeps_ = 0, saves_ = 0, serves_ = 0, holder_write_backs_ = 0;
 };
+
+// The texture cache's eviction walk (TextureCache::CompletedSubmissionUpdated), a template so that
+// the unit test runs the code the cache runs, without a GPU. From the least recently used texture
+// on: `stop(t)` ends the walk at t (the limits are met, the GPU may still use t, or t is younger
+// than the soft limit's lifetime); `keep(t)` skips t and goes on to the next (the lease's Pinned
+// texture); otherwise `evict(t)` destroys t. The next texture is read before t is kept or
+// destroyed. The walk ends at the end of the list when the limits cannot be met. Returns the
+// textures evicted.
+template <typename T, typename Next, typename Stop, typename Keep, typename Evict>
+uint32_t EvictionWalk(T* first, Next&& next_of, Stop&& stop, Keep&& keep, Evict&& evict) {
+  uint32_t evicted = 0;
+  T* texture = first;
+  while (texture != nullptr) {
+    if (stop(texture))
+      break;
+    T* const next = next_of(texture);
+    if (keep(texture)) [[unlikely]] {
+      texture = next;
+      continue;
+    }
+    evict(texture);
+    ++evicted;
+    texture = next;
+  }
+  return evicted;
+}
 
 // Set by the Vulkan command processor when the switch is on, before its first draw, and cleared
 // when it shuts down; null otherwise (and always on Direct3D 12).

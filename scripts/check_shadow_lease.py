@@ -26,6 +26,13 @@ and compares every texel's 32 bits, for the rectangles the game resolves: the wh
 car cascade), a 512x512 quadrant at (512, 512) (the atlas) and a 520x520 at (0, 0) (the near
 cascades), from a render target origin that is not (0, 0).
 
+For the whole map it also checks the write-back after a CPU write (kWriteBackShader): the CPU has
+written part of the memory (a 512 KB texture at +0x58000, as the map screen does), the rest holds
+the lease's stale bytes (zeros, as with the poison test aid); the write-back writes the lease's
+texels into the pages the CPU did not write, and the SDK's texture_load_depth_unorm of that memory
+must give every texel's 32 bits as its load of the stock memory with the same CPU write, and the
+CPU's bytes must be left as they were.
+
 A hand-run model check: the dump's arithmetic and the copy are copies of the plugin's; the load and
 the lease are the SDK's. The game's verify mode compares the real thing on the GPU.
 
@@ -77,6 +84,7 @@ def raw(name):
 # The two writes as the SDK builds them: kLeaseHead + the write + kLeaseBody.
 (temp / "lease.comp").write_text(raw("kLeaseHead") + raw("kLeaseToBuffer") + raw("kLeaseBody"))
 (temp / "storage.comp").write_text(raw("kLeaseHead") + raw("kLeaseToImage") + raw("kLeaseBody"))
+(temp / "writeback.comp").write_text(raw("kWriteBackShader"))
 header = (args.sdk / "src/graphics/shaders/vulkan_spirv/texture_load_depth_unorm_cs.h").read_text()
 body = header[header.index("#endif"):]
 words = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{8})", body[body.index("{"):body.index("}")])]
@@ -117,7 +125,7 @@ void main() {
 """
 for name, text in (("dump.comp", DUMP), ("draw.vert", VERT), ("draw.frag", FRAG)):
     (temp / name).write_text(text)
-for name in ("lease.comp", "storage.comp", "dump.comp", "draw.vert", "draw.frag"):
+for name in ("lease.comp", "storage.comp", "writeback.comp", "dump.comp", "draw.vert", "draw.frag"):
     subprocess.run([args.glslc, "--target-env=vulkan1.0", "-o", str(temp / (name + ".spv")), str(temp / name)], check=True)
 
 # --- the device -----------------------------------------------------------------------------------
@@ -220,6 +228,9 @@ buffer_layout = set_layout([SB])
 lease_layout, lease_pipeline = compute_pipeline(temp / "lease.comp.spv", [lease_depth_layout, buffer_layout], 32)
 storage_image_layout = set_layout([v.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE])
 storage_layout, storage_pipeline = compute_pipeline(temp / "storage.comp.spv", [lease_depth_layout, storage_image_layout], 32)
+# The write-back: one set (the texture, sampled; the guest memory), 32 bytes of push constants.
+write_back_set_layout = set_layout([SI, SB])
+write_back_layout, write_back_pipeline = compute_pipeline(temp / "writeback.comp.spv", [write_back_set_layout], 32)
 dump_set_layout = set_layout([SI, SI, SB])
 dump_layout, dump_pipeline = compute_pipeline(temp / "dump.comp.spv", [dump_set_layout], 16)
 # texture_load_depth_unorm: set 0 the host buffer, set 1 the guest memory, LoadConstants (40 bytes).
@@ -410,6 +421,53 @@ def run_lease_storage(views, rect, texel_origin, bias):
     return data
 
 
+def run_write_back(texels, guest, runs):
+    """kWriteBackShader: the 1024x1024 R32_SFLOAT texture `texels` (as the lease left it), sampled
+    through a 2D array view as WriteBackHolder binds it, into a copy of `guest` (its words from the
+    texture's base) for the byte runs `runs`, endian k8in32; the memory after it."""
+    image = v.vkCreateImage(dev, v.VkImageCreateInfo(imageType=v.VK_IMAGE_TYPE_2D, format=v.VK_FORMAT_R32_SFLOAT, extent=v.VkExtent3D(SIZE, SIZE, 1), mipLevels=1, arrayLayers=1,
+                                                     samples=v.VK_SAMPLE_COUNT_1_BIT, tiling=v.VK_IMAGE_TILING_OPTIMAL, usage=v.VK_IMAGE_USAGE_SAMPLED_BIT | v.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                                     sharingMode=v.VK_SHARING_MODE_EXCLUSIVE, initialLayout=v.VK_IMAGE_LAYOUT_UNDEFINED), None)
+    req = v.vkGetImageMemoryRequirements(dev, image)
+    memory = v.vkAllocateMemory(dev, v.VkMemoryAllocateInfo(allocationSize=req.size, memoryTypeIndex=memory_type(req.memoryTypeBits, 0)), None)
+    v.vkBindImageMemory(dev, image, memory, 0)
+    color = v.VkImageSubresourceRange(aspectMask=v.VK_IMAGE_ASPECT_COLOR_BIT, levelCount=1, layerCount=1)
+    view = v.vkCreateImageView(dev, v.VkImageViewCreateInfo(image=image, viewType=v.VK_IMAGE_VIEW_TYPE_2D_ARRAY, format=v.VK_FORMAT_R32_SFLOAT, subresourceRange=color), None)
+    upload = make_buffer(SIZE * SIZE * 4)
+    upload[2][:] = texels.astype(np.uint32).tobytes()
+    upload_buffer = v.vkCreateBuffer(dev, v.VkBufferCreateInfo(size=SIZE * SIZE * 4, usage=v.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, sharingMode=v.VK_SHARING_MODE_EXCLUSIVE), None)
+    v.vkBindBufferMemory(dev, upload_buffer, upload[1], 0)
+    out = make_buffer(guest.nbytes)
+    out[2][:] = guest.tobytes()
+    dset = allocate(write_back_set_layout)
+    v.vkUpdateDescriptorSets(dev, 2, [write_image(dset, 0, view), write_buffer(dset, 1, out[0])], 0, None)
+
+    def record():
+        v.vkCmdPipelineBarrier(cmd, v.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, v.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, None, 0, None, 1, [v.VkImageMemoryBarrier(
+            srcAccessMask=0, dstAccessMask=v.VK_ACCESS_TRANSFER_WRITE_BIT, oldLayout=v.VK_IMAGE_LAYOUT_UNDEFINED, newLayout=v.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            srcQueueFamilyIndex=v.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex=v.VK_QUEUE_FAMILY_IGNORED, image=image, subresourceRange=color)])
+        v.vkCmdCopyBufferToImage(cmd, upload_buffer, image, v.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, [v.VkBufferImageCopy(
+            bufferOffset=0, bufferRowLength=SIZE, bufferImageHeight=SIZE, imageSubresource=v.VkImageSubresourceLayers(aspectMask=v.VK_IMAGE_ASPECT_COLOR_BIT, mipLevel=0, baseArrayLayer=0, layerCount=1),
+            imageOffset=v.VkOffset3D(0, 0, 0), imageExtent=v.VkExtent3D(SIZE, SIZE, 1))])
+        v.vkCmdPipelineBarrier(cmd, v.VK_PIPELINE_STAGE_TRANSFER_BIT, v.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, None, 0, None, 1, [v.VkImageMemoryBarrier(
+            srcAccessMask=v.VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask=v.VK_ACCESS_SHADER_READ_BIT, oldLayout=v.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, newLayout=v.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            srcQueueFamilyIndex=v.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex=v.VK_QUEUE_FAMILY_IGNORED, image=image, subresourceRange=color)])
+        v.vkCmdBindPipeline(cmd, v.VK_PIPELINE_BIND_POINT_COMPUTE, write_back_pipeline)
+        v.vkCmdBindDescriptorSets(cmd, v.VK_PIPELINE_BIND_POINT_COMPUTE, write_back_layout, 0, 1, [dset], 0, None)
+        for first, end in runs:
+            v.vkCmdPushConstants(cmd, write_back_layout, CS, 0, 32, v.ffi.new("uint32_t[]", [SIZE, SIZE, SIZE, 2, 0, first, end, 0]))
+            v.vkCmdDispatch(cmd, (SIZE + 7) // 8, (SIZE + 7) // 8, 1)
+
+    submit(record)
+    v.vkFreeDescriptorSets(dev, descriptor_pool, 1, [dset])
+    data = np.frombuffer(bytes(out[2][:]), dtype=np.uint32).copy()
+    v.vkDestroyImageView(dev, view, None)
+    v.vkDestroyImage(dev, image, None)
+    v.vkFreeMemory(dev, memory, None)
+    v.vkDestroyBuffer(dev, upload_buffer, None)
+    return data
+
+
 # The rectangles: (texel x, y, width, height) in the texture; the render target pixel is
 # RT_ORIGIN + the texel (the resolve copies pixel (x, y) to texel (x, y) of the destination).
 RECTS = [("car cascade 1024x1024", (0, 0, 1024, 1024)), ("atlas quadrant (512, 512) 512x512", (512, 512, 512, 512)), ("near cascade 520x520", (0, 0, 520, 520))]
@@ -449,6 +507,32 @@ for fmt_name, fmt in FORMATS:
                 seen += 1
                 if not args.control:
                     failures += 1
+            if way == "storage" and (tx, ty, w, h) == (0, 0, SIZE, SIZE):
+                # The write-back after a CPU write of [+0x58000, +0xD8000) (the map screen's 512 KB
+                # texture): stock's memory has the CPU's bytes there and the resolve's elsewhere;
+                # the lease's has the CPU's bytes there and zeros elsewhere (the poison), and the
+                # write-back fills the pages the CPU did not write from the lease's texels.
+                hole = slice(0x58000 // 4, 0xD8000 // 4)
+                cpu_bytes = np.arange(hole.stop - hole.start, dtype=np.uint32) * np.uint32(0x9E3779B1)
+                stock_memory = guest.copy()
+                stock_memory[hole] = cpu_bytes
+                leased_memory = np.zeros(SIZE * SIZE, dtype=np.uint32)
+                leased_memory[hole] = cpu_bytes
+                written = run_write_back(lease, leased_memory, [(0, 0x58000), (0xD8000, SIZE * SIZE * 4)])
+                kept = bool(np.array_equal(written[hole], cpu_bytes))
+                after_stock = run_load(stock_memory)
+                after_lease = run_load(written)
+                differ = int(np.count_nonzero(after_stock != after_lease))
+                compares += 1
+                status = "exact" if differ == 0 else "%d of %d texels differ" % (differ, SIZE * SIZE)
+                print("%-19s %-34s %-7s write-back after a CPU write, reload vs stock: %s; the CPU's bytes %s" % (
+                    fmt_name, rect_name, way, status, "kept" if kept else "CHANGED"), flush=True)
+                if not kept:
+                    failures += 1
+                if differ:
+                    seen += 1
+                    if not args.control:
+                        failures += 1
 
 if args.control:
     if seen == compares and failures == 0:

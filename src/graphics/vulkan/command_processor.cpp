@@ -7151,11 +7151,22 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
   }
   // FH1 (1580): a texture holding a shadow lease's stale memory goes with the old caches: copied
   // first (this wait covers the copy), and the new cache's first load of it comes from the copy.
-  if (fh1_shadow_lease_ && fh1_shadow_lease_->HasStaleHolders() && BeginSubmission(false))
-      [[unlikely]] {
-    fh1_shadow_lease_->SaveHolders();
+  // When it cannot be copied, the change is refused (the texture is then the only copy of that
+  // shadow map, and its bytes cannot be written back at a closed frame).
+  if (fh1_shadow_lease_ && fh1_shadow_lease_->HasStaleHolders()) [[unlikely]] {
+    if (!BeginSubmission(false) || !fh1_shadow_lease_->SaveHolders()) {
+      fh1_shadow_lease_->DiscardSaved();
+      REXGPU_ERROR(
+          "Shadow lease: a leased shadow map could not be copied before the live graphics "
+          "change, so the change is refused (the previous settings stay)");
+      result("error: could not keep the shadow map; previous settings kept");
+      return;
+    }
   }
   if (!AwaitAllQueueOperationsCompletion()) {
+    if (fh1_shadow_lease_) [[unlikely]] {
+      fh1_shadow_lease_->DiscardSaved();  // the old caches stay
+    }
     result("error: could not finish pending GPU work");
     return;
   }
@@ -7210,6 +7221,10 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
     fh1_other_textures_ = std::move(old_scene_textures);
     fh1_other_pipelines_ = std::move(old_scene_pipelines);
     fh1_split_enabled_ = old_split;
+    // FH1 (1580): the old caches stay, so the shadow lease's textures stay too.
+    if (fh1_shadow_lease_) [[unlikely]] {
+      fh1_shadow_lease_->DiscardSaved();
+    }
     if (had_dlss) {
       fh1_dlss_ = std::make_unique<Fh1Dlss>(GetVulkanDevice(), std::stoul(previous[1]),
           std::stoul(previous[2]), previous[0]);

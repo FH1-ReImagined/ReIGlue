@@ -39,8 +39,12 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
 
   void TextureLoaded(void* texture) override;
   void LoadHit(const void* texture) override;
-  // FORZA_TEST_SHADOW_LEASE_EVICT_ON: whether the closed frame now gets an eviction pass with the
-  // GPU idle (the command processor awaits it).
+  // FORZA_TEST_SHADOW_LEASE_EVICT_ON (test only): whether the closed frame now gets an eviction
+  // pass with the GPU idle (the command processor awaits it). The pass itself runs at the next
+  // completed fence (TextureCache::CompletedSubmissionUpdated): when nothing was in flight at the
+  // closed frame, the fence check returns before the cache is told, so a pass may slip a frame or
+  // two requests may merge into one pass; "kept from eviction" is then not exactly one per frame
+  // of the window (at least one per window is what a run can ask for).
   bool TakeFrameEviction();
   // VulkanTextureCache::CreateTexture: whether this texture gets the storage usage, so that the
   // lease writes it with imageStore (vulkan_shadow_lease_write=storage, keep and lease): a k_24_8
@@ -49,13 +53,20 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
                     VkFormat format) const;
   // And whether it gets the copy source usage (`lease`: SaveHolders copies it).
   bool WantsCopySource(const VulkanTextureCache::TextureKey& key, VkFormat format) const;
-  // Before a cache teardown (the live graphics change): whether a texture holding a stale range
-  // goes with it, and the copies of those textures (the command processor opens a submission and
-  // waits for it before the teardown). The new cache's first load of the range is written from
-  // the copy (ServeLoad).
-  bool HasStaleHolders() const;
-  void SaveHolders();
-  bool ServeLoad(void* texture) override;
+  // Before a cache teardown (the live graphics change; State::HasStaleHolders says whether one
+  // is needed): the copies of the textures holding a stale range (the command processor opens a
+  // submission and waits for it before the teardown). The new cache's first load of the range is
+  // written from the copy (ServeCheck, ServeLoad). False when a copy could not be made (the image
+  // allocation failed, the texture's layout is not known, FORZA_TEST_SHADOW_LEASE_SAVE_FAIL): then
+  // the command processor refuses the change (the old caches stay, so the texture stays too), as
+  // the range's bytes cannot be written back at a closed frame (the write-back runs the resolve
+  // again, which needs its registers and the render target as they were at the lease).
+  bool SaveHolders();
+  int ServeCheck(void* texture, GpuWritten gpu_written, void* context) override;
+  void ServeLoad(void* texture, int range) override;
+  // The holder's texels into the pages of its stale extent that still hold what the GPU wrote
+  // (State::TextureLoading: before the holder's reload after a CPU write into part of the range).
+  bool WriteBackHolder(int range, const void* texture) override;
   // FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: the live graphics request it makes, or empty.
   std::string TakeApplyRequest();
 
@@ -113,6 +124,7 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   bool WriteScratchStorage(VulkanRenderTargetCache& render_target_cache, uint32_t bias);
 
   VulkanCommandProcessor& command_processor_;
+  VulkanSharedMemory* shared_memory_ = nullptr;  // the last Before's (the test aid's)
   bool readback_fast_ = false;
   uint32_t evict_ = 0;  // FORZA_TEST_SHADOW_LEASE_EVICT: every n frames
   // FORZA_TEST_SHADOW_LEASE_EVICT_IDLE: once the listed ranges have had no resolve for n frames.
@@ -131,9 +143,8 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   std::string apply_request_;
   uint32_t apply_count_ = 0;
   bool LeaseTexture(const VulkanTextureCache::TextureKey& key, VkFormat format) const;
-  // The copies SaveHolders made, one per range: valid until the range's next resolve.
+  // The copies SaveHolders made, one per range (State::Range::saved says whether one may be used).
   struct Saved {
-    bool valid = false;
     VulkanTextureCache::TextureKey key{};
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -142,6 +153,27 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   };
   std::vector<Saved> saved_;
   bool served_logged_ = false, kept_logged_ = false;
+  bool save_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL
+  // FORZA_TEST_SHADOW_LEASE_CPU_WRITE: every n-th resolve of a listed range is followed by a CPU
+  // write (as the shared memory sees one) of one page in the middle of its memory.
+  uint32_t cpu_write_ = 0;
+  uint64_t cpu_write_resolves_ = 0, cpu_writes_ = 0;
+  void CpuWriteForTest(VulkanSharedMemory& shared_memory, uint32_t start, uint32_t length);
+  // WriteBackHolder's pipeline (the holder's texels, sampled, into the shared memory) and its
+  // descriptor sets, each used again once the submission it was recorded in is done.
+  VkDescriptorSetLayout write_back_set_layout_ = VK_NULL_HANDLE;
+  VkDescriptorPool write_back_pool_ = VK_NULL_HANDLE;
+  VkPipelineLayout write_back_layout_ = VK_NULL_HANDLE;
+  VkPipeline write_back_pipeline_ = VK_NULL_HANDLE;
+  bool write_back_failed_ = false;
+  struct WriteBackSet {
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    uint64_t submission = 0;
+  };
+  static constexpr uint32_t kWriteBackSets = 8;
+  std::array<WriteBackSet, kWriteBackSets> write_back_sets_{};
+  bool WriteBackPipeline();
+  uint32_t write_back_lines_ = 0;
   uint32_t load_hit_lines_ = 0;
   PFN_vkCmdCopyImage copy_image_ = nullptr;
   PFN_vkCmdCopyImage CopyImageFunction();
@@ -203,7 +235,7 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   uint32_t mismatch_lines_ = 0;
   uint64_t incomplete_ = 0;  // compares whose groups did not all run (must stay 0)
   int64_t line_ms_ = 0;
-  uint64_t logged_tripwire_ = 0, logged_reloads_ = 0;
+  uint64_t logged_tripwire_ = 0, logged_reloads_ = 0, logged_write_backs_ = 0;
   uint32_t trip_lines_ = 0;
 };
 
