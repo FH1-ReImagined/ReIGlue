@@ -187,9 +187,8 @@ struct ResolveProducerRaster {
   }
 };
 
-// For bounded size-change logs only. Presentation still uses the existing
-// raster map. The latest write covering the sampled base wins, even if that
-// write is another resolve whose byte range overlaps this texture.
+// The latest write covering the sampled base wins, even when another resolve
+// overlaps this texture. Presentation requires an exact match for a full swap.
 struct ResolveTrace {
   uint32_t destination_base = 0;
   uint32_t written_address = 0;
@@ -208,16 +207,36 @@ struct ResolveTrace {
   constexpr bool MatchesBase(uint32_t page) const { return page == destination_base >> 12; }
 };
 
-constexpr bool CanResampleIntegerSwap(const ResolveTrace* trace, uint32_t source_address,
-                                      uint32_t packet_address, RasterExtent guest_extent,
-                                      RasterExtent source, RasterExtent output) {
-  return trace && trace->color && trace->evidence == ResolveEvidence::kInteger &&
+constexpr bool MatchesFullColorSwap(const ResolveTrace* trace, uint32_t source_address,
+                                    uint32_t packet_address, RasterExtent guest_extent,
+                                    RasterExtent source) {
+  return trace && trace->color &&
          trace->destination_base == source_address && trace->written_address == source_address &&
          trace->written_length >= 1280 * 720 * 4 && packet_address == source_address &&
          guest_extent.width == 1280 && guest_extent.height == 720 &&
          trace->copy_extent.width == guest_extent.width &&
          trace->copy_extent.height == guest_extent.height &&
-         source.width >= guest_extent.width && source.height >= guest_extent.height &&
+         source.width >= guest_extent.width && source.height >= guest_extent.height;
+}
+
+// An attract-mode dialog can mix a native HUD draw with an earlier owner. Only
+// the identified final 720p HUD target proves where its active pixels end.
+constexpr RasterExtent MixedHudSwapExtent(const ResolveTrace* trace, uint32_t source_address,
+                                          uint32_t packet_address, RasterExtent guest_extent,
+                                          RasterExtent source, RasterExtent output) {
+  if (MatchesFullColorSwap(trace, source_address, packet_address, guest_extent, source) &&
+      trace->evidence == ResolveEvidence::kMixed && trace->final_hud &&
+      trace->expected_hud_base != UINT32_MAX && trace->edram_base == trace->expected_hud_base &&
+      output.width == guest_extent.width && output.height == guest_extent.height)
+    return output;
+  return source;
+}
+
+constexpr bool CanResampleIntegerSwap(const ResolveTrace* trace, uint32_t source_address,
+                                      uint32_t packet_address, RasterExtent guest_extent,
+                                      RasterExtent source, RasterExtent output) {
+  return MatchesFullColorSwap(trace, source_address, packet_address, guest_extent, source) &&
+         trace->evidence == ResolveEvidence::kInteger &&
          output.IsComplete() && output.width <= source.width && output.height <= source.height &&
          (source.width != output.width || source.height != output.height) &&
          uint64_t(source.width) * guest_extent.height !=

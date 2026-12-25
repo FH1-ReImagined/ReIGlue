@@ -5531,22 +5531,31 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   // has the picture in its whole swap source: it keeps the active size above, and the
   // presenter letterboxes it into the window as without the split. With the output size the
   // legal screen filled only the top-left 1280x720 of a 1080p window.
+  const fh1::RasterExtent output_extent{REXCVAR_GET(fh1_output_width), REXCVAR_GET(fh1_output_height)};
+  const auto swap_trace = texture_cache_->Fh1GetResolveTrace(swap_source_page);
   if (texture_cache_->Fh1TracksFractionalResolves()) {
     if (swap_raster == TextureCache::Fh1ResolveRaster::kScene) {
       guest_output_width = std::min(guest_output_width, REXCVAR_GET(fh1_native_scene_width));
       guest_output_height = std::min(guest_output_height, REXCVAR_GET(fh1_native_scene_height));
     } else if (swap_raster == TextureCache::Fh1ResolveRaster::kHud) {
-      guest_output_width = std::min(guest_output_width, REXCVAR_GET(fh1_output_width));
-      guest_output_height = std::min(guest_output_height, REXCVAR_GET(fh1_output_height));
+      guest_output_width = std::min(guest_output_width, output_extent.width);
+      guest_output_height = std::min(guest_output_height, output_extent.height);
+    } else if (swap_raster == TextureCache::Fh1ResolveRaster::kFull &&
+               frontbuffer_width == frontbuffer_width_unscaled &&
+               frontbuffer_height == frontbuffer_height_unscaled) {
+      const auto active = fh1::MixedHudSwapExtent(
+          swap_trace ? &*swap_trace : nullptr, swap_source_page << 12, frontbuffer_ptr,
+          {frontbuffer_width, frontbuffer_height}, {guest_output_width, guest_output_height},
+          output_extent);
+      guest_output_width = active.width;
+      guest_output_height = active.height;
     }
   } else if (fh1_split_enabled_ && fh1_native_hud_active_) {
     guest_output_width = REXCVAR_GET(fh1_output_width);
     guest_output_height = REXCVAR_GET(fh1_output_height);
   }
   const uint32_t gamma_width = guest_output_width, gamma_height = guest_output_height;
-  const fh1::RasterExtent output_extent{REXCVAR_GET(fh1_output_width), REXCVAR_GET(fh1_output_height)};
   bool resample_swap = false;
-  const auto swap_trace = texture_cache_->Fh1GetResolveTrace(swap_source_page);
   if (swap_resample_pipeline_ && swap_sampler_linear_clamp_ &&
       texture_cache_->Fh1TracksFractionalResolves() &&
       swap_raster == TextureCache::Fh1ResolveRaster::kFull &&

@@ -83,6 +83,46 @@ constexpr bool CheckFullSwapNormalization() {
   return !CanResampleIntegerSwap(&other, address, address, guest, backing, guest);
 }
 
+constexpr bool CheckMixedHudSwap() {
+  constexpr uint32_t address = 0x1BDB1000;
+  constexpr RasterExtent guest{1280, 720}, backing{2560, 1440};
+  ResolveProducerRaster producers;
+  producers.Add(false, false);  // Earlier owner, followed by the dialog's HUD draw.
+  producers.Add(true);
+  const ResolveTrace dialog{address, address, 3768320, 7, producers.Evidence(), true, 7, guest, true};
+  auto check = [&](const ResolveTrace* trace, RasterExtent source, RasterExtent expected,
+                   uint32_t packet = 0x1BDB1000, RasterExtent output = {1280, 720}) {
+    const auto active = MixedHudSwapExtent(trace, address, packet, guest, source, output);
+    return active.width == expected.width && active.height == expected.height;
+  };
+  for (auto source : {backing, RasterExtent{1280, 1440}, RasterExtent{2560, 720}}) {
+    if (!check(&dialog, source, guest) ||
+        CanResampleIntegerSwap(&dialog, address, address, guest, source, guest))
+      return false;
+  }
+  if (!check(nullptr, backing, backing) || !check(&dialog, backing, backing, address + 4096) ||
+      !check(&dialog, backing, backing, address, {1920, 1080}))
+    return false;
+  for (auto evidence : {ResolveEvidence::kAbsent, ResolveEvidence::kUnknown,
+                        ResolveEvidence::kInteger, ResolveEvidence::kFractional}) {
+    auto other = dialog;
+    other.evidence = evidence;
+    if (!check(&other, backing, backing)) return false;
+  }
+  auto other = dialog;
+  other.final_hud = false;
+  if (!check(&other, backing, backing)) return false;
+  other = dialog;
+  other.expected_hud_base = 8;
+  if (!check(&other, backing, backing)) return false;
+  other = dialog;
+  other.edram_base = other.expected_hud_base = UINT32_MAX;
+  if (!check(&other, backing, backing)) return false;
+  other = dialog;
+  other.written_address -= 4096;
+  return check(&other, backing, backing);
+}
+
 constexpr bool CheckHostModes() {
   NativeSceneHostModes m{"720", "off", "false", "bilinear", 0, 0};
   if(!CompatibleNativeSceneHostModes(m))return false;
@@ -98,6 +138,7 @@ static_assert(CheckHostModes());
 static_assert(CheckResolveEvidence());
 static_assert(CheckResolveTrace());
 static_assert(CheckFullSwapNormalization());
+static_assert(CheckMixedHudSwap());
 }  // namespace
 
 int main() {
