@@ -11403,7 +11403,7 @@ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
   transient_descriptor_allocator_storage_buffer_.Reset();
   transient_descriptor_allocator_uniform_buffer_.Reset();
   transient_descriptor_allocator_dynamic_uniform_buffer_.Reset();
-  dynamic_constants_sets_.clear();
+  dynamic_constants_sets_.Clear();
   dynamic_constants_frame_ = UINT64_MAX;
   fh1_texture_set_memo_.Clear();
   fh1_texture_set_memo_frame_ = UINT64_MAX;
@@ -12779,7 +12779,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   DynamicConstantsKey dynamic_key;
   if (dynamic_uniform_constants_) {
     if (dynamic_constants_frame_ != frame_current_) {
-      dynamic_constants_sets_.clear();
+      dynamic_constants_sets_.Clear();
       dynamic_constants_frame_ = frame_current_;
     }
     for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
@@ -12791,17 +12791,20 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       dynamic_offsets[i] = uint32_t(info.offset);
       dynamic_infos[i] = info;
       dynamic_infos[i].offset = 0;
-      dynamic_key[i] = {info.buffer, info.range};
+      dynamic_key[2 * i] = uint64_t(info.buffer);
+      dynamic_key[2 * i + 1] = info.range;
     }
   }
   if (!(current_graphics_descriptor_set_values_up_to_date_ &
         (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants))) {
     VkDescriptorSet constants_descriptor_set = VK_NULL_HANDLE;
+    uint64_t dynamic_hash = 0;
     if (dynamic_uniform_constants_) {
-      auto cached = dynamic_constants_sets_.find(dynamic_key);
-      if (cached != dynamic_constants_sets_.end()) {
-        constants_descriptor_set = cached->second;
-        if (binding_stats_) ++binding_constant_hits_;
+      dynamic_hash = fh1_descriptor_memo::HashWords(dynamic_key.data(), dynamic_key.size());
+      constants_descriptor_set = dynamic_constants_sets_.Find(
+          dynamic_key.data(), uint32_t(dynamic_key.size()), dynamic_hash);
+      if (binding_stats_ && constants_descriptor_set != VK_NULL_HANDLE) {
+        ++binding_constant_hits_;
       }
     }
     if (constants_descriptor_set == VK_NULL_HANDLE) {
@@ -12836,8 +12839,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
             ? &dynamic_infos[i] : &current_constant_buffer_infos_[i];
       }
       // Bounded memo: misses beyond the cap still use ordinary transient sets.
-      if (dynamic_uniform_constants_ && dynamic_constants_sets_.size() < 256) {
-        dynamic_constants_sets_.emplace(dynamic_key, constants_descriptor_set);
+      if (dynamic_uniform_constants_) {
+        dynamic_constants_sets_.Insert(dynamic_key.data(), uint32_t(dynamic_key.size()),
+                                       dynamic_hash, constants_descriptor_set);
       }
     }
     write_descriptor_set_bits |= UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
