@@ -221,7 +221,8 @@ std::string SpirvShaderTranslator::DescribeConfiguration() const {
       int(native_2x_msaa_with_attachments_), int(native_2x_msaa_no_attachments_),
       int(edram_fragment_shader_interlock_), draw_resolution_scale_x_, draw_resolution_scale_y_,
       raster_scale_x_, raster_scale_y_, int(REXCVAR_GET(fh1_dirt_seam_fix)),
-      Modification::kVersion) + SwitchConfiguration() + Fh1Fm4ShadowConfiguration();
+      Modification::kVersion) + SwitchConfiguration() + Fh1Fm4ShadowConfiguration() +
+      (fh1_resolve_producers_ ? " fh1_resolve_producers=1" : "");
 }
 
 std::string SpirvShaderTranslator::SwitchConfiguration() const {
@@ -532,14 +533,23 @@ void SpirvShaderTranslator::StartTranslation() {
       {"fh1_full_raster_textures", offsetof(SystemConstants, fh1_full_raster_textures), type_uint_},
       {"fh1_vr_eye", offsetof(SystemConstants, fh1_vr_eye), type_float4_},
       {"fh1_fm4_frame_origin", offsetof(SystemConstants, fh1_fm4_frame_origin), type_float4_},
+      {"fh1_resolve_raster", offsetof(SystemConstants, fh1_resolve_raster), type_float4_},
+      {"fh1_scene_resolve_textures", offsetof(SystemConstants, fh1_scene_resolve_textures), type_uint_},
+      {"fh1_hud_resolve_textures", offsetof(SystemConstants, fh1_hud_resolve_textures), type_uint_},
   };
+  // Emit the resolve producer fields only for their shader pack configuration.
+  // Otherwise even an unused member would change the default SPIR-V.
+  static_assert(rex::countof(system_constants) == kSystemConstantFh1HudResolveTextures + 1);
+  constexpr size_t kLegacyMemberCount = kSystemConstantFh1ResolveRaster;
+  const size_t system_constant_count =
+      fh1_resolve_producers_ ? rex::countof(system_constants) : kLegacyMemberCount;
   id_vector_temp_.clear();
-  id_vector_temp_.reserve(rex::countof(system_constants));
-  for (size_t i = 0; i < rex::countof(system_constants); ++i) {
+  id_vector_temp_.reserve(system_constant_count);
+  for (size_t i = 0; i < system_constant_count; ++i) {
     id_vector_temp_.push_back(system_constants[i].type);
   }
   spv::Id type_system_constants = builder_->makeStructType(id_vector_temp_, "XeSystemConstants");
-  for (size_t i = 0; i < rex::countof(system_constants); ++i) {
+  for (size_t i = 0; i < system_constant_count; ++i) {
     const SystemConstant& system_constant = system_constants[i];
     builder_->addMemberName(type_system_constants, static_cast<unsigned int>(i),
                             system_constant.name);
@@ -3607,7 +3617,8 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
             builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                         id_vector_temp_),
             spv::NoPrecision));
-    if (draw_resolution_scale_x_ > 1) {
+    if (draw_resolution_scale_x_ > 1 || (fh1_resolve_producers_ &&
+        (modification.value & kFh1FractionalRaster) && raster_scale_x_ != 1.0f)) {
       param_gen_x = builder_->createNoContractionBinOp(
           spv::OpFMul, type_float_, param_gen_x,
           builder_->makeFloatConstant(1.0f / (float(draw_resolution_scale_x_) * ((GetSpirvShaderModification().value & kFh1FractionalRaster) ? raster_scale_x_ : 1.0f))));
@@ -3653,7 +3664,8 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
             builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                         id_vector_temp_),
             spv::NoPrecision));
-    if (draw_resolution_scale_y_ > 1) {
+    if (draw_resolution_scale_y_ > 1 || (fh1_resolve_producers_ &&
+        (modification.value & kFh1FractionalRaster) && raster_scale_y_ != 1.0f)) {
       param_gen_y = builder_->createNoContractionBinOp(
           spv::OpFMul, type_float_, param_gen_y,
           builder_->makeFloatConstant(1.0f / (float(draw_resolution_scale_y_) * ((GetSpirvShaderModification().value & kFh1FractionalRaster) ? raster_scale_y_ : 1.0f))));

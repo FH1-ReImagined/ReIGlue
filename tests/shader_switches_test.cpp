@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -789,6 +790,38 @@ int main(int argc, char** argv) {
     CHECK(SpecConstants(spirv).empty());
     CHECK(CountOpcode(spirv, spv::OpIsNan) == 0);
     CHECK(CountOpcode(spirv, spv::OpImageSampleImplicitLod) == 0);
+  }
+
+  // A fractional raster alone must not opt into resolve producer constants. Translate
+  // the same 2D fetch with and without tracking on a 2x2 backing and check the pack key
+  // and the three member offsets the renderer writes.
+  {
+    using Constants = SpirvShaderTranslator::SystemConstants;
+    const Program& fetch = programs[index_of("ps tfetch2D")];
+    std::string legacy_configuration;
+    for (bool producers : {false, true}) {
+      auto translator = std::make_unique<SpirvShaderTranslator>(
+          BaseFeatures(), true, true, false, 2, 2, 0.75f, 0.75f, producers);
+      const std::string configuration = translator->DescribeConfiguration();
+      if (producers) {
+        CHECK(configuration == legacy_configuration + " fh1_resolve_producers=1");
+      } else {
+        legacy_configuration = configuration;
+        CHECK(legacy_configuration.find("fh1_resolve_producers") == std::string::npos);
+      }
+      const auto instructions = Instructions(
+          Translate(*translator, fetch, DefaultModification(*translator, fetch.type)));
+      for (size_t offset : {offsetof(Constants, fh1_resolve_raster),
+                            offsetof(Constants, fh1_scene_resolve_textures),
+                            offsetof(Constants, fh1_hud_resolve_textures)}) {
+        const auto at_offset = [offset](const Instruction& instruction) {
+          const auto& words = instruction.words;
+          return instruction.opcode == spv::OpMemberDecorate && words.size() == 5 &&
+                 words[3] == spv::DecorationOffset && words[4] == offset;
+        };
+        CHECK(std::any_of(instructions.begin(), instructions.end(), at_offset) == producers);
+      }
+    }
   }
 
   // Each switch on alone.
