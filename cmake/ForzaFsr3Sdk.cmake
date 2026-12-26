@@ -2,6 +2,9 @@
 # The GLSL passes and their headers are fetched once, verified by SHA-256 and embedded
 # into the GPU library; the renderer compiles the one permutation it needs at startup
 # with its built-in glslang. No AMD binaries or prebuilt shader permutations are used.
+
+include("${CMAKE_CURRENT_LIST_DIR}/ForzaPinnedDownload.cmake")
+
 set(_fh1_fsr3_revision "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55")
 set(_fh1_fsr3_base "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/${_fh1_fsr3_revision}")
 if(NOT REXGLUE_FSR3_SDK)
@@ -70,14 +73,8 @@ if(NOT EXISTS "${_fh1_fsr3_inc}" OR NOT _fh1_fsr3_old STREQUAL "${_fh1_fsr3_stam
             get_filename_component(parent "${source}" DIRECTORY)
             file(MAKE_DIRECTORY "${parent}")
             message(STATUS "Fetching pinned AMD FidelityFX FSR 3 source: ${relative}")
-            file(DOWNLOAD "${_fh1_fsr3_base}/${relative}" "${source}.download"
-                 EXPECTED_HASH "SHA256=${expected_hash}" TLS_VERIFY ON
-                 TIMEOUT 180 STATUS download_status)
-            list(GET download_status 0 download_code)
-            if(NOT download_code EQUAL 0)
-                message(FATAL_ERROR "FidelityFX FSR 3 download failed: ${download_status}. Retry with network access, set REXGLUE_FSR3_SDK to a FidelityFX SDK v1.1.4 checkout, or disable REXGLUE_USE_FSR3.")
-            endif()
-            file(RENAME "${source}.download" "${source}")
+            _fh1_fetch_pinned("FidelityFX FSR 3" "${_fh1_fsr3_base}" "${relative}" "${source}" "${expected_hash}"
+                "Retry with network access, set REXGLUE_FSR3_SDK to a FidelityFX SDK v1.1.4 checkout, or disable REXGLUE_USE_FSR3.")
         endif()
         # Shader-relative names: headers below sdk/include/FidelityFX/gpu, passes by file name.
         string(REGEX REPLACE "^sdk/include/FidelityFX/gpu/" "" name "${relative}")
