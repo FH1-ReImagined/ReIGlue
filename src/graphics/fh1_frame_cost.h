@@ -61,7 +61,7 @@ struct Frame {
   uint32_t readbacks = 0;  // resolves copied back to guest memory (readback_resolve)
   uint64_t readback_bytes = 0;
   double readback_ms = 0;  // their buffers and copies
-  double readback_wait_ms = 0;  // their waits for the GPU (also in gpu_wait_ms)
+  double readback_wait_ms = 0;     // waiting for the readback, including submission and GPU waits
   uint32_t readbacks_skipped = 0;  // scene render targets back after a gap, not copied (0181)
   uint32_t readbacks_deferred = 0;  // of readbacks: copied when the GPU was done, no wait (#536)
   // FH1 (#614): fh1_frame_cost_csv only. Work of other threads in the frame (Background), and
@@ -564,9 +564,17 @@ class Report {
       return Cause::kUnclear;
     }
     if (dominant != Cause::kUnclear) {
-      return dominant;
+      best = dominant;
+    } else if (gap) {
+      return Cause::kUnclear;
     }
-    return gap ? Cause::kUnclear : best;
+    // Subtracting the whole readback wait gives only a lower bound on other GPU waits:
+    // EndSubmission can wait for pipelines inside it. When GPU waits cover most of the
+    // interval, require a measured readback majority to attribute them to readbacks.
+    if (gpu_wait > half_ms && dominant != Cause::kReadbacks && best != Cause::kGpuWaits) {
+      return Cause::kUnclear;
+    }
+    return best;
   }
 
   // The log line for the window: how many frames were slow and what each did on average.

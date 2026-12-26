@@ -102,6 +102,27 @@ void SlowFrameCauses() {
   CHECK(SlowFrame(f).MainCause() == cost::Cause::kUnclear);
 }
 
+// AwaitAllQueueOperationsCompletion can end a submission and wait for pipelines before
+// it reaches the fence. That time is in both the pipeline and readback wait counters.
+void NestedReadbackWait() {
+  cost::Frame f = Typical(67);
+  f.cpu_ms = 2;
+  f.guest_wait_ms = 0;
+  f.readback_ms = 1;
+  f.readback_wait_ms = 28;
+  f.pipeline_ms = 25;
+  f.gpu_wait_ms = 38;
+  // The 28 ms could include 25 ms of pipelines and 3 ms of GPU waits or all 28 ms
+  // could be GPU waits. The GPU waits outside the readback could be 35 ms or 10 ms.
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kUnclear);
+  f.readback_wait_ms = 3;
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kGpuWaits);
+  f.pipeline_ms = 55;
+  f.readback_wait_ms = 58;
+  f.gpu_wait_ms = 3;
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kUnclear);
+}
+
 // A minute of frames into a fresh summary; the line it logs.
 std::string MinuteLine(const cost::Frame& f) {
   cost::Summary summary;
@@ -262,6 +283,7 @@ void Line() {
 
 int main() {
   SlowFrameCauses();
+  NestedReadbackWait();
   Sums();
   HandOff();
   DecoderClock();
