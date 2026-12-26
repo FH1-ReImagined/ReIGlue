@@ -402,6 +402,9 @@ void Presenter::SetWindowSurfaceFromUIThread(Window* new_window, Surface* new_su
     // may be going away, and there will be a forced paint when the connection
     // becomes available.
     SetPaintModeFromUIThread(PaintMode::kNone);
+    // A pending paint belongs to the old surface. Its window may be closed
+    // or drawing for a different presenter by the time the event arrives.
+    ui_thread_paint_requested_.store(false, std::memory_order_relaxed);
     DisconnectPaintingFromSurfaceFromUIThread(
         SurfacePaintConnectionState::kUnconnectedRetryAtStateChange);
     surface_ = nullptr;

@@ -949,9 +949,8 @@ class Presenter {
   // Relaxed memory order is enough, everything that may influence painting is
   // either local to the UI thread or protected with barriers elsewhere.
   //
-  // There's no need to bother about resetting this variable when losing
-  // connection as the next successful reconnection should be followed by a
-  // repaint request anyway.
+  // A temporary disconnect can keep the queued paint. Detaching the surface
+  // clears this flag so the next window can request its own first paint.
   std::atomic<bool> ui_thread_paint_requested_{false};
 
   std::mutex guest_output_paint_config_mutex_;

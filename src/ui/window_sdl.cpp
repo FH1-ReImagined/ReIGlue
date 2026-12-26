@@ -193,6 +193,9 @@ void WindowSDL::DestroySDLWindow() {
   }
   if (sdl_window_) {
     sdl_app_context().UnregisterWindow(sdl_window_id_);
+    // A queued paint for this ID can no longer reach HandlePaintEvent.
+    // Let a reopened window queue its first paint under its new ID.
+    paint_pending_.store(false, std::memory_order_release);
     SDL_DestroyWindow(sdl_window_);
     sdl_window_ = nullptr;
     sdl_window_id_ = 0;

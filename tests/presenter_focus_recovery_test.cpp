@@ -2,6 +2,7 @@
 // the only later event: no resize, second restore or expose. No GPU or display.
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
+#include <rex/ui/window_listener.h>
 #include <rex/ui/windowed_app_context.h>
 
 #include <cstdio>
@@ -159,12 +160,43 @@ void CheckFailedFocus(bool unusable) {
   CHECK(presenter.attempts == (unusable ? 1 : 2));
   CHECK(!window.pending && presenter.paints == 0);
 }
+
+void CheckMoveOnFocus(bool fifo) {
+  Context context;
+  FakePresenter presenter(fifo);
+  FakeWindow source(context), target(context);
+  presenter.result = FakePresenter::Result::kFailure;
+  source.SetPresenter(&presenter);
+  CHECK(source.Open() && target.Open());
+
+  // Focus retries the connection before notifying listeners. A paint queued
+  // for the source can't satisfy a request for the target.
+  struct MoveOnFocus final : WindowListener {
+    MoveOnFocus(Window& target, Presenter& presenter) : target_(target), presenter_(presenter) {}
+    void OnGotFocus(UISetupEvent&) override { target_.SetPresenter(&presenter_); }
+    Window& target_;
+    Presenter& presenter_;
+  } move(target, presenter);
+  source.AddListener(&move);
+  presenter.result = FakePresenter::Result::kSuccess;
+  source.Focus(true);
+  source.RemoveListener(&move);
+  CHECK(source.pending && target.pending);
+  source.Pump();
+  CHECK(presenter.paints == 0);
+  target.Pump();
+  CHECK(presenter.paints == 1);
+  presenter.Frame();
+  target.Pump();
+  CHECK(presenter.paints == 2);
+}
 }  // namespace
 
 int main() {
   for (bool fifo : {false, true}) {
     CheckRecovery(fifo, false);
     CheckRecovery(fifo, true);
+    CheckMoveOnFocus(fifo);
   }
   CheckFailedFocus(false);
   CheckFailedFocus(true);
