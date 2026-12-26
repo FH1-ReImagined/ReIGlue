@@ -10,7 +10,9 @@
  */
 
 #include "fh1_command_cursor.h"
+#include "fh1_scene_marks.h"
 #include "fh1_frame_cost.h"
+#include "fh1_frame_cost_csv.h"
 #include "fh1_list_trace.h"
 #include "fh1_pm4_trace.h"
 #include "fh1_vr_stereo.h"
@@ -146,6 +148,13 @@ REXCVAR_DEFINE_BOOL(sync_pipeline_creation, false, "GPU",
                     "the skipped draws for good.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// FH1 (#1074, patch 1300): every backend's (it was the Vulkan command processor's); see
+// rex/graphics/shader_prebuild.h.
+REXCVAR_DEFINE_BOOL(shader_prebuild_only, false, "GPU",
+                    "Create the stored and prebuild-listed pipelines, save the driver's cache "
+                    "and exit before the game starts (the launcher's Prebuild shaders step)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 // FH1 (#474), after Pinyon Shift's gpu_record_thread (ShiftGlue 9362a07, BSD-3).
 REXCVAR_DEFINE_BOOL(gpu_split_command_processor, false, "GPU",
                     "Decode the game's GPU commands on one thread and apply them (register "
@@ -183,6 +192,16 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
 }
 
 }  // namespace
+
+// FH1 (#607, patch 1460): the decoder's numbers and CPU clock (decoder thread only).
+struct CommandProcessor::Fh1DecoderTimers {
+  fh1_frame_cost::DecoderTimes times;  // since the last swap the decoder decoded
+#if REX_PLATFORM_WIN32
+  fh1_frame_cost::DecoderSwapClock clock{fh1_frame_cost::CpuClock::Precise::kChecked};
+#else
+  fh1_frame_cost::DecoderSwapClock clock{fh1_frame_cost::CpuClock::Precise::kDirect};
+#endif
+};
 
 CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
                                    system::KernelState* kernel_state)
@@ -228,6 +247,9 @@ bool CommandProcessor::Initialize() {
       }));
   worker_thread_->set_name("GPU Commands");
   worker_thread_->Create();
+
+  // FH1 (#1198): a set fh1_frame_cost_csv that no command processor writes says so.
+  fh1_frame_cost::WarnIfCsvNotWritten();
 
   return true;
 }
@@ -350,6 +372,11 @@ void CommandProcessor::WorkerThreadMain() {
       PublishRecordBatch();
       PrepareForWait();
       uint32_t loop_count = 0;
+      // FH1 (#607, patch 1460): the wall-clock time with the ring empty (one pair of clock reads
+      // per stall, only while the thread timers run).
+      const bool fh1_timed = fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed);
+      const auto fh1_empty_start =
+          fh1_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       do {
         // If we spin around too much, revert to a "low-power" state.
         if (loop_count > 500) {
@@ -363,6 +390,9 @@ void CommandProcessor::WorkerThreadMain() {
         write_ptr_index = write_ptr_index_.load();
       } while (worker_running_ && pending_fns_.empty() &&
                (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
+      if (fh1_timed) {
+        Fh1AddRingEmpty(std::chrono::steady_clock::now() - fh1_empty_start);
+      }
       ReturnFromWait();
       if (!worker_running_ || !pending_fns_.empty()) {
         continue;
@@ -397,6 +427,15 @@ void CommandProcessor::WorkerThreadMain() {
   ShutdownContext();
 }
 
+void CommandProcessor::Fh1AddRingEmpty(std::chrono::steady_clock::duration empty) {
+  const double ms = std::chrono::duration<double, std::milli>(empty).count();
+  if (record_split_) {
+    fh1_decoder_timers_->times.ring_empty_ms += ms;
+  } else {
+    fh1_frame_cost::Current().ring_empty_ms += ms;
+  }
+}
+
 // FH1 (#474): the decode/record split. The idea, its ordering rules and the shadow register
 // file are Pinyon Shift's gpu_record_thread (ShiftGlue 9362a07, BSD-3; draws as plain records
 // as in its 7440c33); this is written for ReIGlue's command processor.
@@ -428,6 +467,9 @@ void CommandProcessor::StartRecordThread() {
   std::memcpy(decode_register_file_->values, register_file_->values,
               sizeof(decode_register_file_->values));
   record_batch_ = std::make_unique<RecordBatch>();
+  if (!fh1_decoder_timers_) {
+    fh1_decoder_timers_ = std::make_unique<Fh1DecoderTimers>();  // FH1 (#607, 1460)
+  }
   record_elide_ = REXCVAR_GET(gpu_split_elide_unchanged_registers);
   record_stop_ = false;
   record_published_ = 0;
@@ -2177,6 +2219,16 @@ bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader, uint32
           Fh1PassPacket(mark, count);
           return true;
         }
+        // FH1 (0691): the R1 scene marks, on the decoder (and from there on the recorder).
+        if (op == fh1_host::kOpScenePassBegin || op == fh1_host::kOpScenePassEnd) {
+          uint32_t mark[16];
+          mark[0] = fh1_host::kMagic;
+          for (uint32_t i = 1; i < count; ++i)
+            mark[i] = peek.ReadAndSwap<uint32_t>();
+          reader->AdvanceRead(count * sizeof(uint32_t));
+          Fh1ScenePacket(mark, count);
+          return true;
+        }
       }
       std::vector<uint32_t> words(count);
       words[0] = fh1_host::kMagic;
@@ -2266,18 +2318,69 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     Fh1ListsSwap();  // FH1 (0650): the model lists' summary every 600 frames
   if (fh1_ledger_dec_) [[unlikely]]
     Fh1LedgerDecoderSwap();  // FH1 (0670): the frame's pass ledger, before the swap
+  // FH1 (0691): the scene surface's run-ahead measure (fh1_scene_marks.h), before the swap.
+  if (fh1_scene_marks::run_ahead.load(std::memory_order_relaxed)) [[unlikely]]
+    Fh1SceneDecoderSwap();
 
   if (record_split_) {
     // #474: the swap on the recorder, after the frame's draws, with its tag; the time the
     // decoder waited for the game in this frame goes into the frame's cost there. The frame
     // trace and the stereo replay are off while split.
-    RecordCall([this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag]() {
-      fh1_frame_cost::Current().guest_wait_ms +=
-          double(record_guest_wait_ns_.exchange(0, std::memory_order_relaxed)) / 1e6;
-      rexui_SetNextGuestOutputTag(frame_tag);
-      IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-      rexui_SetNextGuestOutputTag(0);
-    });
+    // FH1 (#607, patch 1460): the decoder's numbers since its previous swap, by value: its CPU
+    // time (only while the thread timers run; the clock is told about every swap), its game
+    // waits and their store part together, the time with the ring empty.
+    Fh1DecoderTimers& fh1_dec = *fh1_decoder_timers_;
+    if (fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {
+      const auto check = fh1_dec.clock.check().state();
+      fh1_dec.times.cpu_ms += fh1_dec.clock.Timed(fh1_frame_cost::ThreadCpuPreciseMs(),
+                                                  fh1_frame_cost::ThreadCpuCoarseMs());
+      if (fh1_dec.clock.check().state() != check) {
+        // Windows (#400): as the recorder's line in the frame end, for the decoder's clock.
+        if (fh1_dec.clock.check().state() == fh1_frame_cost::CpuTimeCheck::State::kAgrees) {
+          REXGPU_INFO(
+              "GPU decoder: CPU time from thread cycles is {:.0f}% of GetThreadTimes'; "
+              "timed per frame",
+              100.0 * fh1_dec.clock.check().ratio());
+        } else {
+          REXGPU_WARN(
+              "GPU decoder: CPU time from thread cycles is {:.0f}% of GetThreadTimes'; "
+              "not timed per frame from now on",
+              100.0 * fh1_dec.clock.check().ratio());
+        }
+      }
+    } else {
+      fh1_dec.clock.Untimed();
+    }
+    const fh1_frame_cost::DecoderTimes fh1_times = fh1_dec.times.Take();
+    // The recorded call stays small for players: std::function keeps a callable inline only up
+    // to a few pointers (MSVC's STL: 7 pointers of space less 1 for its vtable pointer, so 48
+    // bytes on 64-bit; libstdc++ only 2 pointers), and a bigger one is a heap allocation per
+    // swap. Without the timers (no CSV) only the game waits go (32 bytes, under MSVC's bound,
+    // as before 1460's 24); with them all four numbers (56 bytes, an allocation per swap only
+    // while the CSV is written). Without the timers the store part and the time with the ring
+    // empty are 0 (not kept), or the rest of a minute the gate went off in (dropped).
+    if (!fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed)) {
+      const double guest_wait_ms = fh1_times.guest_wait_ms;
+      auto swap = [this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag,
+                   guest_wait_ms]() {
+        fh1_frame_cost::Current().guest_wait_ms += guest_wait_ms;
+        rexui_SetNextGuestOutputTag(frame_tag);
+        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        rexui_SetNextGuestOutputTag(0);
+      };
+      static_assert(sizeof(swap) <= 6 * sizeof(void*),
+                    "the players' swap call must fit std::function's inline storage (MSVC STL: "
+                    "6 pointers for the callable)");
+      RecordCall(std::move(swap));
+    } else {
+      RecordCall(
+          [this, frontbuffer_ptr, frontbuffer_width, frontbuffer_height, frame_tag, fh1_times]() {
+            fh1_times.AddTo(fh1_frame_cost::Current());
+            rexui_SetNextGuestOutputTag(frame_tag);
+            IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+            rexui_SetNextGuestOutputTag(0);
+          });
+    }
     if (fh1_ledger_dec_) [[unlikely]]
       Fh1LedgerAfterSwap();  // FH1 (0670): the swap's own work, a label of its own
     PublishRecordBatch();
@@ -2349,6 +2452,13 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool matched = false;
   // FH1 (#45): the time spent waiting for the game (fh1_frame_cost.h), from the first miss.
   std::chrono::steady_clock::time_point wait_start{};
+  // FH1 (#607, patch 1460): the part of it in RecordWaitStore (a word the recorder is still to
+  // store). store_mark: where the next store poll's time starts (the previous one's end, so a
+  // run of store polls reads the clock once each), unset after any other kind of poll.
+  const bool fh1_timed = record_split_ && is_memory &&
+                         fh1_frame_cost::ThreadTimersOn().load(std::memory_order_relaxed);
+  std::chrono::steady_clock::time_point store_mark{};
+  int64_t store_ns = 0;
   do {
     uint32_t value = 0;
     if (is_memory) {
@@ -2402,6 +2512,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       wait_progress_first_ = wait_start == std::chrono::steady_clock::time_point{};
       if (wait_start == std::chrono::steady_clock::time_point{}) {
         wait_start = std::chrono::steady_clock::now();
+        store_mark = wait_start;
       }
       if (record_split_ && is_memory &&
           (!record_batch_->words.empty() ||
@@ -2411,11 +2522,21 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         // poll again each time it finishes a batch (or after 100 us, the game may write it).
         // FH1 (#607, patch 0452): a word the recorder is still to store (a recorded fence or
         // scratch write-back), as the waits in a frame are: once its batch is done.
+        if (fh1_timed && store_mark == std::chrono::steady_clock::time_point{}) {
+          store_mark = std::chrono::steady_clock::now();
+        }
         if (!RecordWaitStore(poll_reg_addr & ~uint32_t(0x3))) {
           RecordWaitProgress();
+          store_mark = {};
+        } else if (fh1_timed) {
+          const auto store_end = std::chrono::steady_clock::now();
+          store_ns +=
+              std::chrono::duration_cast<std::chrono::nanoseconds>(store_end - store_mark).count();
+          store_mark = store_end;
         }
         continue;
       }
+      store_mark = {};
       // Wait.
       if (wait >= 0x100) {
         PrepareForWait();
@@ -2452,11 +2573,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     Fh1LedgerDecoderWaited(wait_start);  // FH1 (0670): not the class's time
   if (wait_start != std::chrono::steady_clock::time_point{}) {
     if (record_split_) {
-      record_guest_wait_ns_.fetch_add(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                               wait_start)
-              .count(),
-          std::memory_order_relaxed);
+      fh1_frame_cost::DecoderTimes& times = fh1_decoder_timers_->times;
+      times.guest_wait_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start)
+              .count();
+      times.guest_wait_store_ms += double(store_ns) / 1e6;
     } else {
       fh1_frame_cost::Current().guest_wait_ms +=
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start)
@@ -2884,7 +3005,8 @@ bool CommandProcessor::ExecuteDraw(const DrawRecord& draw) {
           "D %u prim=%u n=%u src=%u vs=%016llX ps=%016llX surf=%08X mode=%08X c0=%08X c1=%08X "
           "c2=%08X c3=%08X mask=%08X depth=%08X dctl=%08X vte=%08X vp=%g,%g,%g,%g,%g,%g "
           "woff=%08X wsc=%08X,%08X ssc=%08X,%08X sc=%08X copy=%08X dest=%08X dpitch=%08X "
-          "dinfo=%08X binsel=%llX binmask=%llX tf0=%08X,%08X,%08X dma=%08X\n",
+          "dinfo=%08X binsel=%llX binmask=%llX tf0=%08X,%08X,%08X dma=%08X cc=%08X bc=%08X "
+          "aref=%08X\n",
           fh1_frame_trace::draws++, uint32_t(vgt_draw_initiator.prim_type),
           uint32_t(vgt_draw_initiator.num_indices), uint32_t(vgt_draw_initiator.source_select),
           (unsigned long long)(active_vertex_shader_ ? active_vertex_shader_->ucode_data_hash() : 0),
@@ -2904,7 +3026,10 @@ bool CommandProcessor::ExecuteDraw(const DrawRecord& draw) {
           (unsigned long long)bin_select_, (unsigned long long)bin_mask_,
           r[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], r[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 1],
           r[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 2],
-          is_indexed ? index_buffer_info.guest_base : 0u);
+          is_indexed ? index_buffer_info.guest_base : 0u,
+          // 1570 (FH1 #1235): alpha test and alpha to mask, blending, the alpha test reference.
+          r[XE_GPU_REG_RB_COLORCONTROL], r[XE_GPU_REG_RB_BLENDCONTROL0],
+          r[XE_GPU_REG_RB_ALPHA_REF]);
     }
     bool major_mode_explicit =
         xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);

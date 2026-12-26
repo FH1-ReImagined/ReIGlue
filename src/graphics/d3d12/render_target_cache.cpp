@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -25,6 +26,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
+#include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/d3d12/render_target_cache.h>
 #include <rex/graphics/d3d12/texture_cache.h>
 #include <rex/graphics/flags.h>
@@ -238,6 +240,7 @@ bool D3D12RenderTargetCache::Initialize() {
     Shutdown();
     return false;
   }
+  ui::d3d12::util::SetObjectName(edram_buffer_descriptor_heap_, "edram view heap");
   edram_buffer_descriptor_heap_start_ =
       edram_buffer_descriptor_heap_->GetCPUDescriptorHandleForHeapStart();
   ui::d3d12::util::CreateBufferRawSRV(
@@ -441,11 +444,11 @@ bool D3D12RenderTargetCache::Initialize() {
     }
 
     descriptor_pool_color_ = std::make_unique<ui::d3d12::D3D12CpuDescriptorPool>(
-        provider, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 11);
+        provider, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 11, "rt rtv heap");
     descriptor_pool_depth_ = std::make_unique<ui::d3d12::D3D12CpuDescriptorPool>(
-        provider, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 11);
+        provider, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 11, "rt dsv heap");
     descriptor_pool_srv_ = std::make_unique<ui::d3d12::D3D12CpuDescriptorPool>(
-        provider, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 11);
+        provider, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 11, "rt srv heap");
 
     // Create null render target descriptors for gaps, must be fully typed
     // (though in pipeline states, DXGI_FORMAT_UNKNOWN must be used instead -
@@ -572,9 +575,11 @@ bool D3D12RenderTargetCache::Initialize() {
 
     // Transfer and clear vertex buffer, for quads of up to tile granularity.
     transfer_vertex_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
-        provider, std::max(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
-                           sizeof(float) * 2 * 6 * Transfer::kMaxCutoutBorderRectangles *
-                               xenos::kEdramTileCount));
+        provider,
+        std::max(
+            ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
+            sizeof(float) * 2 * 6 * Transfer::kMaxCutoutBorderRectangles * xenos::kEdramTileCount),
+        "rt transfer vertex upload");
 
     // Transfer root signatures.
     D3D12_DESCRIPTOR_RANGE transfer_root_color_srv_range;
@@ -1067,8 +1072,15 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
     case Path::kHostRenderTargets: {
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
-      PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
-                                       depth_and_color_render_targets, last_update_transfers());
+      {
+        // FH1 (#1085): fh1_gpu_profile: the ownership transfers (each destination's named inside)
+        // and their barriers and host depth stores, not the binding after them (OMSetRenderTargets
+        // is state, no GPU work of its own: it goes with the draw's zone).
+        Fh1GpuZoneScope gpu_zone(command_processor_.GetDeferredCommandList(),
+                                 Fh1GpuProfile::kTransfer);
+        PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+                                         depth_and_color_render_targets, last_update_transfers());
+      }
       SetCommandListRenderTargets(depth_and_color_render_targets);
     } break;
     case Path::kPixelShaderInterlock: {
@@ -1197,6 +1209,8 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
       bool direct_resolved = false;
       if (GetPath() == Path::kHostRenderTargets) {
         if (REXCVAR_GET(direct_host_resolve)) {
+          // FH1 (#1085): fh1_gpu_profile, as on Vulkan.
+          Fh1GpuZoneScope gpu_zone(command_list, Fh1GpuProfile::kResolveDirect);
           direct_resolved =
               TryResolveCopyDirectly(resolve_info, copy_shader, draw_resolution_scaled);
           if (direct_resolved) {
@@ -1213,6 +1227,7 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
           uint32_t dump_rows;
           uint32_t dump_pitch;
           resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+          Fh1GpuZoneScope gpu_zone(command_list, Fh1GpuProfile::kResolveDump);
           if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
             REXGPU_ERROR("D3D12RenderTargetCache: Failed to dump host render targets for resolve");
             return false;
@@ -1331,6 +1346,8 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
   bool clear_depth = resolve_info.IsClearingDepth();
   bool clear_color = resolve_info.IsClearingColor();
   if (clear_depth || clear_color) {
+    // FH1 (#1085): fh1_gpu_profile: both paths' clears (Vulkan has the host render target one).
+    Fh1GpuZoneScope gpu_zone(command_list, Fh1GpuProfile::kResolveClear);
     switch (GetPath()) {
       case Path::kHostRenderTargets: {
         Transfer::Rectangle clear_rectangle;
@@ -1615,9 +1632,21 @@ RenderTargetCache::RenderTarget* D3D12RenderTargetCache::CreateRenderTarget(Rend
                                              &optimized_clear_value, IID_PPV_ARGS(&resource)))) {
     return nullptr;
   }
+  // FH1 (#1093): "rt color 1280x720 s1 k_8_8_8_8 key 0x0028A000 base 0t pitch 80t", the host
+  // size and samples and the guest key, for DRED's page fault lists. Named always, as with
+  // key.GetDebugName() before (for graphics captures without DRED), now without heap allocations.
   {
-    std::u16string resource_name = rex::string::to_utf16(key.GetDebugName());
-    resource->SetName(reinterpret_cast<LPCWSTR>(resource_name.c_str()));
+    const ui::d3d12::util::ObjectNameScope scope;
+    ui::d3d12::object_names::RenderTargetFacts facts;
+    facts.depth = key.is_depth;
+    facts.width = uint32_t(resource_desc.Width);
+    facts.height = resource_desc.Height;
+    facts.samples = resource_desc.SampleDesc.Count;
+    facts.format = key.GetFormatName();
+    facts.key = key.key;
+    facts.base_tiles = key.base_tiles;
+    facts.pitch_tiles = key.GetPitchTiles();
+    scope.SetAlways(resource.Get(), ui::d3d12::object_names::RenderTargetName(facts).c_str());
   }
 
   ui::d3d12::D3D12CpuDescriptorPool& descriptor_pool =
@@ -3720,6 +3749,8 @@ ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines
       pipeline_desc.DepthStencilState.StencilWriteMask = UINT8(1) << i;
       if (SUCCEEDED(device->CreateGraphicsPipelineState(&pipeline_desc,
                                                         IID_PPV_ARGS(&stencil_bit_pipelines[i])))) {
+        ui::d3d12::util::SetObjectNameF(stencil_bit_pipelines[i], "rt transfer 0x%08X bit %u",
+                                        unsigned(key.key), unsigned(i));
         continue;
       }
       stencil_pipelines_created = false;
@@ -3759,6 +3790,8 @@ ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines
     ID3D12PipelineState* pipeline;
     if (FAILED(device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline)))) {
       pipeline = nullptr;
+    } else {
+      ui::d3d12::util::SetObjectNameF(pipeline, "rt transfer 0x%08X", unsigned(key.key));
     }
     // Even if creation fails, still store the null pointer not to try to create
     // again.
@@ -4108,6 +4141,20 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
 
     auto& dest_d3d12_rt = *static_cast<D3D12RenderTarget*>(dest_rt);
     RenderTargetKey dest_rt_key = dest_d3d12_rt.key();
+
+    // FH1 (#1085): fh1_gpu_profile names the transfers by their source and destination, as on
+    // Vulkan.
+    std::optional<Fh1GpuZoneScope> gpu_zone;
+    if (Fh1GpuProfile* profile = command_list.fh1_gpu_profile()) {
+      const RenderTarget* source = current_transfers.empty() ? nullptr : current_transfers[0].source;
+      const RenderTarget* depth_source =
+          current_transfers.empty() ? nullptr : current_transfers[0].host_depth_source;
+      const RenderTargetKey source_key = source ? source->key() : RenderTargetKey();
+      gpu_zone.emplace(command_list,
+                       profile->TransferZone(dest_rt_key, source ? &source_key : nullptr,
+                                             depth_source != nullptr, current_transfers.size(),
+                                             resolve_clear_needed));
+    }
 
     // Late barrier in case there was cross-copying that prevented merging of
     // barriers.

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -86,6 +87,23 @@ class TextureCache {
   virtual void BeginFrame();
 
   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+
+  // ReIGlue 1280 (FH1 #1032): resolves into up-to-date textures (resolve_into_current_textures),
+  // off by default. A texture that was up to date and whose memory the resolve wrote in part
+  // loads only the 32-row tile rows the resolve wrote, right after the resolve, and is up to date
+  // again; the same as loading it whole, because the rest of its memory did not change: its
+  // watch was still in place when the resolve wrote, and every page of it is still valid (no CPU
+  // write since). Any other texture (outdated before the resolve, written whole, or one the
+  // row load does not handle) stays outdated and loads whole when used, as without the switch.
+  // Only for single-level, single-slice tiled 2D textures of blocks of at least 4 bytes, scaled
+  // like the resolve, without texture packs and outside VR's second eye. Call
+  // BeginResolveIntoTextures before the resolve's MarkRangeAsResolved and
+  // EndResolveIntoTextures after it, on the GPU thread; the range is the memory the resolve
+  // writes (unscaled).
+  void SetResolveIntoTextures(bool into_current);
+  bool resolves_into_textures() const { return resolve_into_current_; }
+  void BeginResolveIntoTextures(uint32_t extent_start, uint32_t extent_length);
+  void EndResolveIntoTextures();
   bool HasScaledResolveRange(uint32_t address, uint32_t length) {
     return IsRangeScaledResolved(address, length);
   }
@@ -298,6 +316,10 @@ class TextureCache {
     PackState& pack_state() { return pack_state_; }
     const PackState& pack_state() const { return pack_state_; }
 
+    // FH1 (1550, test only): FORZA_TEST_SHADOW_CEILING's mark that this texture object has had
+    // its one load (src/graphics/fh1_shadow_ceiling.h); false when it is made.
+    bool fh1_shadow_ceiling_loaded = false;
+
    protected:
     // If track_usage is false, the texture won't be added to the LRU list.
     explicit Texture(TextureCache& texture_cache, const TextureKey& key, bool track_usage = true);
@@ -337,6 +359,15 @@ class TextureCache {
     PackState pack_state_;
   };
 
+ public:
+  // ReIGlue 1280: the rows of a texture of this key and layout that bytes [first, end) of its
+  // base level are in, rounded out to tile rows of 32 (row_first, row_count; row_count 0 for
+  // none). False if the texture is not one resolves into textures load in part.
+  static bool GetResolveRowBand(const TextureKey& key,
+                                const texture_util::TextureGuestLayout& layout, uint32_t first,
+                                uint32_t end, uint32_t& row_first_out, uint32_t& row_count_out);
+
+ protected:
   // Rules of data access in load shaders:
   // - Source reading (from the shared memory or the scaled resolve buffer):
   //   - Guest data may be stored in a sparsely-allocated buffer, or, in
@@ -589,6 +620,17 @@ class TextureCache {
   // into the texture object.
   virtual bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                                      bool load_mips) = 0;
+  // ReIGlue 1280: loads rows [row_first, row_first + row_count) of the base level only (a texture
+  // GetResolveRowBand accepts; row_first a multiple of 32), exactly as the whole load would load
+  // them, the other rows left as they are. False if the implementation cannot (the texture is
+  // then loaded whole when used).
+  virtual bool LoadTextureBaseRowsImpl(Texture& /* texture */, uint32_t /* row_first */,
+                                       uint32_t /* row_count */) {
+    return false;
+  }
+  // ReIGlue 1280, for tests: texture packs on or off without looking them up (no texture is
+  // replaced; only what depends on whether packs are on).
+  void SetTexturePacksOnForTesting(bool on) { packs_state_ = on ? 1 : 0; }
 
   // Converts a texture fetch constant to a texture key, normalizing and
   // validating the values, or creating an invalid key, and also gets the
@@ -697,6 +739,27 @@ class TextureCache {
   // so need to recheck if textures aren't outdated, disregarding whether fetch
   // constants have been changed.
   std::atomic<bool> texture_became_outdated_{false};
+
+  // ReIGlue 1280: resolves into up-to-date textures.
+  bool resolve_into_current_ = false;
+  // Between BeginResolveIntoTextures and EndResolveIntoTextures: the thread making the resolve,
+  // whose base level watches are noted (textures that were up to date); else no thread. Atomic:
+  // the watch callback reads it on any thread that invalidates memory.
+  std::atomic<std::thread::id> resolve_capture_thread_{};
+  uint32_t resolve_extent_start_ = 0;
+  uint32_t resolve_extent_length_ = 0;
+  std::vector<Texture*> resolve_captured_;
+  struct ResolveTarget {
+    Texture* texture;
+    uint32_t row_first;
+    uint32_t row_count;
+  };
+  std::vector<ResolveTarget> resolve_targets_;
+  // Counts for the log.
+  uint64_t resolve_into_current_count_ = 0;
+  uint64_t resolve_into_current_rows_ = 0;
+  uint64_t resolve_into_current_unwritten_ = 0;
+  uint64_t resolve_into_textures_logged_ = 0;
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount> texture_bindings_;
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch

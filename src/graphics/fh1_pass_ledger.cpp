@@ -15,6 +15,7 @@
 
 #include "fh1_frame_cost.h"
 #include "fh1_pass_ledger.h"
+#include "fh1_scene_marks.h"
 
 #include <rex/cvar.h>
 #include <rex/graphics/fh1_host_packet.h>
@@ -397,6 +398,9 @@ void CommandProcessor::Fh1LedgerRecorderMark(uint64_t mark) {
     if (l.skip)
       l.skip->ClassMark(uint32_t(mark >> 32) & kPassIdMask, repeat);
   } else {
+    // FH1 (0691): the scene surface's cross-check of its scope with the ledger's segments.
+    if (fh1_scene_marks::recorder_marks && !repeat) [[unlikely]]
+      Fh1SceneLedgerSegment(value);
     if (l.skip)
       l.skip->SegmentEnd(value, repeat);
     l.FoldRecorder(value);

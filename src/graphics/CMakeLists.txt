@@ -20,8 +20,13 @@ set(REXGPU_XENOS_SOURCES
     command_processor.cpp
     fh1_native_shadow.cpp
     fh1_native_list.cpp
+    fh1_gpu_profile.cpp
     fh1_pass_ledger.cpp
+    fh1_scene_marks.cpp
+    fh1_frame_cost_csv.cpp
+    fh1_wine.cpp
     util/draw_extent_estimator.cpp
+    fh1_clear_view_shader.cpp
     util/draw.cpp
     packet_disassembler.cpp
     primitive_processor.cpp
@@ -53,6 +58,7 @@ set(REXGPU_XENOS_VULKAN_SOURCES
     vulkan/fh1_device_memory.cpp
     vulkan/fh1_host_memory.cpp
     vulkan/fh1_pipeline_lookahead.cpp
+    vulkan/fh1_scene_surface.cpp
     vulkan/fh1_dlss.cpp
     vulkan/fh1_fsr3.cpp
     vulkan/fh1_smaa.cpp
@@ -95,6 +101,7 @@ if(REXGLUE_USE_D3D12)
         d3d12/shared_memory.cpp
         d3d12/texture_cache.cpp
         d3d12/deferred_command_list.cpp
+        d3d12/fh1_gpu_profile.cpp
         d3d12/pipeline_cache.cpp
     )
 endif()

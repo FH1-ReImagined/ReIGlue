@@ -17,6 +17,8 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/graphics/fh1_gpu_profile.h>
+#include <rex/graphics/uninitialized_allocator.h>
 #include <rex/literals.h>
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_api.h>
@@ -26,6 +28,7 @@ namespace rex::graphics::d3d12 {
 using namespace ::rex::literals;
 
 class D3D12CommandProcessor;
+class Fh1GpuProfile;
 
 class DeferredCommandList {
  public:
@@ -33,7 +36,33 @@ class DeferredCommandList {
                       size_t initial_size_bytes = 1_MiB);
 
   void Reset();
+  // FH1 (#1131): the host draws (DrawInstanced and DrawIndexedInstanced) recorded since Reset,
+  // render target transfers and clears included: the draws a device-removed report counts.
+  uint32_t fh1_draws() const { return fh1_draws_; }
   void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1);
+
+  // FH1 (#1085): GPU time per kind of work and per pass (rex/graphics/d3d12/fh1_gpu_profile.h),
+  // as Vulkan's DeferredCommandBuffer does it. The zone is what the commands recorded from now
+  // on are for; with a profile, a timestamp query (EndQuery, replayed in order by Execute) goes
+  // before the first command written in a new zone. Without one, WriteCommand tests a flag that
+  // is never set, and nothing else runs. Returns the previous zone.
+  void SetFh1GpuProfile(Fh1GpuProfile* profile) {
+    fh1_gpu_profile_ = profile;
+    fh1_gpu_zone_pending_ = false;
+  }
+  uint16_t SetFh1GpuZone(uint16_t zone) {
+    return fh1_gpu_zones_.Set(zone, fh1_gpu_profile_ != nullptr, fh1_gpu_zone_pending_);
+  }
+  // The profile wrote a timestamp starting `zone`.
+  void Fh1GpuZoneMarked(uint16_t zone) { fh1_gpu_zones_.Marked(zone, fh1_gpu_zone_pending_); }
+  uint16_t fh1_gpu_zone() const { return fh1_gpu_zones_.zone(); }
+  Fh1GpuProfile* fh1_gpu_profile() const { return fh1_gpu_profile_; }
+  bool fh1_gpu_profiling() const { return fh1_gpu_profile_ != nullptr; }
+  // A timestamp before the next command even in the same zone (the pass ledger's tag changed),
+  // kept through zone scopes that open and close before it (Fh1GpuZoneTracker::Force).
+  void Fh1ForceGpuZoneMark() {
+    fh1_gpu_zones_.Force(fh1_gpu_profile_ != nullptr, fh1_gpu_zone_pending_);
+  }
 
   D3D12_RECT* ClearDepthStencilViewAllocatedRects(D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
                                                   D3D12_CLEAR_FLAGS clear_flags, FLOAT depth,
@@ -150,6 +179,7 @@ class DeferredCommandList {
                                UINT start_instance_location) {
     auto& args = *reinterpret_cast<D3DDrawIndexedInstancedArguments*>(
         WriteCommand(Command::kD3DDrawIndexedInstanced, sizeof(D3DDrawIndexedInstancedArguments)));
+    ++fh1_draws_;
     args.index_count_per_instance = index_count_per_instance;
     args.instance_count = instance_count;
     args.start_index_location = start_index_location;
@@ -161,6 +191,7 @@ class DeferredCommandList {
                         UINT start_vertex_location, UINT start_instance_location) {
     auto& args = *reinterpret_cast<D3DDrawInstancedArguments*>(
         WriteCommand(Command::kD3DDrawInstanced, sizeof(D3DDrawInstancedArguments)));
+    ++fh1_draws_;
     args.vertex_count_per_instance = vertex_count_per_instance;
     args.instance_count = instance_count;
     args.start_vertex_location = start_vertex_location;
@@ -452,6 +483,8 @@ class DeferredCommandList {
   }
 
  private:
+  uint32_t fh1_draws_ = 0;
+
   enum class Command {
     kD3DClearDepthStencilView,
     kD3DClearRenderTargetView,
@@ -639,11 +672,26 @@ class DeferredCommandList {
   };
 
   void* WriteCommand(Command command, size_t arguments_size_bytes);
+  // FH1 (#1085): the profile's timestamp for the new zone, before the command being written.
+  void Fh1GpuZoneMark();
 
   const D3D12CommandProcessor& command_processor_;
 
-  // uintmax_t to ensure uint64_t and pointer alignment of all structures.
-  std::vector<uintmax_t> command_stream_;
+  // uintmax_t to ensure uint64_t and pointer alignment of all structures. FH1 (#607, patch
+  // 1470): it grows without zeroing the new words; every command writes the fields Execute
+  // reads, and the padding between and after them is never read.
+  std::vector<uintmax_t, UninitializedAllocator<uintmax_t>> command_stream_;
+  // fh1_deferred_stream_fill's byte for the new words (-1: none), read at each Reset
+  // (DeferredStreamFillByte; a test setting).
+  int fh1_fill_byte_ = -1;
+
+  // FH1 (#1085): fh1_gpu_profile.
+  Fh1GpuProfile* fh1_gpu_profile_ = nullptr;
+  Fh1GpuZoneTracker fh1_gpu_zones_;
+  bool fh1_gpu_zone_pending_ = false;
 };
+
+// FH1 (#1085): the zone of the commands recorded in a scope (rex/graphics/fh1_gpu_profile.h).
+using Fh1GpuZoneScope = Fh1GpuZoneScopeOf<DeferredCommandList>;
 
 }  // namespace rex::graphics::d3d12

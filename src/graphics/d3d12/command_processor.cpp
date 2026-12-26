@@ -10,8 +10,16 @@
  */
 
 #include "../vulkan/fh1_submission_watch.h"
+#include "../fh1_wine.h"
+#include "fh1_readback_lifetime.h"
+#include "../fh1_frame_cost.h"
+#include "../fh1_frame_cost_csv.h"
+#include "../fh1_test_a2m.h"
+#include "../fh1_test_dxbc_switch.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -22,6 +30,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/util/fh1_hud.h>
 REXCVAR_DECLARE(bool, forza_present_16_9);
+REXCVAR_DECLARE(bool, dxbc_switch);  // dxbc_translator.cpp (1600's start line)
 REXCVAR_DECLARE(double, forza_ultrawide_hud_edge_shift);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_x);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_y);
@@ -29,11 +38,14 @@ REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_x);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_offset_y);
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
+#include <rex/platform.h>
 #include <rex/graphics/d3d12/command_processor.h>
+#include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/shader_prebuild.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
 #include <rex/kernel/xboxkrnl/video.h>
@@ -61,10 +73,38 @@ REXCVAR_DEFINE_BOOL(d3d12_readback_box_filter, true, "GPU/D3D12",
                     "comparisons; vulkan_readback_box_filter on Vulkan")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+// 1450 (FH1 #1093): a test switch. On an Intel UHD with Intel's 2020 driver the device was lost
+// with a page fault where only resolve readback buffers had been freed.
+REXCVAR_DEFINE_STRING(d3d12_readback_release, "normal", "GPU/D3D12",
+                      "Test switch: what happens to a resolve or memory export readback buffer "
+                      "that is no longer needed.\n"
+                      " normal: released once the GPU is done with it (default)\n"
+                      " keep: never destroyed until shutdown; reused for a buffer of the same "
+                      "size\n"
+                      " late: destroyed d3d12_readback_release_delay submissions later")
+    .allowed({"normal", "keep", "late"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
+REXCVAR_DEFINE_UINT32(d3d12_readback_release_delay, 600, "GPU/D3D12",
+                      "With d3d12_readback_release=late: how many GPU submissions after its "
+                      "release a readback buffer is destroyed")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
+REXCVAR_DEFINE_BOOL(d3d12_readback_address_log, false, "GPU/D3D12",
+                    "Test switch: keep the GPU addresses of the last readback buffers made and "
+                    "released, and at a device loss with a page fault log the ones near the fault "
+                    "address, the constants upload pages near it and the operations after the one "
+                    "the GPU was on")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart)
+    .debug_only();
+
 REXCVAR_DEFINE_INT32(d3d12_submission_draw_limit, -1, "GPU/D3D12",
                      "End a GPU submission after this many draws (a frame then reaches the GPU in "
                      "several parts, so no single part can run into Windows' 2 s GPU timeout): "
-                     "-1 = 1000 on integrated (UMA) GPUs, else none; 0 = none")
+                     "-1 = automatic: 100 on integrated (UMA) GPUs, else none; 0 = none; the "
+                     "log's start says which limit is in force")
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
@@ -73,6 +113,56 @@ REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::d3d12 {
+
+namespace {
+// FH1 (#1085): fh1_gpu_profile on Direct3D 12 (rex/graphics/d3d12/fh1_gpu_profile.h). Its query
+// heap and readback buffer exist only while it is on; off, the deferred command list holds no
+// profile and every hook below is a test of that.
+Fh1GpuProfile fh1_d3d12_gpu_profile;
+bool fh1_d3d12_gpu_profile_shaders = false;
+
+// FH1 (#725, #1131): the draws of the open submission (guest draws, copies included; the host
+// draws the deferred command list holds are counted there), the device the automatic limit goes
+// by (set at the context's setup) and the splits (fh1_submission_watch.h).
+uint32_t fh1_draws_in_submission = 0;
+vulkan::fh1_submission_watch::Gpu fh1_submission_gpu;
+vulkan::fh1_submission_watch::SplitCount fh1_split_count;
+int64_t Fh1D3D12NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// The zone of a draw's render pass: the guest's surface (pitch, MSAA, the depth and color formats
+// the draw uses, as RenderTargetCache::Update chooses them), the same on both render target paths
+// (host render targets and rasterizer-ordered views), and its pixel shader with
+// fh1_gpu_profile_shaders.
+uint16_t Fh1D3D12DrawGpuZone(const RegisterFile& regs,
+                             reg::RB_DEPTHCONTROL normalized_depth_control,
+                             uint32_t normalized_color_mask, uint64_t pixel_shader) {
+  const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  uint64_t key = uint64_t(surface_info.surface_pitch) | uint64_t(surface_info.msaa_samples) << 14;
+  const char* depth = nullptr;
+  if (normalized_depth_control.z_enable || normalized_depth_control.stencil_enable) {
+    const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+    depth = xenos::GetDepthRenderTargetFormatName(depth_info.depth_format);
+    key |= uint64_t(1) << 16 | uint64_t(depth_info.depth_format) << 17;
+  }
+  const char* colors[xenos::kMaxColorRenderTargets] = {};
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (!(normalized_color_mask & (uint32_t(0b1111) << (4 * i)))) {
+      continue;
+    }
+    const xenos::ColorRenderTargetFormat format =
+        regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i]).color_format;
+    colors[i] = xenos::GetColorRenderTargetFormatName(format);
+    key |= (uint64_t(1) | uint64_t(format) << 1) << (18 + 5 * i);
+  }
+  return fh1_d3d12_gpu_profile.SurfaceDrawZone(
+      key, surface_info.surface_pitch, uint32_t(surface_info.msaa_samples), depth, colors,
+      xenos::kMaxColorRenderTargets, fh1_d3d12_gpu_profile_shaders ? pixel_shader : 0);
+}
+}  // namespace
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -85,10 +175,98 @@ namespace shaders {
 #include "../shaders/bytecode/d3d12_5_1/resolve_downscale_cs.h"
 }  // namespace shaders
 
+namespace {
+// 1450 (FH1 #1093), d3d12_readback_address_log: the last readback buffer events (one command
+// processor per process).
+constexpr size_t kReadbackAddressRingSize = 512;
+fh1_readback_lifetime::AddressRing<kReadbackAddressRingSize>& ReadbackAddressRing() {
+  static fh1_readback_lifetime::AddressRing<kReadbackAddressRingSize> ring;
+  return ring;
+}
+
+// FH1 (#1093): the guest command allocators, numbered in creation order, for DRED's lists.
+void NameGuestCommandAllocator(ID3D12CommandAllocator* command_allocator) {
+  static uint32_t command_allocators_created = 0;
+  ui::d3d12::util::SetObjectNameF(command_allocator, "guest command allocator %u",
+                                  unsigned(command_allocators_created++));
+}
+
+// FH1 (#1198): the frame cost CSV on Direct3D 12 (fh1_frame_cost_csv.h): one row per frame, the
+// same columns as Vulkan's; what this renderer does not measure yet stays 0. Nothing else of
+// Vulkan's frame cost (the slow-frame line, the minute summary) is made here.
+struct D3D12FrameCostState {
+  bool tried = false;
+  std::FILE* csv = nullptr;
+  bool started = false;
+  std::chrono::steady_clock::time_point start, last;
+  // Windows' cycle conversion times frames only once checked against GetThreadTimes (#400).
+  fh1_frame_cost::CpuClock cpu{fh1_frame_cost::CpuClock::Precise::kChecked};
+};
+
+D3D12FrameCostState& GetD3D12FrameCostState() {
+  static D3D12FrameCostState state;
+  return state;
+}
+
+// At each frame's close: opens the file at the first one (when the switch is set), then writes the
+// row of the frame that ends and starts the next one's counters.
+void Fh1D3D12EndFrameCost() {
+  D3D12FrameCostState& state = GetD3D12FrameCostState();
+  if (!state.tried) {
+    state.tried = true;
+    state.csv = fh1_frame_cost::OpenCsv("Direct3D 12");
+    fh1_frame_cost::D3D12CountersOn() = state.csv != nullptr;
+    // FH1 (#607, patch 1460): its thread timers (ring_empty_ms) with the file; no minute line.
+    fh1_frame_cost::ThreadTimersOn().store(state.csv != nullptr, std::memory_order_relaxed);
+  }
+  if (!state.csv) {
+    return;
+  }
+  fh1_frame_cost::Frame& frame = fh1_frame_cost::Current();
+  const auto now = std::chrono::steady_clock::now();
+  const double precise_cpu_ms = fh1_frame_cost::ThreadCpuPreciseMs();
+  const double coarse_cpu_ms = fh1_frame_cost::ThreadCpuCoarseMs();
+  if (!state.started) {
+    state.started = true;
+    state.start = state.last = now;
+    state.cpu.EndFrame(precise_cpu_ms, coarse_cpu_ms, frame);  // the clocks' first readings
+    // The other threads' counters since the start are not the first frame's.
+    fh1_frame_cost::GetBackground().Take(frame);
+    frame = fh1_frame_cost::Frame();
+    return;
+  }
+  frame.ms = std::chrono::duration<double, std::milli>(now - state.last).count();
+  const fh1_frame_cost::CpuTimeCheck::State check = state.cpu.check().state();
+  state.cpu.EndFrame(precise_cpu_ms, coarse_cpu_ms, frame);
+  if (state.cpu.check().state() != check) {
+    if (state.cpu.check().state() == fh1_frame_cost::CpuTimeCheck::State::kAgrees) {
+      REXGPU_INFO(
+          "Direct3D 12: command processor CPU time from thread cycles is {:.0f}% of "
+          "GetThreadTimes'; timed per frame",
+          100.0 * state.cpu.check().ratio());
+    } else {
+      REXGPU_WARN(
+          "Direct3D 12: command processor CPU time from thread cycles is {:.0f}% of "
+          "GetThreadTimes'; not timed per frame from now on",
+          100.0 * state.cpu.check().ratio());
+    }
+  }
+  state.last = now;
+  const double t = std::chrono::duration<double>(now - state.start).count();
+  // The other threads' work: pipelines (none counted here yet), write faults and invalidations.
+  fh1_frame_cost::GetBackground().Take(frame);
+  // Render target totals: not known here yet (0).
+  fh1_frame_cost::WriteCsvRow(state.csv, frame, t, 0, 0);
+  fh1_frame_cost::EndCsvRow(state.csv, now);
+  frame = fh1_frame_cost::Frame();
+}
+}  // namespace
+
 D3D12CommandProcessor::D3D12CommandProcessor(D3D12GraphicsSystem* graphics_system,
                                              system::KernelState* kernel_state)
     : CommandProcessor(graphics_system, kernel_state), deferred_command_list_(*this) {
   legacy_readback_memexport_cvar_name_ = "d3d12_readback_memexport";
+  fh1_frame_cost::RegisterCsvWriter("Direct3D 12");  // FH1 (#1198)
 }
 D3D12CommandProcessor::~D3D12CommandProcessor() = default;
 
@@ -173,6 +351,18 @@ void D3D12CommandProcessor::InitializeShaderStorage(const std::filesystem::path&
                                                     uint32_t title_id, bool blocking) {
   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
+  if (REXCVAR_GET(shader_prebuild_only)) {
+    // FH1 (#1074, patch 1300): the launcher's "Prebuild shaders", as on Vulkan. Every stored
+    // pipeline has been queued or created by InitializeShaderStorage; EndSubmission creates
+    // what is still queued on this thread and waits for the creation threads' pipelines in
+    // flight, so the driver has seen all of them. The guest has not started; nothing else is
+    // needed from this run.
+    pipeline_cache_->EndSubmission();
+    REXGPU_INFO("{}", kShaderPrebuildCompleteLine);
+    rex::FlushLogging();
+    std::fflush(nullptr);
+    std::_Exit(0);
+  }
 }
 
 bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
@@ -768,6 +958,10 @@ ID3D12Resource* D3D12CommandProcessor::RequestScratchGPUBuffer(uint32_t size,
     REXGPU_ERROR("Failed to create a {} MB scratch GPU buffer", size >> 20);
     return nullptr;
   }
+  // FH1 (#1093): numbered, since a larger one replaces it (the old one is freed later).
+  static uint32_t scratch_buffers_created = 0;
+  ui::d3d12::util::SetObjectNameF(buffer, "scratch buffer %u %uK",
+                                  unsigned(scratch_buffers_created++), unsigned(size >> 10));
   if (scratch_buffer_ != nullptr) {
     resources_for_deletion_.emplace_back(submission_current_, scratch_buffer_);
   }
@@ -880,12 +1074,74 @@ std::string D3D12CommandProcessor::GetWindowTitleText() const {
 }
 
 bool D3D12CommandProcessor::SetupContext() {
+  // FH1 (#1074, patch 1300): a prebuild run needs the shader storage, which store_shaders off
+  // skips (InitializeShaderStorage would never run, and the game would start instead of the run
+  // ending); refused before anything is created.
+  if (DecideShaderPrebuildStart(REXCVAR_GET(shader_prebuild_only), REXCVAR_GET(store_shaders)) ==
+      ShaderPrebuildStart::kRefuseNoStorage) {
+    REXGPU_ERROR("{}", kShaderPrebuildNoStorageLine);
+    rex::FlushLogging();
+    std::fflush(nullptr);
+    std::_Exit(kShaderPrebuildRefusedExitCode);
+  }
+  // 1600 (test only): FORZA_TEST_DXBC_SWITCH=off|on:<hash>[,<hash>...] (fh1_test_dxbc_switch.h),
+  // read once, before any guest shader is translated.
+  {
+    const char* dxbc_switch_value = std::getenv("FORZA_TEST_DXBC_SWITCH");
+    fh1_test_dxbc_switch::Choice dxbc_switch_choice;
+    switch (fh1_test_dxbc_switch::Parse(dxbc_switch_value, &dxbc_switch_choice)) {
+      case fh1_test_dxbc_switch::Parsed::kSet:
+        if (!fh1_test_dxbc_switch::active) {
+          fh1_test_dxbc_switch::storage = std::move(dxbc_switch_choice);
+          fh1_test_dxbc_switch::active = &fh1_test_dxbc_switch::storage;
+          REXGPU_WARN("{}", fh1_test_dxbc_switch::StartLine(fh1_test_dxbc_switch::storage,
+                                                            REXCVAR_GET(dxbc_switch)));
+        }
+        break;
+      case fh1_test_dxbc_switch::Parsed::kJunk:
+        REXGPU_WARN(
+            "FORZA_TEST_DXBC_SWITCH={}: only off:<hash>[,<hash>...] or on:<hash>[,<hash>...] "
+            "(guest shader hashes, hex) turn it on; it stays off",
+            dxbc_switch_value);
+        break;
+      default:
+        break;
+    }
+  }
   if (!CommandProcessor::SetupContext()) {
     REXGPU_ERROR("Failed to initialize base command processor context");
     return false;
   }
   InvalidateAllVertexBufferResidency();
   UpdateDebugMarkersEnabled();
+
+  // 1450 (FH1 #1093): the readback release test switch, read once; normal logs nothing.
+  {
+    const std::string& release_mode = REXCVAR_GET(d3d12_readback_release);
+    readback_release_mode_ = release_mode == "keep"   ? ReadbackReleaseMode::kKeep
+                             : release_mode == "late" ? ReadbackReleaseMode::kLate
+                                                      : ReadbackReleaseMode::kNormal;
+    readback_release_delay_ = REXCVAR_GET(d3d12_readback_release_delay);
+    readback_address_log_ = REXCVAR_GET(d3d12_readback_address_log);
+    if (readback_address_log_) {
+      REXGPU_WARN(
+          "Readback buffers: address log on (d3d12_readback_address_log, a test switch): the "
+          "last {} readback events are kept for a device-lost report",
+          kReadbackAddressRingSize);
+    }
+    if (readback_release_mode_ == ReadbackReleaseMode::kKeep) {
+      REXGPU_WARN(
+          "Readback buffers: release mode keep (d3d12_readback_release, a test switch): a resolve "
+          "or memory export readback buffer that is no longer needed is kept until shutdown and "
+          "reused for one of the same size");
+    } else if (readback_release_mode_ == ReadbackReleaseMode::kLate) {
+      REXGPU_WARN(
+          "Readback buffers: release mode late (d3d12_readback_release, a test switch): a resolve "
+          "or memory export readback buffer that is no longer needed is destroyed {} submissions "
+          "later (d3d12_readback_release_delay)",
+          readback_release_delay_);
+    }
+  }
 
   const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
@@ -900,6 +1156,7 @@ bool D3D12CommandProcessor::SetupContext() {
     REXGPU_ERROR("Failed to create the submission fence");
     return false;
   }
+  ui::d3d12::util::SetObjectName(submission_fence_, "guest submission fence");
   if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
                                  IID_PPV_ARGS(&queue_operations_since_submission_fence_)))) {
     REXGPU_ERROR(
@@ -907,6 +1164,8 @@ bool D3D12CommandProcessor::SetupContext() {
         "the latest submission");
     return false;
   }
+  ui::d3d12::util::SetObjectName(queue_operations_since_submission_fence_,
+                                 "guest queue operations fence");
 
   // Create the command list and one allocator because it's needed for a command
   // list.
@@ -916,6 +1175,7 @@ bool D3D12CommandProcessor::SetupContext() {
     REXGPU_ERROR("Failed to create a command allocator");
     return false;
   }
+  NameGuestCommandAllocator(command_allocator);
   command_allocator_writable_first_ = new CommandAllocator;
   command_allocator_writable_first_->command_allocator = command_allocator;
   command_allocator_writable_first_->last_usage_submission = 0;
@@ -926,6 +1186,7 @@ bool D3D12CommandProcessor::SetupContext() {
     REXGPU_ERROR("Failed to create the graphics command list");
     return false;
   }
+  ui::d3d12::util::SetObjectName(command_list_, "guest command list");
   // Initially in open state, wait until a deferred command list submission.
   command_list_->Close();
   // Optional - added in Creators Update (SDK 10.0.15063.0).
@@ -968,8 +1229,10 @@ bool D3D12CommandProcessor::SetupContext() {
 
   // Initialize resource binding.
   constant_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
-      provider, std::max(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
-                         sizeof(float) * 4 * D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT));
+      provider,
+      std::max(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
+               sizeof(float) * 4 * D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT),
+      "constants upload");
   if (bindless_resources_used_) {
     D3D12_DESCRIPTOR_HEAP_DESC view_bindless_heap_desc;
     view_bindless_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -981,6 +1244,7 @@ bool D3D12CommandProcessor::SetupContext() {
       REXGPU_ERROR("Failed to create the bindless CBV/SRV/UAV descriptor heap");
       return false;
     }
+    ui::d3d12::util::SetObjectName(view_bindless_heap_, "bindless view heap");
     view_bindless_heap_cpu_start_ = view_bindless_heap_->GetCPUDescriptorHandleForHeapStart();
     view_bindless_heap_gpu_start_ = view_bindless_heap_->GetGPUDescriptorHandleForHeapStart();
     view_bindless_heap_allocated_ = uint32_t(SystemBindlessView::kCount);
@@ -995,6 +1259,7 @@ bool D3D12CommandProcessor::SetupContext() {
       REXGPU_ERROR("Failed to create the bindless sampler descriptor heap");
       return false;
     }
+    ui::d3d12::util::SetObjectName(sampler_bindless_heap_current_, "bindless sampler heap 0");
     sampler_bindless_heap_cpu_start_ =
         sampler_bindless_heap_current_->GetCPUDescriptorHandleForHeapStart();
     sampler_bindless_heap_gpu_start_ =
@@ -1002,9 +1267,9 @@ bool D3D12CommandProcessor::SetupContext() {
     sampler_bindless_heap_allocated_ = 0;
   } else {
     view_bindful_heap_pool_ = std::make_unique<ui::d3d12::D3D12DescriptorHeapPool>(
-        device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViewBindfulHeapSize);
+        device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViewBindfulHeapSize, "view heap");
     sampler_bindful_heap_pool_ = std::make_unique<ui::d3d12::D3D12DescriptorHeapPool>(
-        device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplerHeapSize);
+        device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplerHeapSize, "sampler heap");
   }
 
   if (bindless_resources_used_) {
@@ -1243,6 +1508,7 @@ bool D3D12CommandProcessor::SetupContext() {
     REXGPU_ERROR("Failed to create the gamma ramp buffer");
     return false;
   }
+  ui::d3d12::util::SetObjectName(gamma_ramp_buffer_.Get(), "gamma ramp");
   // The upload buffer is frame-buffered.
   gamma_ramp_buffer_desc.Width *= kQueueFrames;
   if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesUpload,
@@ -1252,6 +1518,7 @@ bool D3D12CommandProcessor::SetupContext() {
     REXGPU_ERROR("Failed to create the gamma ramp upload buffer");
     return false;
   }
+  ui::d3d12::util::SetObjectName(gamma_ramp_upload_buffer_.Get(), "gamma ramp upload");
   if (FAILED(gamma_ramp_upload_buffer_->Map(
           0, nullptr, reinterpret_cast<void**>(&gamma_ramp_upload_buffer_mapping_)))) {
     REXGPU_ERROR("Failed to map the gamma ramp upload buffer");
@@ -1332,7 +1599,7 @@ bool D3D12CommandProcessor::SetupContext() {
   }
   *(apply_gamma_table_pipeline_.ReleaseAndGetAddressOf()) = ui::d3d12::util::CreateComputePipeline(
       device, shaders::apply_gamma_table_cs, sizeof(shaders::apply_gamma_table_cs),
-      apply_gamma_root_signature_.Get());
+      apply_gamma_root_signature_.Get(), "apply gamma table");
   if (!apply_gamma_table_pipeline_) {
     REXGPU_ERROR(
         "Failed to create the 256-entry table gamma ramp application compute "
@@ -1342,7 +1609,8 @@ bool D3D12CommandProcessor::SetupContext() {
   *(apply_gamma_table_fxaa_luma_pipeline_.ReleaseAndGetAddressOf()) =
       ui::d3d12::util::CreateComputePipeline(device, shaders::apply_gamma_table_fxaa_luma_cs,
                                              sizeof(shaders::apply_gamma_table_fxaa_luma_cs),
-                                             apply_gamma_root_signature_.Get());
+                                             apply_gamma_root_signature_.Get(),
+                                             "apply gamma table fxaa luma");
   if (!apply_gamma_table_fxaa_luma_pipeline_) {
     REXGPU_ERROR(
         "Failed to create the 256-entry table gamma ramp application compute "
@@ -1351,7 +1619,7 @@ bool D3D12CommandProcessor::SetupContext() {
   }
   *(apply_gamma_pwl_pipeline_.ReleaseAndGetAddressOf()) = ui::d3d12::util::CreateComputePipeline(
       device, shaders::apply_gamma_pwl_cs, sizeof(shaders::apply_gamma_pwl_cs),
-      apply_gamma_root_signature_.Get());
+      apply_gamma_root_signature_.Get(), "apply gamma pwl");
   if (!apply_gamma_pwl_pipeline_) {
     REXGPU_ERROR("Failed to create the PWL gamma ramp application compute pipeline");
     return false;
@@ -1359,7 +1627,8 @@ bool D3D12CommandProcessor::SetupContext() {
   *(apply_gamma_pwl_fxaa_luma_pipeline_.ReleaseAndGetAddressOf()) =
       ui::d3d12::util::CreateComputePipeline(device, shaders::apply_gamma_pwl_fxaa_luma_cs,
                                              sizeof(shaders::apply_gamma_pwl_fxaa_luma_cs),
-                                             apply_gamma_root_signature_.Get());
+                                             apply_gamma_root_signature_.Get(),
+                                             "apply gamma pwl fxaa luma");
   if (!apply_gamma_pwl_fxaa_luma_pipeline_) {
     REXGPU_ERROR(
         "Failed to create the PWL gamma ramp application compute pipeline with "
@@ -1435,14 +1704,14 @@ bool D3D12CommandProcessor::SetupContext() {
     return false;
   }
   *(fxaa_pipeline_.ReleaseAndGetAddressOf()) = ui::d3d12::util::CreateComputePipeline(
-      device, shaders::fxaa_cs, sizeof(shaders::fxaa_cs), fxaa_root_signature_.Get());
+      device, shaders::fxaa_cs, sizeof(shaders::fxaa_cs), fxaa_root_signature_.Get(), "fxaa");
   if (!fxaa_pipeline_) {
     REXGPU_ERROR("Failed to create the FXAA compute pipeline");
     return false;
   }
   *(fxaa_extreme_pipeline_.ReleaseAndGetAddressOf()) = ui::d3d12::util::CreateComputePipeline(
       device, shaders::fxaa_extreme_cs, sizeof(shaders::fxaa_extreme_cs),
-      fxaa_root_signature_.Get());
+      fxaa_root_signature_.Get(), "fxaa extreme");
   if (!fxaa_pipeline_) {
     REXGPU_ERROR("Failed to create the extreme-quality FXAA compute pipeline");
     return false;
@@ -1499,9 +1768,9 @@ bool D3D12CommandProcessor::SetupContext() {
       ui::d3d12::util::CreateRootSignature(provider, resolve_downscale_root_signature_desc);
   if (resolve_downscale_root_signature_) {
     *(resolve_downscale_pipeline_.ReleaseAndGetAddressOf()) =
-        ui::d3d12::util::CreateComputePipeline(device, shaders::resolve_downscale_cs,
-                                               sizeof(shaders::resolve_downscale_cs),
-                                               resolve_downscale_root_signature_.Get());
+        ui::d3d12::util::CreateComputePipeline(
+            device, shaders::resolve_downscale_cs, sizeof(shaders::resolve_downscale_cs),
+            resolve_downscale_root_signature_.Get(), "resolve downscale");
   }
   if (!resolve_downscale_root_signature_ || !resolve_downscale_pipeline_) {
     resolve_downscale_pipeline_.Reset();
@@ -1645,14 +1914,73 @@ bool D3D12CommandProcessor::SetupContext() {
 
   occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
 
+  // FH1 (#725, #1131): the automatic draw limit per submission goes by whether the device shares
+  // system memory (an integrated GPU: D3D12_FEATURE_ARCHITECTURE.UMA) and the platform; the
+  // start-up line says which limit is in force and why.
+  {
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
+    const bool uma = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,
+                                                           &architecture, sizeof(architecture))) &&
+                     architecture.UMA;
+    vulkan::fh1_submission_watch::Gpu gpu;
+    gpu.windows = REX_PLATFORM_WIN32 != 0;
+    gpu.wine = Fh1RunningUnderWine();
+    gpu.integrated = gpu.small_carve_out = uma;
+    // WARP (d3d12_adapter = -2) reports UMA: named as what it is in the start-up line.
+    gpu.software = provider.GetAdapterVendorID() == ui::GraphicsProvider::GpuVendorID::kMicrosoft;
+    fh1_submission_gpu = vulkan::fh1_submission_watch::ApplyTestIntegrated(
+        gpu, std::getenv("FORZA_TEST_INTEGRATED_GPU"));
+    REXGPU_INFO("{}", vulkan::fh1_submission_watch::DescribeLimit(
+                          "Direct3D 12", "d3d12_submission_draw_limit",
+                          REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu));
+  }
+
+  // FH1 (#1085): fh1_gpu_profile, when set and the direct queue has timestamps (else a warning,
+  // once, and off).
+  if (rex::graphics::fh1_gpu_profile::PeriodS() > 0.0 &&
+      fh1_d3d12_gpu_profile.Initialize(device, direct_queue, provider.GetHeapFlagCreateNotZeroed(),
+                                       rex::graphics::fh1_gpu_profile::PeriodS(),
+                                       rex::graphics::fh1_gpu_profile::CsvPath())) {
+    fh1_d3d12_gpu_profile_shaders = rex::graphics::fh1_gpu_profile::SplitByShader();
+    deferred_command_list_.SetFh1GpuProfile(&fh1_d3d12_gpu_profile);
+  }
+
   // Just not to expose uninitialized memory.
   std::memset(&system_constants_, 0, sizeof(system_constants_));
+
+  // 1570 (test only): FORZA_TEST_A2M=log|off|nodither (fh1_test_a2m.h), read once.
+  {
+    const char* a2m_value = std::getenv("FORZA_TEST_A2M");
+    fh1_test_a2m::Mode a2m_mode = fh1_test_a2m::Mode::kLog;
+    switch (fh1_test_a2m::Parse(a2m_value, &a2m_mode)) {
+      case fh1_test_a2m::Parsed::kSet:
+        if (!fh1_test_a2m::active) {
+          fh1_test_a2m::active = new fh1_test_a2m::Watch(a2m_mode, fh1_test_a2m::NowMs());
+          REXGPU_WARN("{}", fh1_test_a2m::Watch::StartLine(a2m_mode));
+        }
+        break;
+      case fh1_test_a2m::Parsed::kJunk:
+        REXGPU_WARN("FORZA_TEST_A2M={}: only log, off or nodither turn it on; it stays off",
+                    a2m_value);
+        break;
+      default:
+        break;
+    }
+  }
 
   return true;
 }
 
 void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  // 1570: FORZA_TEST_A2M's state, if it was set.
+  if (fh1_test_a2m::active) {
+    delete fh1_test_a2m::active;
+    fh1_test_a2m::active = nullptr;
+  }
+  // FH1 (#1085): the GPU is done with the profile's queries.
+  deferred_command_list_.SetFh1GpuProfile(nullptr);
+  fh1_d3d12_gpu_profile.Shutdown();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
 
@@ -1692,6 +2020,18 @@ void D3D12CommandProcessor::ShutdownContext() {
     }
   }
   memexport_readback_buffers_.clear();
+  // 1450 (FH1 #1093): the kept and delayed readback buffers (unmapped when released; every
+  // submission was awaited above).
+  for (const KeptReadbackBuffer& kept : readback_buffers_kept_) {
+    kept.buffer->Release();
+  }
+  readback_buffers_kept_.clear();
+  readback_buffers_kept_bytes_ = 0;
+  for (const LateReadbackBuffer& late : readback_buffers_late_) {
+    late.buffer->Release();
+  }
+  readback_buffers_late_.clear();
+  readback_buffers_late_bytes_ = 0;
 
   ui::d3d12::util::ReleaseAndNull(scratch_buffer_);
   scratch_buffer_size_ = 0;
@@ -1922,6 +2262,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
+  // 1570: FORZA_TEST_A2M's count line every 10 s while it is set.
+  if (fh1_test_a2m::Watch* const a2m = fh1_test_a2m::active) [[unlikely]] {
+    std::vector<std::string> a2m_lines;
+    if (a2m->TakeLines(fh1_test_a2m::NowMs(), &a2m_lines)) {
+      for (const std::string& a2m_line : a2m_lines) {
+        REXGPU_WARN("{}", a2m_line);
+      }
+    }
+  }
+
   if (!graphics_system_)
     return;
   ui::Presenter* presenter = graphics_system_->presenter();
@@ -1935,6 +2285,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
     return;
   }
+  // FH1 (#1085): fh1_gpu_profile: the swap's work, to its submission's end.
+  Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kSwap);
 
   // Obtain the actual swap source texture size (resolution-scaled if it's a
   // resolve destination, or not otherwise).
@@ -2059,6 +2411,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
               REXGPU_ERROR("Failed to create the FXAA input texture");
               swap_post_effect = SwapPostEffect::kNone;
               use_fxaa = false;
+            } else {
+              ui::d3d12::util::SetObjectNameF(fxaa_source_texture_.Get(), "fxaa source %ux%u",
+                                              unsigned(guest_output_width),
+                                              unsigned(guest_output_height));
             }
           }
         }
@@ -2297,22 +2653,6 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
 }
 
-namespace {
-// FH1 (#725): the draws of the open submission, and how many submissions were ended early.
-uint32_t fh1_draws_in_submission = 0;
-uint64_t fh1_submission_splits = 0;
-// Whether the device shares system memory (an integrated GPU): D3D12_FEATURE_ARCHITECTURE.UMA.
-bool Fh1Uma(ID3D12Device* device) {
-  static const bool uma = [device] {
-    D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
-    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture,
-                                                 sizeof(architecture))) &&
-           architecture.UMA;
-  }();
-  return uma;
-}
-}  // namespace
-
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
@@ -2320,25 +2660,33 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
-  ID3D12Device* device = GetD3D12Provider().GetDevice();
+  // FH1 (#1198): the frame cost CSV's draws, while it is written.
+  if (fh1_frame_cost::D3D12CountersOn()) {
+    ++fh1_frame_cost::Current().draws;
+  }
+
   const RegisterFile& regs = *register_file_;
 
-  // FH1 (#725): as Vulkan's vulkan_submission_draw_limit (#268), on integrated GPUs at most so many
-  // draws in one submission, so that no single ExecuteCommandLists runs past Windows' 2 s GPU
-  // timeout (an Intel UHD drew frames of up to 1.2 s and lost the device as a race started). Not
-  // inside an occlusion query, which the submission's end would cut short, nor while pipelines
-  // are still being created for it (they have to be ready when it is submitted).
-  if (submission_open_ && frame_open_ && !active_occlusion_query_.valid &&
-      CanEndSubmissionImmediately() &&
-      vulkan::fh1_submission_watch::ShouldSplit(
-          fh1_draws_in_submission,
-          vulkan::fh1_submission_watch::DrawLimit(REXCVAR_GET(d3d12_submission_draw_limit),
-                                                  Fh1Uma(device)))) {
-    if (EndSubmission(false) && (++fh1_submission_splits == 1 ||
-                                 fh1_submission_splits % 10000 == 0)) {
-      REXGPU_INFO("D3D12: ended a submission after {} draws on an integrated GPU ({} so far, "
-                  "d3d12_submission_draw_limit)",
-                  fh1_draws_in_submission, fh1_submission_splits);
+  // FH1 (#725, #1131): as Vulkan's vulkan_submission_draw_limit (#268), at most so many draws in
+  // one submission (fh1_submission_watch.h: 100 on integrated GPUs on Windows by default), so that
+  // no single ExecuteCommandLists runs past Windows' 2 s GPU timeout (an Intel UHD drew frames of
+  // up to 1.2 s and lost the device as a race started; a Vega APU hung at 1000). Held: the guest
+  // draws or the host draws the list holds (render target transfers and clears are host draws of
+  // their own), whichever is more. Put off inside an occlusion query, which the submission's end
+  // would cut short, and while pipelines are still being created (ending the submission waits for
+  // them) until it holds twice the limit.
+  if (submission_open_ && frame_open_) {
+    namespace watch = vulkan::fh1_submission_watch;
+    const uint32_t limit =
+        watch::ChooseLimit(REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu).draws;
+    const uint32_t held = std::max(fh1_draws_in_submission, deferred_command_list_.fh1_draws());
+    if (watch::ShouldSplit(held, limit)) {
+      const bool creating_pipelines = !CanEndSubmissionImmediately();
+      if (watch::Decide(held, limit, active_occlusion_query_.valid, creating_pipelines) ==
+              watch::Split::kNow &&
+          EndSubmission(false) && fh1_split_count.Split(Fh1D3D12NowMs(), creating_pipelines)) {
+        REXGPU_INFO("{}", watch::SplitLine("Direct3D 12", held, limit, fh1_split_count));
+      }
     }
   }
   ++fh1_draws_in_submission;
@@ -2429,6 +2777,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t normalized_color_mask =
       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
                    : 0;
+  // FH1 (#1085): fh1_gpu_profile: the draw's render pass zone from here on, its binding included;
+  // the ownership transfers Update makes are in their own zone inside it (kTransfer, named by
+  // their targets), so a pass change with transfers costs one timestamp more, not two.
+  if (deferred_command_list_.fh1_gpu_profiling()) {
+    deferred_command_list_.SetFh1GpuZone(
+        Fh1D3D12DrawGpuZone(regs, normalized_depth_control, normalized_color_mask,
+                            pixel_shader ? pixel_shader->ucode_data_hash() : 0));
+  }
   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                     normalized_color_mask, *vertex_shader)) {
     return false;
@@ -2884,30 +3240,39 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
     ID3D12Device* device = provider.GetDevice();
     D3D12_RESOURCE_DESC buffer_desc;
     ui::d3d12::util::FillBufferResourceDesc(buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
-    ID3D12Resource* buffer = nullptr;
-    if (FAILED(device->CreateCommittedResource(
+    // 1450 (FH1 #1093): with d3d12_readback_release=keep, a kept one of this size if there is one.
+    ID3D12Resource* buffer = TakeKeptReadbackBuffer(size);
+    if (!buffer &&
+        FAILED(device->CreateCommittedResource(
             &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
       return false;
     }
+    ui::d3d12::util::SetObjectNameF(buffer, "memexport readback 0x%016llX slot %u %uK",
+                                    static_cast<unsigned long long>(readback_key), unsigned(index),
+                                    unsigned(size >> 10));
+    NoteReadbackBufferObtained(buffer, size);
 
     D3D12_RANGE read_range = {0, size};
     void* mapped_data = nullptr;
+    // 1450 (FH1 #1093): on a failure the buffer goes back through ReleaseReadbackBuffer, a plain
+    // Release in normal mode (no copy into it yet), so keep never frees one it may have taken.
     if (FAILED(buffer->Map(0, &read_range, &mapped_data))) {
-      buffer->Release();
+      ReleaseReadbackBuffer(buffer, size, 0);
       return false;
     }
 
     if (readback.buffers[index]) {
       if (!AwaitAllQueueOperationsCompletion()) {
         buffer->Unmap(0, nullptr);
-        buffer->Release();
+        ReleaseReadbackBuffer(buffer, size, 0);
         return false;
       }
       if (readback.mapped_data[index]) {
         readback.buffers[index]->Unmap(0, nullptr);
       }
-      readback.buffers[index]->Release();
+      // 1450 (FH1 #1093): every use was awaited just above, so released now in normal mode.
+      ReleaseReadbackBuffer(readback.buffers[index], readback.sizes[index], 0);
     }
 
     readback.buffers[index] = buffer;
@@ -2967,6 +3332,8 @@ bool D3D12CommandProcessor::IssueCopy() {
   if (!BeginSubmission(true)) {
     return false;
   }
+  // FH1 (#1085): fh1_gpu_profile: the resolve (its dump, direct copy and clears named inside).
+  Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kResolve);
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
@@ -2986,6 +3353,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   if (!written_length) {
     return true;
   }
+  // FH1 (#1085): fh1_gpu_profile: the copy back to the CPU, as on Vulkan.
+  Fh1GpuZoneScope gpu_zone(deferred_command_list_, Fh1GpuProfile::kReadback);
 
   if (!memory_->TranslatePhysical(written_address)) {
     return true;
@@ -3004,22 +3373,31 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     ID3D12Device* device = provider.GetDevice();
     D3D12_RESOURCE_DESC buffer_desc;
     ui::d3d12::util::FillBufferResourceDesc(buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
-    ID3D12Resource* buffer = nullptr;
-    if (FAILED(device->CreateCommittedResource(
+    // 1450 (FH1 #1093): with d3d12_readback_release=keep, a kept one of this size if there is one.
+    ID3D12Resource* buffer = TakeKeptReadbackBuffer(size);
+    if (!buffer &&
+        FAILED(device->CreateCommittedResource(
             &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
       REXGPU_ERROR("Failed to create a {} MB readback buffer", size >> 20);
       return true;
     }
+    ui::d3d12::util::SetObjectNameF(buffer, "resolve readback 0x%016llX slot %u %uK",
+                                    static_cast<unsigned long long>(resolve_key),
+                                    unsigned(write_index), unsigned(size >> 10));
+    NoteReadbackBufferObtained(buffer, size);
     if (rb.buffers[write_index]) {
       if (rb.mapped_data[write_index]) {
         rb.buffers[write_index]->Unmap(0, nullptr);
         rb.mapped_data[write_index] = nullptr;
       }
-      rb.buffers[write_index]->Release();
+      // 1390 (FH1 #1093): only after a key collision; an earlier copy may still be in flight.
+      ReleaseReadbackBuffer(rb.buffers[write_index], rb.sizes[write_index],
+                            rb.submission_written[write_index]);
     }
     rb.buffers[write_index] = buffer;
     rb.sizes[write_index] = size;
+    rb.submission_written[write_index] = 0;
     D3D12_RANGE read_range = {0, size};
     if (FAILED(buffer->Map(0, &read_range, &rb.mapped_data[write_index]))) {
       REXGPU_ERROR("Failed to persistently map resolve readback buffer");
@@ -3076,6 +3454,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
                      downscale_buffer_size >> 20);
         return true;
       }
+      ui::d3d12::util::SetObjectNameF(buffer, "resolve downscale %uK",
+                                      unsigned(downscale_buffer_size >> 10));
       if (resolve_downscale_buffer_) {
         resources_for_deletion_.emplace_back(GetCurrentSubmission(),
                                              resolve_downscale_buffer_.Detach());
@@ -3192,6 +3572,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     deferred_command_list_.D3DCopyBufferRegion(rb.buffers[write_index], 0, shared_memory_buffer,
                                                written_address, written_length);
   }
+  // 1390 (FH1 #1093): the submission with the copy, for EvictOldReadbackBuffers.
+  rb.submission_written[write_index] = submission_current_;
 
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode != ReadbackResolveMode::kFull &&
@@ -3265,12 +3647,22 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     if (SUCCEEDED(
             submission_fence_->SetEventOnCompletion(await_submission, fence_completion_event_))) {
       PROFILE_CMD_BUFFER_STALL();
-      WaitForSingleObject(fence_completion_event_, INFINITE);
+      {
+        // FH1 (#1198): the frame cost CSV's GPU waits, while it is written.
+        fh1_frame_cost::GatedTimer cost_timer(fh1_frame_cost::D3D12CountersOn(),
+                                              fh1_frame_cost::Current().gpu_wait_ms);
+        WaitForSingleObject(fence_completion_event_, INFINITE);
+      }
       submission_completed_ = submission_fence_->GetCompletedValue();
     }
   }
   if (submission_completed_ < await_submission) {
     REXGPU_ERROR("Failed to await a submission completion Direct3D 12 fence");
+  }
+  // 1450 (FH1 #1093), d3d12_readback_address_log: the last value a live device gave.
+  if (readback_address_log_) {
+    readback_last_live_completed_ = fh1_readback_lifetime::LiveCompletedSubmission(
+        submission_completed_, submission_current_, readback_last_live_completed_);
   }
   if (submission_completed_ <= submission_completed_before) {
     // Not updated - no need to reclaim or download things.
@@ -3312,6 +3704,29 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     resources_for_deletion_.front().second->Release();
     resources_for_deletion_.pop_front();
   }
+  // 1450 (FH1 #1093): d3d12_readback_release=late (always empty otherwise). After a device
+  // removal the fence reads UINT64_MAX, past every submission made: then nothing is destroyed, so
+  // the device-lost report still sees the waiting buffers and no free lands after the fault.
+  while (!readback_buffers_late_.empty() && submission_completed_ < submission_current_ &&
+         readback_buffers_late_.front().destroy_after_submission <= submission_completed_) {
+    const LateReadbackBuffer& late = readback_buffers_late_.front();
+    if (readback_address_log_) {
+      ReadbackAddressRing().Push({late.buffer->GetGPUVirtualAddress(), submission_current_, 0,
+                                  late.size,
+                                  fh1_readback_lifetime::AddressEventKind::kLateDestroyed});
+    }
+    late.buffer->Release();
+    readback_buffers_late_bytes_ -= late.size;
+    readback_buffers_late_.pop_front();
+    if (fh1_readback_lifetime::IsLogStep(++readback_buffers_late_destroyed_)) {
+      REXGPU_INFO(
+          "Readback buffers destroyed late: {} so far; {} waiting ({} MB, at most {} MB); {} MB in "
+          "use",
+          readback_buffers_late_destroyed_, readback_buffers_late_.size(),
+          readback_buffers_late_bytes_ >> 20, readback_buffers_late_bytes_most_ >> 20,
+          ReadbackBytesInUse() >> 20);
+    }
+  }
 
   shared_memory_->CompletedSubmissionUpdated();
 
@@ -3320,6 +3735,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
   primitive_processor_->CompletedSubmissionUpdated();
 
   texture_cache_->CompletedSubmissionUpdated(submission_completed_);
+
+  // FH1 (#1085): the timestamps of the submissions whose fence has passed (no wait).
+  if (deferred_command_list_.fh1_gpu_profiling()) {
+    fh1_d3d12_gpu_profile.Completed(submission_completed_);
+  }
 }
 
 void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason) {
@@ -3343,6 +3763,15 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
   }
   REXGPU_ERROR("D3D12 device removed: HRESULT 0x{:08X} - {}", static_cast<unsigned>(reason),
                reason_str);
+  // FH1 (#1093): before the DRED query, which can fail with names on (through the debug layer).
+  ui::d3d12::util::LogObjectNameStats("at the device loss");
+  // 1390 (FH1 #1093): whether the readback maps ever passed their cap, which evicts in-flight keys.
+  REXGPU_ERROR(
+      "Readback maps: resolve {} keys now, at most {}; memory export {} now, at most {} (cap {}); "
+      "{} buffer(s) evicted with a copy in flight, released when it was done{}",
+      readback_buffers_.size(), readback_buffers_high_water_, memexport_readback_buffers_.size(),
+      memexport_readback_buffers_high_water_, kMaxReadbackBuffers,
+      readback_buffers_evicted_in_flight_, ReadbackReleaseReport());
 
   Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
   if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
@@ -3400,13 +3829,27 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
       REXGPU_ERROR(
           "DRED: command list '{}' on queue '{}': {} of {} operations finished; the GPU was on "
           "{} [{}]{}; the {} before it: {}",
-          node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "unnamed",
-          node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "unnamed", done,
-          node->BreadcrumbCount, op_name(stuck), done,
-          is_draw(stuck) ? fmt::format(" (draw {} of the list's {})", draws_before + 1, draws_total)
-                         : fmt::format(" (after {} of the list's {} draws)", draws_before,
-                                       draws_total),
+          ui::d3d12::object_names::NodeName(node->pCommandListDebugNameA,
+                                            node->pCommandListDebugNameW),
+          ui::d3d12::object_names::NodeName(node->pCommandQueueDebugNameA,
+                                            node->pCommandQueueDebugNameW),
+          done, node->BreadcrumbCount, op_name(stuck), done,
+          is_draw(stuck)
+              ? fmt::format(" (draw {} of the list's {})", draws_before + 1, draws_total)
+              : fmt::format(" (after {} of the list's {} draws)", draws_before, draws_total),
           done - (done > 4 ? done - 4 : 0), before.empty() ? std::string("none") : before);
+      // 1450 (FH1 #1093), d3d12_readback_address_log: the operations after it too, which the GPU
+      // may have been running at the same time (a readback copy writes at its buffer's start).
+      if (readback_address_log_) {
+        std::string after;
+        const uint32_t after_end = std::min(node->BreadcrumbCount, done + 1 + 8);
+        for (uint32_t i = done + 1; i < after_end; ++i) {
+          after += fmt::format("{}{} [{}]", after.empty() ? "" : ", ",
+                               op_name(node->pCommandHistory[i]), i);
+        }
+        REXGPU_ERROR("DRED: the {} after it: {}", after_end - (done + 1),
+                     after.empty() ? std::string("none") : after);
+      }
     }
     REXGPU_ERROR("DRED: {} command list(s) tracked: {} finished, {} not started", lists, finished,
                  not_started);
@@ -3414,21 +3857,37 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
     REXGPU_ERROR("DRED: no breadcrumbs (DRED off: gpu_device_lost_breadcrumbs, or Windows before 1903)");
   }
 
+  // FH1 (#1093): what the runtime made of the removal (hung, fault, page fault), on Windows
+  // versions with ID3D12DeviceRemovedExtendedData2.
+  Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData2> dred2;
+  if (SUCCEEDED(dred.As(&dred2))) {
+    const uint32_t state = uint32_t(dred2->GetDeviceState());
+    REXGPU_ERROR("DRED: device state {} ({})", ui::d3d12::object_names::DeviceStateName(state),
+                 state);
+  }
+
+  // FH1 (#1093): the objects at the fault address and the ones freed there lately, by name
+  // (rex/ui/d3d12/fh1_object_names.h): one line per distinct name, at most 12 a list, then the
+  // count of the rest.
   D3D12_DRED_PAGE_FAULT_OUTPUT page_fault = {};
   if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault))) {
     if (page_fault.PageFaultVA != 0) {
-      auto names = [](const D3D12_DRED_ALLOCATION_NODE* node) {
-        std::string out;
-        for (int i = 0; node && i < 6; node = node->pNext, ++i) {
-          out += fmt::format("{}{} (type {})", out.empty() ? "" : ", ",
-                             node->ObjectNameA ? node->ObjectNameA : "unnamed",
-                             int(node->AllocationType));
-        }
-        return out.empty() ? std::string("none") : out;
-      };
+      const std::vector<std::string> existing = ui::d3d12::object_names::DescribeAllocations(
+          page_fault.pHeadExistingAllocationNode, "DRED page fault: ", "allocated");
+      const std::vector<std::string> freed = ui::d3d12::object_names::DescribeAllocations(
+          page_fault.pHeadRecentFreedAllocationNode, "DRED page fault: ", "freed");
       REXGPU_ERROR("DRED page fault at VA 0x{:016X}; allocations there: {}; freed there lately: {}",
-                   page_fault.PageFaultVA, names(page_fault.pHeadExistingAllocationNode),
-                   names(page_fault.pHeadRecentFreedAllocationNode));
+                   page_fault.PageFaultVA, existing.front(), freed.front());
+      for (size_t i = 1; i < existing.size(); ++i) {
+        REXGPU_ERROR("{}", existing[i]);
+      }
+      for (size_t i = 1; i < freed.size(); ++i) {
+        REXGPU_ERROR("{}", freed[i]);
+      }
+      // 1450 (FH1 #1093): what of ours was at or next to that address, and when.
+      if (readback_address_log_) {
+        LogReadbackAddressesNear(page_fault.PageFaultVA);
+      }
     } else {
       REXGPU_ERROR("DRED: no page fault");
     }
@@ -3505,6 +3964,11 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     // end of the submission (when async pipeline creation requests are
     // fulfilled).
     deferred_command_list_.Reset();
+    // FH1 (#1085): fh1_gpu_profile: the submission's first timestamp, its first command.
+    if (deferred_command_list_.fh1_gpu_profiling()) {
+      fh1_d3d12_gpu_profile.BeginSubmission(deferred_command_list_, submission_current_,
+                                            frame_current_);
+    }
 
     // Reset cached state of the command list.
     ff_viewport_update_needed_ = true;
@@ -3587,6 +4051,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       // permitted because resources would be left in an undefined state.
       return false;
     }
+    NameGuestCommandAllocator(command_allocator);
     command_allocator_writable_first_ = new CommandAllocator;
     command_allocator_writable_first_->command_allocator = command_allocator;
     command_allocator_writable_first_->last_usage_submission = 0;
@@ -3617,6 +4082,12 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     // destroyed between frames.
     SubmitBarriers();
 
+    // FH1 (#1085): fh1_gpu_profile: the submission's last timestamp and the resolve of its
+    // queries, the last commands of the list.
+    if (deferred_command_list_.fh1_gpu_profiling()) {
+      fh1_d3d12_gpu_profile.EndSubmission(deferred_command_list_);
+    }
+
     ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
 
     // Submit the deferred command list.
@@ -3628,6 +4099,11 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         command_allocator_writable_first_->command_allocator;
     command_allocator->Reset();
     command_list_->Reset(command_allocator, nullptr);
+    // FH1 (#1131): a submission that held more than the draw limit (put off, see IssueDraw).
+    fh1_split_count.Ended(std::max(fh1_draws_in_submission, deferred_command_list_.fh1_draws()),
+                          vulkan::fh1_submission_watch::ChooseLimit(
+                              REXCVAR_GET(d3d12_submission_draw_limit), fh1_submission_gpu)
+                              .draws);
     deferred_command_list_.Execute(command_list_, command_list_1_);
     command_list_->Close();
     ID3D12CommandList* execute_command_lists[] = {command_list_};
@@ -3661,6 +4137,8 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     frame_open_ = false;
     // Submission already closed now, so minus 1.
     closed_frame_submissions_[(frame_current_++) % kQueueFrames] = submission_current_ - 1;
+    // FH1 (#1198): the frame cost CSV's row (only a test of the switch when it is off).
+    Fh1D3D12EndFrameCost();
 
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
@@ -4053,6 +4531,38 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
   system_constants_.alpha_test_reference = rb_alpha_ref;
   uint32_t alpha_to_mask =
       rb_colorcontrol.alpha_to_mask_enable ? (rb_colorcontrol.value >> 24) | (1 << 8) : 0;
+  // 1570 (test only): FORZA_TEST_A2M logs the draws with alpha to mask and may change the value.
+  if (fh1_test_a2m::Watch* const a2m = fh1_test_a2m::active) [[unlikely]] {
+    if (alpha_to_mask) {
+      fh1_test_a2m::DrawFacts a2m_facts;
+      const Shader* const a2m_ps = active_pixel_shader();
+      a2m_facts.pixel_shader = a2m_ps ? a2m_ps->ucode_data_hash() : 0;
+      a2m_facts.vertex_shader =
+          active_vertex_shader() ? active_vertex_shader()->ucode_data_hash() : 0;
+      a2m_facts.writes_color0 =
+          a2m_ps && a2m_ps->is_ucode_analyzed() ? int(a2m_ps->writes_color_target(0)) : -1;
+      a2m_facts.colorcontrol = rb_colorcontrol.value;
+      a2m_facts.color_mask = regs[XE_GPU_REG_RB_COLOR_MASK];
+      a2m_facts.depthcontrol = regs[XE_GPU_REG_RB_DEPTHCONTROL];
+      // The draw's own choice of the host pixel shader, made again with the same calls (IssueDraw):
+      // only with rasterization, in the colour+depth EDRAM mode, when the shader is needed.
+      const xenos::EdramMode a2m_edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+      a2m_facts.edram_mode = uint32_t(a2m_edram_mode);
+      a2m_facts.host_pixel_shader =
+          int(a2m_ps && draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal) &&
+              a2m_edram_mode == xenos::EdramMode::kColorDepth && a2m_ps->is_ucode_analyzed() &&
+              draw_util::IsPixelShaderNeededWithRasterization(*a2m_ps, regs));
+      a2m_facts.blendcontrol0 = regs[XE_GPU_REG_RB_BLENDCONTROL0];
+      a2m_facts.alpha_ref = regs[XE_GPU_REG_RB_ALPHA_REF];
+      a2m_facts.surface_info = rb_surface_info.value;
+      a2m_facts.color_info = regs[XE_GPU_REG_RB_COLOR_INFO];
+      std::string a2m_line;
+      alpha_to_mask = a2m->Draw(a2m_facts, alpha_to_mask, frame_current_, &a2m_line);
+      if (!a2m_line.empty()) {
+        REXGPU_WARN("{}", a2m_line);
+      }
+    }
+  }
   dirty |= system_constants_.alpha_to_mask != alpha_to_mask;
   system_constants_.alpha_to_mask = alpha_to_mask;
 
@@ -4517,6 +5027,9 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                   "after an overflow of the previous one");
               return false;
             }
+            ui::d3d12::util::SetObjectNameF(
+                sampler_heap_new, "bindless sampler heap %u",
+                unsigned(sampler_bindless_heaps_overflowed_.size() + 1));
           }
           // Only change the heap if a new heap was created successfully, not to
           // leave the values in an undefined state in case CreateDescriptorHeap
@@ -4951,6 +5464,15 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
   if (buffer_map.empty()) {
     return;
   }
+  // 1390 (FH1 #1093): keys only come between two frame openings, so this sees each map's most.
+  const bool resolve_map = &buffer_map == &readback_buffers_;
+  if (fh1_readback_lifetime::RaiseHighWater(
+          resolve_map ? readback_buffers_high_water_ : memexport_readback_buffers_high_water_,
+          buffer_map.size(), kMaxReadbackBuffers)) {
+    REXGPU_WARN("D3D12: the {} readback map holds {} keys, over its {}: the extra ones are evicted "
+                "whatever their age",
+                resolve_map ? "resolve" : "memory export", buffer_map.size(), kMaxReadbackBuffers);
+  }
   const uint64_t eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
                                             ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
                                             : 0;
@@ -4967,7 +5489,12 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
         if (readback.mapped_data[i]) {
           readback.buffers[i]->Unmap(0, nullptr);
         }
-        readback.buffers[i]->Release();
+        // 1390 (FH1 #1093): past kMaxReadbackBuffers keys a buffer goes whatever its age, and
+        // its copy may still be in flight: released when that submission is done.
+        if (ReleaseReadbackBuffer(readback.buffers[i], readback.sizes[i],
+                                  readback.submission_written[i])) {
+          ++readback_buffers_evicted_in_flight_;
+        }
       }
       readback.buffers[i] = nullptr;
       readback.mapped_data[i] = nullptr;
@@ -4989,20 +5516,237 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
     ID3D12Device* device = provider.GetDevice();
     D3D12_RESOURCE_DESC buffer_desc;
     ui::d3d12::util::FillBufferResourceDesc(buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
-    ID3D12Resource* buffer;
-    if (FAILED(device->CreateCommittedResource(
+    // 1450 (FH1 #1093): with d3d12_readback_release=keep, a kept one of this size if there is one.
+    ID3D12Resource* buffer = TakeKeptReadbackBuffer(size);
+    if (!buffer &&
+        FAILED(device->CreateCommittedResource(
             &ui::d3d12::util::kHeapPropertiesReadback, provider.GetHeapFlagCreateNotZeroed(),
             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)))) {
       REXGPU_ERROR("Failed to create a {} MB readback buffer", size >> 20);
       return nullptr;
     }
+    ui::d3d12::util::SetObjectNameF(buffer, "readback %uK", unsigned(size >> 10));
+    NoteReadbackBufferObtained(buffer, size);
     if (readback_buffer_ != nullptr) {
-      readback_buffer_->Release();
+      // 1450: every use of it was awaited (the full path waits for its copies), so released now
+      // in normal mode.
+      ReleaseReadbackBuffer(readback_buffer_, readback_buffer_size_, 0);
     }
     readback_buffer_ = buffer;
     readback_buffer_size_ = size;
   }
   return readback_buffer_;
+}
+
+bool D3D12CommandProcessor::ReleaseReadbackBuffer(ID3D12Resource* buffer, uint32_t size,
+                                                  uint64_t last_written_submission) {
+  const uint64_t release_after =
+      fh1_readback_lifetime::ReleaseAfterSubmission(last_written_submission, submission_completed_);
+  if (readback_address_log_) {
+    using fh1_readback_lifetime::AddressEventKind;
+    const AddressEventKind kind =
+        readback_release_mode_ == ReadbackReleaseMode::kKeep   ? AddressEventKind::kKept
+        : readback_release_mode_ == ReadbackReleaseMode::kLate ? AddressEventKind::kLateQueued
+        : release_after                                        ? AddressEventKind::kReleaseDeferred
+                                                               : AddressEventKind::kReleased;
+    // Only the two deferred frees wait for a submission.
+    const uint64_t until = kind == AddressEventKind::kLateQueued
+                               ? fh1_readback_lifetime::LateDestroySubmission(
+                                     submission_current_, readback_release_delay_)
+                           : kind == AddressEventKind::kReleaseDeferred ? release_after
+                                                                        : 0;
+    ReadbackAddressRing().Push(
+        {buffer->GetGPUVirtualAddress(), submission_current_, until, size, kind});
+  }
+  switch (readback_release_mode_) {
+    case ReadbackReleaseMode::kKeep:
+      // Never destroyed while the device lives (ShutdownContext does it). Renamed, so that the
+      // device-removed data tells it from a live slot of the same key.
+      ui::d3d12::util::SetObjectNameF(buffer, "kept readback %uK", unsigned(size >> 10));
+      readback_buffers_kept_.push_back({buffer, size, last_written_submission});
+      readback_buffers_kept_bytes_ += size;
+      readback_buffers_kept_bytes_most_ =
+          std::max(readback_buffers_kept_bytes_most_, readback_buffers_kept_bytes_);
+      if (fh1_readback_lifetime::IsLogStep(++readback_buffers_kept_total_)) {
+        REXGPU_INFO(
+            "Readback buffers kept: {} in all; {} kept now ({} MB, at most {} MB), {} reused; "
+            "{} MB in use; {} MB kept and in use together, the most so far",
+            readback_buffers_kept_total_, readback_buffers_kept_.size(),
+            readback_buffers_kept_bytes_ >> 20, readback_buffers_kept_bytes_most_ >> 20,
+            readback_buffers_kept_reused_, ReadbackBytesInUse() >> 20,
+            readback_buffers_created_bytes_ >> 20);
+      }
+      break;
+    case ReadbackReleaseMode::kLate:
+      ui::d3d12::util::SetObjectNameF(buffer, "late readback %uK", unsigned(size >> 10));
+      readback_buffers_late_.push_back({fh1_readback_lifetime::LateDestroySubmission(
+                                            submission_current_, readback_release_delay_),
+                                        buffer, size});
+      readback_buffers_late_bytes_ += size;
+      readback_buffers_late_bytes_most_ =
+          std::max(readback_buffers_late_bytes_most_, readback_buffers_late_bytes_);
+      break;
+    default:
+      // 1390: the normal release.
+      if (release_after) {
+        resources_for_deletion_.emplace_back(release_after, buffer);
+      } else {
+        buffer->Release();
+      }
+      break;
+  }
+  return release_after != 0;
+}
+
+ID3D12Resource* D3D12CommandProcessor::TakeKeptReadbackBuffer(uint32_t size) {
+  if (readback_release_mode_ != ReadbackReleaseMode::kKeep) {
+    return nullptr;
+  }
+  // The newest kept first; only one whose copies are done, so no two copies into it overlap.
+  for (size_t i = readback_buffers_kept_.size(); i-- > 0;) {
+    const KeptReadbackBuffer kept = readback_buffers_kept_[i];
+    if (kept.size != size || kept.last_written_submission > submission_completed_) {
+      continue;
+    }
+    readback_buffers_kept_[i] = readback_buffers_kept_.back();
+    readback_buffers_kept_.pop_back();
+    readback_buffers_kept_bytes_ -= kept.size;
+    ++readback_buffers_kept_reused_;
+    readback_buffer_last_taken_ = kept.buffer;
+    return kept.buffer;
+  }
+  return nullptr;
+}
+
+std::string D3D12CommandProcessor::ReadbackReleaseReport() const {
+  switch (readback_release_mode_) {
+    case ReadbackReleaseMode::kKeep:
+      return fmt::format(
+          "; release mode keep: {} kept now ({} MB, at most {} MB), {} kept in all, {} reused; "
+          "{} MB in use; {} MB kept and in use together, the most so far",
+          readback_buffers_kept_.size(), readback_buffers_kept_bytes_ >> 20,
+          readback_buffers_kept_bytes_most_ >> 20, readback_buffers_kept_total_,
+          readback_buffers_kept_reused_, ReadbackBytesInUse() >> 20,
+          readback_buffers_created_bytes_ >> 20);
+    case ReadbackReleaseMode::kLate:
+      return fmt::format(
+          "; release mode late ({} submissions): {} waiting ({} MB, at most {} MB), {} destroyed; "
+          "{} MB in use",
+          readback_release_delay_, readback_buffers_late_.size(),
+          readback_buffers_late_bytes_ >> 20, readback_buffers_late_bytes_most_ >> 20,
+          readback_buffers_late_destroyed_, ReadbackBytesInUse() >> 20);
+    default:
+      return std::string();
+  }
+}
+
+void D3D12CommandProcessor::NoteReadbackBufferObtained(ID3D12Resource* buffer, uint32_t size) {
+  if (readback_release_mode_ == ReadbackReleaseMode::kNormal && !readback_address_log_) {
+    return;
+  }
+  const bool reused = buffer == readback_buffer_last_taken_;
+  readback_buffer_last_taken_ = nullptr;
+  if (!reused) {
+    // With keep nothing made is destroyed before shutdown, so this is all kept and in use.
+    readback_buffers_created_bytes_ += size;
+  }
+  if (readback_address_log_) {
+    ReadbackAddressRing().Push({buffer->GetGPUVirtualAddress(), submission_current_, 0, size,
+                                reused ? fh1_readback_lifetime::AddressEventKind::kReused
+                                       : fh1_readback_lifetime::AddressEventKind::kCreated});
+  }
+}
+
+void D3D12CommandProcessor::LogReadbackAddressesNear(uint64_t fault_address) const {
+  // Where the fault is relative to a range, in words.
+  auto where = [fault_address](uint64_t start, uint64_t size) {
+    if (fault_address < start) {
+      return fmt::format("the fault is {} bytes before its start", start - fault_address);
+    }
+    if (fault_address - start < size) {
+      return fmt::format("the fault is inside it at offset 0x{:X}", fault_address - start);
+    }
+    return fmt::format("the fault is {} bytes past its end", fault_address - (start + size));
+  };
+  // Readback events whose range is within 4 MB of the fault, newest first, at most 24.
+  constexpr uint64_t kNear = 4 * 1024 * 1024;
+  constexpr size_t kMaxEvents = 24;
+  const auto& ring = ReadbackAddressRing();
+  size_t near_count = 0;
+  for (size_t i = 0; i < ring.size(); ++i) {
+    if (fh1_readback_lifetime::RangeDistance(ring.Newest(i).address, ring.Newest(i).size,
+                                             fault_address) <= kNear) {
+      ++near_count;
+    }
+  }
+  // The fence may read UINT64_MAX by now: date the frees against the last value a live device gave.
+  const uint64_t last_done = readback_last_live_completed_;
+  REXGPU_ERROR(
+      "Readback address log: {} events in all, the last {} kept (the oldest from submission {}), "
+      "{} within 4 MB of the fault; the open submission is {}, the last one the device reported "
+      "done is {}",
+      ring.pushed(), ring.size(), ring.size() ? ring.Oldest().submission : uint64_t(0), near_count,
+      submission_current_, last_done);
+  for (size_t i = 0, shown = 0; i < ring.size() && shown < kMaxEvents; ++i) {
+    const fh1_readback_lifetime::AddressEvent& event = ring.Newest(i);
+    if (fh1_readback_lifetime::RangeDistance(event.address, event.size, fault_address) > kNear) {
+      continue;
+    }
+    ++shown;
+    // A deferred free: whether its submission was done by the last fence read of the live device
+    // (then it was freed at that read or later, the queue frees in order) or not (still
+    // allocated then).
+    std::string until;
+    if (fh1_readback_lifetime::HasUntil(event.kind)) {
+      until = fmt::format(", destroyed once submission {} is done ({} by submission {})",
+                          event.until, event.until <= last_done ? "done" : "not done", last_done);
+    }
+    REXGPU_ERROR(
+        "Readback address log: 0x{:016X} {}K {} at submission {} ({} before the open one){}; {}",
+        event.address, event.size >> 10, fh1_readback_lifetime::AddressEventName(event.kind),
+        event.submission, submission_current_ - event.submission, until,
+        where(event.address, event.size));
+  }
+  // The constants upload pages (root constant buffer views, no size limit): the nearest 6.
+  if (constant_buffer_pool_) {
+    const std::vector<D3D12_GPU_VIRTUAL_ADDRESS> pages =
+        constant_buffer_pool_->GetPageGpuAddresses();
+    const uint64_t page_size = constant_buffer_pool_->page_size();
+    std::vector<size_t> order(pages.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      return fh1_readback_lifetime::RangeDistance(pages[a], page_size, fault_address) <
+             fh1_readback_lifetime::RangeDistance(pages[b], page_size, fault_address);
+    });
+    // The first page listed is the one being filled only while the pool has one (after a page
+    // fills up and a new one cannot be made, it has none).
+    const bool has_current_page = constant_buffer_pool_->has_current_page();
+    REXGPU_ERROR("Constants upload pages: {} of {}K; {}", pages.size(), page_size >> 10,
+                 has_current_page ? fmt::format("the one being filled has {} bytes used",
+                                                constant_buffer_pool_->current_page_used())
+                                  : std::string("none being filled"));
+    for (size_t i = 0; i < std::min(order.size(), size_t(6)); ++i) {
+      REXGPU_ERROR("Constants upload page{}: 0x{:016X} to 0x{:016X}; {}",
+                   has_current_page && order[i] == 0 ? " (being filled)" : "", pages[order[i]],
+                   pages[order[i]] + page_size, where(pages[order[i]], page_size));
+    }
+  }
+}
+
+uint64_t D3D12CommandProcessor::ReadbackBytesInUse() const {
+  uint64_t bytes = readback_buffer_ ? readback_buffer_size_ : 0;
+  for (const auto* buffer_map : {&readback_buffers_, &memexport_readback_buffers_}) {
+    for (const auto& readback_pair : *buffer_map) {
+      for (uint32_t i = 0; i < 2; ++i) {
+        if (readback_pair.second.buffers[i]) {
+          bytes += readback_pair.second.sizes[i];
+        }
+      }
+    }
+  }
+  return bytes;
 }
 
 bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
@@ -5027,6 +5771,7 @@ bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
         "D3D12CommandProcessor: Failed to create occlusion query heap, using fake sample counts");
     return false;
   }
+  ui::d3d12::util::SetObjectName(occlusion_query_heap_.Get(), "occlusion query heap");
 
   D3D12_RESOURCE_DESC buffer_desc;
   ui::d3d12::util::FillBufferResourceDesc(buffer_desc, sizeof(uint64_t) * kMaxOcclusionQueries,
@@ -5041,6 +5786,7 @@ bool D3D12CommandProcessor::InitializeOcclusionQueryResources() {
     occlusion_query_heap_.Reset();
     return false;
   }
+  ui::d3d12::util::SetObjectName(occlusion_query_readback_.Get(), "occlusion query readback");
 
   D3D12_RANGE read_range = {0, sizeof(uint64_t) * kMaxOcclusionQueries};
   void* mapping = nullptr;
@@ -5209,6 +5955,24 @@ void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,
     desc.Buffer.NumElements = 256;
   }
   device->CreateShaderResourceView(gamma_ramp_buffer_.Get(), &desc, handle);
+}
+
+// FH1 (#1085): the pass ledger's tags for fh1_gpu_profile (fh1_pass_ledger.cpp), as on Vulkan:
+// the next command recorded writes a timestamp, and the intervals are summed by segment and class.
+void D3D12CommandProcessor::Fh1PassLedgerTag(uint32_t tag) {
+  if (!deferred_command_list_.fh1_gpu_profiling()) {
+    return;
+  }
+  fh1_d3d12_gpu_profile.SetTag(tag);
+  deferred_command_list_.Fh1ForceGpuZoneMark();
+}
+
+void D3D12CommandProcessor::Fh1PassLedgerStarted() {
+  if (!deferred_command_list_.fh1_gpu_profiling()) {
+    return;
+  }
+  fh1_d3d12_gpu_profile.SetTagNames([this](uint32_t tag) { return Fh1PassLedgerTagKey(tag); },
+                                    [](uint64_t key) { return Fh1PassLedgerKeyName(key); });
 }
 
 }  // namespace rex::graphics::d3d12

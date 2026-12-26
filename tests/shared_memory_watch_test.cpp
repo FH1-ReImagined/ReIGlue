@@ -310,6 +310,7 @@ void FaultCounters() {
   GuestStore(address + 0x100, 5);
   frame = take();
   CHECK(frame.cpu_write_faults == 1);
+  CHECK(frame.cpu_write_fault_ms > 0);  // timed in nanoseconds: summed microseconds read 0 (1400)
   CHECK(frame.cpu_invalidations == 0);
 
   CHECK(gpu.Uploads(physical, kBlock));  // the fault unwatched more than its page

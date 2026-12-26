@@ -22,6 +22,7 @@
 #include <fmt/format.h>
 
 #include <rex/cvar.h>
+#include <rex/graphics/fh1_host_packet.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
@@ -35,6 +36,7 @@
 #include <rex/memory.h>
 
 #include "../fh1_command_cursor.h"
+#include "fh1_scene_surface.h"
 
 REXCVAR_DEFINE_BOOL(vulkan_pipeline_lookahead, true, "GPU/Vulkan",
                     "When a draw needs a pipeline that is not built yet, look through the draws "
@@ -63,6 +65,7 @@ REXCVAR_DEFINE_UINT32(vulkan_pipeline_lookahead_ms, 8, "GPU/Vulkan",
 // primitive_processor.cpp.
 REXCVAR_DECLARE(bool, tessellated_strips_and_fans_as_lists);
 REXCVAR_DECLARE(bool, skip_adaptive_triangle_tessellation);
+REXCVAR_DECLARE(bool, vulkan_clear_view_on_owner);
 
 namespace rex::graphics::vulkan {
 
@@ -248,6 +251,23 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
   if (record_split()) {
     return;
   }
+  // FH1 (1510): the walked draws are not the clear view being recorded (if it is one): its 1x
+  // answer is put back after the walk.
+  struct ClearViewHold {
+    VulkanRenderTargetCache* cache;
+    bool requested, on_owner;
+    ~ClearViewHold() {
+      if (cache && requested) {
+        cache->Fh1RequestClearViewOnOwner(true);
+        cache->Fh1SetClearViewOnOwner(on_owner);
+      }
+    }
+  } clear_view_hold{render_target_cache_.get(),
+                    render_target_cache_ && render_target_cache_->Fh1ClearViewRequested(),
+                    render_target_cache_ && render_target_cache_->Fh1ClearViewOnOwner()};
+  if (clear_view_hold.requested) {
+    render_target_cache_->Fh1RequestClearViewOnOwner(false);
+  }
   const auto walk_start = std::chrono::steady_clock::now();
   auto& cursor = fh1_command_cursor::cursor;
   const memory::RingBuffer* ring = cursor.ring;
@@ -340,12 +360,27 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
       // targets Update accumulates are kept across frames: the Vulkan backend does not call
       // RenderTargetCache::BeginFrame.)
       dirty = true;
+      // FH1 (0690, test only): the scene surface's scope ends with the frame.
+      if (Fh1SceneSurface* scene = cp.render_target_cache_->fh1_scene_surface()) {
+        scene->WalkSwap();
+      }
       if (cp.fh1_other_render_targets_) {
         if (cp.fh1_native_hud_active_) {
           return End::kPartition;
         }
         scene_composited = false;
         scene_base = UINT32_MAX;
+      }
+      return End::kQueueEnd;
+    }
+    // FH1 (0691): the scene marks move the scene surface's walked scope.
+    End HostPacket(const uint32_t* words, uint32_t count) {
+      if (count >= 2 &&
+          (words[1] == fh1_host::kOpScenePassBegin || words[1] == fh1_host::kOpScenePassEnd)) {
+        if (Fh1SceneSurface* scene = cp.render_target_cache_->fh1_scene_surface()) {
+          scene->WalkMark(words, count);
+          dirty = true;
+        }
       }
       return End::kQueueEnd;
     }
@@ -381,6 +416,11 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
     // the draw changes state (primitive processing, render target bindings).
     End PredictDraw() {
       const RegisterFile& r = regs;
+      // FH1 (0690, test only): whether the scene surface would take this draw (its scope as the
+      // walked draws and resolves move it).
+      if (Fh1SceneSurface* scene = cp.render_target_cache_->fh1_scene_surface()) {
+        scene->WalkDraw(r);
+      }
       if (r.Get<reg::PA_SC_VIZ_QUERY>().viz_query_ena &&
           r.Get<reg::PA_SC_VIZ_QUERY>().kill_pix_post_hi_z) {
         return End::kQueueEnd;  // dropped by ExecutePacketType3Draw
@@ -471,11 +511,17 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
              : nullptr;
       uint32_t normalized_color_mask =
           ps ? draw_util::GetNormalizedColorMask(r, ps->writes_color_targets()) : 0;
+      // FH1 (1510): a clear view the classifier takes from its registers (its vertices are not run
+      // here) goes to its 1x owner's render pass.
+      const bool clear_view_on_owner =
+          is_rasterization_done && REXCVAR_GET(vulkan_clear_view_on_owner) &&
+          cp.Fh1ClearViewVerdict(r, *vs, ps != nullptr, normalized_color_mask,
+                                 normalized_depth_control,
+                                 false) == fh1_clear_view::Verdict::kOnOwner;
       VulkanRenderTargetCache::RenderPassKey render_pass_key;
-      if (!cp.render_target_cache_->PredictRenderPassKey(bindings, is_rasterization_done,
-                                                         normalized_depth_control,
-                                                         normalized_color_mask,
-                                                         render_pass_key)) {
+      if (!cp.render_target_cache_->PredictRenderPassKey(
+              bindings, is_rasterization_done, normalized_depth_control, normalized_color_mask,
+              render_pass_key, clear_view_on_owner)) {
         return End::kQueueEnd;
       }
       if (pipelines.QueuePipelineAhead(vertex_shader_translation, pixel_shader_translation,
@@ -518,6 +564,15 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
     ring_index = uint32_t((cp_index + (resume.position - cp_position)) % ring_dwords);
   } else {
     render_target_cache_->GetBindingPrediction(hooks.bindings);
+  }
+  Fh1SceneSurface* const scene_surface = render_target_cache_->fh1_scene_surface();
+  if (scene_surface) {
+    scene_surface->BeginWalk(resumed);
+    // The live bindings are the scene image's (in no key): the next stock Update accumulates
+    // from none (it resets them when the routing stops).
+    if (!resumed && scene_surface->image_bound()) {
+      hooks.bindings = RenderTargetCache::BindingPrediction();
+    }
   }
   Walker<Hooks> walker(hooks, REXCVAR_GET(vulkan_pipeline_lookahead_packets), bin_mask,
                        bin_select);
@@ -567,6 +622,9 @@ void VulkanCommandProcessor::Fh1PipelineLookahead() {
     walked_until = std::max(walked_until, reached);
   }
   last_walk_early = end != End::kQueueEnd;
+  if (scene_surface) {
+    scene_surface->EndWalk(end == End::kQueueEnd);
+  }
   std::memcpy(live, saved_registers, sizeof(saved_registers));
 
   const auto walk_end = std::chrono::steady_clock::now();
@@ -624,5 +682,64 @@ void LogSummary() {
 }
 
 }  // namespace fh1_pipeline_lookahead
+
+}  // namespace rex::graphics::vulkan
+
+namespace rex::graphics::vulkan {
+
+// FH1 (0691): the run-ahead measure's ring walk (CommandProcessor::Fh1SceneDecoderSwap, on the
+// decoder at a swap): the swaps in the rest of the indirect buffers being executed and in the
+// next `ring_dwords` of the ring.
+bool VulkanCommandProcessor::Fh1SceneCountSwapsAhead(uint32_t ring_dwords, uint32_t& swaps_out) {
+  using fh1_pipeline_lookahead::End;
+  using fh1_pipeline_lookahead::Walker;
+  swaps_out = 0;
+  auto& cursor = fh1_command_cursor::cursor;
+  const memory::RingBuffer* ring = cursor.ring;
+  if (!ring || !cursor.depth || cursor.depth > fh1_command_cursor::kMaxBuffers ||
+      cursor.buffers[0] != ring) {
+    return false;
+  }
+  struct CountHooks {
+    VulkanCommandProcessor& cp;
+    uint32_t swaps = 0;
+    void Register(uint32_t, uint32_t) {}
+    const uint32_t* Translate(uint32_t physical, uint32_t bytes) {
+      if (physical >= 0x20000000u || bytes > 0x20000000u - physical) {
+        return nullptr;
+      }
+      return cp.memory_->TranslatePhysical<const uint32_t*>(physical);
+    }
+    void LoadShader(uint32_t, const uint32_t*, uint32_t) {}
+    bool Out() { return false; }
+    End Swap() {
+      ++swaps;
+      return End::kQueueEnd;
+    }
+    End HostPacket(const uint32_t*, uint32_t) { return End::kQueueEnd; }
+    End Draw(uint32_t, bool, uint32_t, uint32_t) { return End::kQueueEnd; }
+  } hooks{*this};
+  Walker<CountHooks> walker(hooks, UINT32_MAX, bin_mask_, bin_select_);
+  walker.set_stop_at_unmet_waits(false);
+  End end = End::kQueueEnd;
+  for (uint32_t k = std::min(cursor.depth, fh1_command_cursor::kMaxBuffers) - 1; k >= 1; --k) {
+    const memory::RingBuffer* buffer = cursor.buffers[k];
+    const uint32_t at = uint32_t(buffer->read_offset() / sizeof(uint32_t));
+    const uint32_t dwords = uint32_t(buffer->capacity() / sizeof(uint32_t));
+    if (!at || at >= dwords) {
+      continue;
+    }
+    end = walker.Walk(reinterpret_cast<const uint32_t*>(buffer->buffer()), at, dwords - at, 0, k);
+    if (end != End::kQueueEnd && end != End::kBadPacket) {
+      return false;
+    }
+  }
+  const uint32_t size = uint32_t(ring->capacity() / sizeof(uint32_t));
+  const uint32_t at = uint32_t(ring->read_offset() / sizeof(uint32_t));
+  end = walker.Walk(reinterpret_cast<const uint32_t*>(ring->buffer()), at,
+                    std::min(ring_dwords, size), size);
+  swaps_out = hooks.swaps;
+  return end == End::kQueueEnd;
+}
 
 }  // namespace rex::graphics::vulkan

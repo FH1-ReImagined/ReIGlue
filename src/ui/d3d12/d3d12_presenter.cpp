@@ -236,6 +236,7 @@ bool D3D12Presenter::CaptureGuestOutput(RawImage& image_out) {
     REXLOG_ERROR("D3D12Presenter: Failed to create the guest output capture buffer");
     return false;
   }
+  util::SetObjectName(buffer.Get(), "guest output capture readback");
 
   {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> command_allocator;
@@ -246,6 +247,7 @@ bool D3D12Presenter::CaptureGuestOutput(RawImage& image_out) {
           "allocator");
       return false;
     }
+    util::SetObjectName(command_allocator.Get(), "guest output capture allocator");
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list;
     if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, command_allocator.Get(),
                                          nullptr, IID_PPV_ARGS(&command_list)))) {
@@ -254,6 +256,7 @@ bool D3D12Presenter::CaptureGuestOutput(RawImage& image_out) {
           "list");
       return false;
     }
+    util::SetObjectName(command_list.Get(), "guest output capture list");
 
     D3D12_RESOURCE_BARRIER barrier;
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -291,7 +294,7 @@ bool D3D12Presenter::CaptureGuestOutput(RawImage& image_out) {
     // objects referenced in the submission - but don't submit anything if
     // failed to initialize the fence.
     D3D12SubmissionTracker submission_tracker;
-    if (!submission_tracker.Initialize(device, direct_queue)) {
+    if (!submission_tracker.Initialize(device, direct_queue, "guest output capture fence")) {
       return false;
     }
     ID3D12CommandList* execute_command_list = command_list.Get();
@@ -371,6 +374,9 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
           swap_chain_resized = false;
           break;
         }
+        util::SetObjectNameF(paint_context_.swap_chain_buffers[i].Get(),
+                             "swap chain buffer %u %ux%u", unsigned(i),
+                             unsigned(new_swap_chain_width), unsigned(new_swap_chain_height));
       }
       if (swap_chain_resized) {
         paint_context_.swap_chain_width = new_swap_chain_width;
@@ -458,6 +464,9 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
         paint_context_.DestroySwapChain();
         return SurfacePaintConnectResult::kFailure;
       }
+      util::SetObjectNameF(paint_context_.swap_chain_buffers[i].Get(), "swap chain buffer %u %ux%u",
+                           unsigned(i), unsigned(new_swap_chain_width),
+                           unsigned(new_swap_chain_height));
     }
   }
 
@@ -527,6 +536,9 @@ bool D3D12Presenter::RefreshGuestOutputImpl(
                    frontbuffer_width, frontbuffer_height);
       return false;
     }
+    util::SetObjectNameF(guest_output_resource_ref.second.Get(), "guest output %u %ux%u",
+                         unsigned(mailbox_index), unsigned(frontbuffer_width),
+                         unsigned(frontbuffer_height));
   }
   D3D12GuestOutputRefreshContext context(is_8bpc_out_ref, guest_output_resource_ref.second.Get());
   bool refresher_succeeded = refresher(context);
@@ -739,6 +751,9 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
               continue;
             }
             ID3D12Resource* intermediate_texture = intermediate_texture_ptr_ref.Get();
+            util::SetObjectNameF(intermediate_texture, "guest output intermediate %u %ux%u",
+                                 unsigned(i), unsigned(intermediate_needed_size.first),
+                                 unsigned(intermediate_needed_size.second));
             // SRV.
             D3D12_SHADER_RESOURCE_VIEW_DESC intermediate_srv_desc;
             intermediate_srv_desc.Format = kGuestOutputIntermediateFormat;
@@ -1424,6 +1439,8 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
             i);
         return false;
       }
+      util::SetObjectNameF(guest_output_paint_intermediate_pipelines_[i].Get(),
+                           "guest output paint %u to intermediate", unsigned(i));
     }
     if (CanGuestOutputPaintEffectBeFinal(guest_output_paint_effect)) {
       guest_output_paint_pipeline_desc.RTVFormats[0] = kSwapChainFormat;
@@ -1436,6 +1453,8 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
             i);
         return false;
       }
+      util::SetObjectNameF(guest_output_paint_final_pipelines_[i].Get(),
+                           "guest output paint %u to swap chain", unsigned(i));
     }
   }
 
@@ -1444,12 +1463,14 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
   ID3D12CommandQueue* direct_queue = provider_.GetDirectQueue();
 
   // Paint submission trackers.
-  if (!paint_context_.paint_submission_tracker.Initialize(device, direct_queue) ||
-      !paint_context_.present_submission_tracker.Initialize(device, direct_queue)) {
+  if (!paint_context_.paint_submission_tracker.Initialize(device, direct_queue, "paint fence") ||
+      !paint_context_.present_submission_tracker.Initialize(device, direct_queue,
+                                                            "present fence")) {
     return false;
   }
 
   // Paint command allocators and command list.
+  uint32_t paint_command_allocator_index = 0;
   for (Microsoft::WRL::ComPtr<ID3D12CommandAllocator>& paint_command_allocator_ref :
        paint_context_.command_allocators) {
     if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -1459,6 +1480,8 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
           "a swap chain");
       return false;
     }
+    util::SetObjectNameF(paint_command_allocator_ref.Get(), "paint allocator %u",
+                         unsigned(paint_command_allocator_index++));
   }
   if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                                        paint_context_.command_allocators[0].Get(), nullptr,
@@ -1468,6 +1491,7 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
         "swap chain");
     return false;
   }
+  util::SetObjectName(paint_context_.command_list.Get(), "paint command list");
   // Command lists are created in an open state.
   paint_context_.command_list->Close();
 
@@ -1485,6 +1509,7 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
         rtv_heap_desc.NumDescriptors);
     return false;
   }
+  util::SetObjectName(paint_context_.rtv_heap.Get(), "paint rtv heap");
 
   // CBV/SRV/UAV descriptor heap.
   D3D12_DESCRIPTOR_HEAP_DESC view_heap_desc;
@@ -1500,12 +1525,14 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
         view_heap_desc.NumDescriptors);
     return false;
   }
+  util::SetObjectName(paint_context_.view_heap.Get(), "paint view heap");
 
-  if (!guest_output_resource_refresher_submission_tracker_.Initialize(device, direct_queue)) {
+  if (!guest_output_resource_refresher_submission_tracker_.Initialize(device, direct_queue,
+                                                                      "guest output fence")) {
     return false;
   }
 
-  if (!ui_submission_tracker_.Initialize(device, direct_queue)) {
+  if (!ui_submission_tracker_.Initialize(device, direct_queue, "ui fence")) {
     return false;
   }
 

@@ -14,6 +14,7 @@
 
 #include <rex/logging.h>
 #include <rex/ui/d3d12/d3d12_cpu_descriptor_pool.h>
+#include <rex/ui/d3d12/d3d12_util.h>
 
 namespace rex::ui::d3d12 {
 
@@ -40,6 +41,12 @@ D3D12CpuDescriptorPool::Descriptor D3D12CpuDescriptorPool::AllocateDescriptor() 
         "descriptors",
         heap_size);
     return Descriptor();
+  }
+  // FH1 (#1093): "rt rtv heap page 0 2048", the page size in descriptors.
+  const util::ObjectNameScope scope;
+  if (scope.on()) {
+    scope.Set(descriptor_heap,
+              object_names::DescriptorPageName(name_, uint32_t(heaps_.size()), heap_size).c_str());
   }
   heaps_.push_back(descriptor_heap);
   last_heap_allocated_ = 1;

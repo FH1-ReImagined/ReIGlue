@@ -1,4 +1,6 @@
 #pragma once
+
+#include <rex/graphics/vulkan/fh1_hud_seed.h>
 #include <rex/graphics/vulkan/fh1_screen_raster.h>
 /**
  ******************************************************************************
@@ -30,6 +32,7 @@
 namespace rex::graphics::vulkan {
 
 class VulkanCommandProcessor;
+class Fh1SceneSurface;
 
 class VulkanRenderTargetCache final : public RenderTargetCache {
  public:
@@ -139,6 +142,20 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   bool fh1_last_draw_fractional_ = false;
   int fh1_last_draw_window_x_ = 0, fh1_last_draw_window_y_ = 0;
   uint64_t fh1_fractional_tile_resolves_ = 0;
+  // FH1 (0690, test only): the scene surface (vulkan/fh1_scene_surface.h), made only when
+  // FORZA_TEST_SCENE_SURFACE is set; nullptr otherwise.
+  Fh1SceneSurface* fh1_scene_surface() const { return fh1_scene_surface_.get(); }
+  // FH1 (0691): the scene surface for the game's marks, made at the first one when this cache can
+  // take it; nullptr with the static cause (fh1_scene_pass::Reason) otherwise.
+  Fh1SceneSurface* Fh1SceneSurfaceForMarks(uint32_t& reason_out);
+  // The host's sample count for the draw being recorded: the guest's, or the scene image's.
+  // FH1 (1510): 1x for a clear view drawn on its 1x owner.
+  xenos::MsaaSamples Fh1SceneSamples(xenos::MsaaSamples guest) const {
+    if (Fh1ClearViewOnOwner()) {
+      return xenos::MsaaSamples::k1X;
+    }
+    return fh1_scene_surface() ? Fh1SceneSamplesRouted(guest) : guest;
+  }
   bool SeedNativeHud(VulkanRenderTargetCache& scene, uint32_t width, uint32_t height);
   bool CopyHdrScene(VkImage destination, uint32_t width, uint32_t height);
   bool HasNativeHudColorTarget() const {
@@ -199,9 +216,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   }
   // FH1 (#378): the render pass key Update would use for a draw that has not run yet, from the
   // current registers (RenderTargetCache::PredictUpdate), for building its pipeline ahead.
+  // clear_view_on_owner (1510): the walked draw is a clear view the classifier takes from its
+  // registers, and its 1x owner owns the first tile now (the walk has no ownership map of its own).
   bool PredictRenderPassKey(BindingPrediction& prediction, bool is_rasterization_done,
                             reg::RB_DEPTHCONTROL normalized_depth_control,
-                            uint32_t normalized_color_mask, RenderPassKey& key_out) const;
+                            uint32_t normalized_color_mask, RenderPassKey& key_out,
+                            bool clear_view_on_owner = false) const;
   // Binding information for the last successful update.
   RenderPassKey last_update_render_pass_key() const { return last_update_render_pass_key_; }
   VkRenderPass last_update_render_pass() const { return last_update_render_pass_; }
@@ -379,9 +399,17 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   UpdateInputs update_reuse_inputs_;
   uint64_t update_reuse_generation_ = 0;
   bool update_reuse_valid_ = false;
+  bool update_reuse_clear_view_on_owner_ = false;  // 1510: the last full Update's answer
   uint64_t update_reuse_updates_ = 0;
   uint64_t update_reuse_hits_ = 0;
   uint64_t update_reuse_mismatches_ = 0;
+
+  // FH1 (0690): see fh1_scene_surface().
+  friend class Fh1SceneSurface;
+  std::unique_ptr<Fh1SceneSurface> fh1_scene_surface_;
+  xenos::MsaaSamples Fh1SceneSamplesRouted(xenos::MsaaSamples guest) const;
+  // CreateRenderTarget's image height when not 0 (the scene image is taller than an EDRAM RT).
+  uint32_t fh1_create_height_ = 0;
 
   // For host render targets.
 
@@ -419,6 +447,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     ~VulkanRenderTarget();
 
     VkImage image() const { return image_; }
+    fh1::HudSeedSurface hud_seed_surface{};
 
     VkImageView view_depth_color() const { return view_depth_color_; }
     VkImageView view_depth_stencil() const { return view_depth_stencil_; }
@@ -969,6 +998,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   PFN_vkCmdBeginConditionalRenderingEXT fh1_begin_conditional_rendering_ = nullptr;
   PFN_vkCmdEndConditionalRenderingEXT fh1_end_conditional_rendering_ = nullptr;
   PFN_vkCmdFillBuffer fh1_fill_buffer_ = nullptr;
+  PFN_vkCmdCopyImage fh1_seed_copy_ = nullptr;
+  bool hud_seed_copy_used_ = false;
+  bool hud_seed_blit_reported_ = false;
+  uint64_t hud_seed_copy_submission_ = 0;
   uint64_t fh1_stencil_mask_region_submission_[kFh1StencilMaskRegions] = {};
   uint64_t fh1_stencil_mask_submission_ = UINT64_MAX;
   uint32_t fh1_stencil_mask_next_slot_ = 0;
@@ -981,14 +1014,22 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::vector<Fh1StencilMaskSource> fh1_stencil_mask_sources_;
  public:
   // Depth transfers without stencil export: those whose stencil bit draws were conditional, and
-  // all of them (once a minute in the log).
-  void Fh1TakeStencilMaskStats(uint64_t& masked, uint64_t& total) {
+  // all of them (once a minute in the log). FH1 (1560): of the others, those that drew every bit
+  // because their submission's mask region was still in use by an older submission (busy:
+  // with a draw limit per submission, many submissions a frame), or full.
+  void Fh1TakeStencilMaskStats(uint64_t& masked, uint64_t& total, uint64_t& region_busy,
+                               uint64_t& region_full) {
     masked = fh1_stencil_masked_transfers_;
     total = fh1_stencil_bit_transfers_;
+    region_busy = fh1_stencil_mask_region_busy_;
+    region_full = fh1_stencil_mask_region_full_;
     fh1_stencil_masked_transfers_ = fh1_stencil_bit_transfers_ = 0;
+    fh1_stencil_mask_region_busy_ = fh1_stencil_mask_region_full_ = 0;
   }
+
  private:
   uint64_t fh1_stencil_masked_transfers_ = 0, fh1_stencil_bit_transfers_ = 0;
+  uint64_t fh1_stencil_mask_region_busy_ = 0, fh1_stencil_mask_region_full_ = 0;
 
   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> transfer_vertex_buffer_pool_;
   VkShaderModule transfer_passthrough_vertex_shader_ = VK_NULL_HANDLE;

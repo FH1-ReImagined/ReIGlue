@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -28,6 +29,16 @@ namespace rex::runtime {
 typedef uint32_t (*MMIOReadCallback)(void* ppc_context, void* callback_context, uint32_t addr);
 typedef void (*MMIOWriteCallback)(void* ppc_context, void* callback_context, uint32_t addr,
                                   uint32_t value);
+
+// FH1 (#1176): the guest write faults the access violation handler resolved since the last call
+// (on any thread: mostly writes to pages watched for the GPU's copy, also a write whose watch
+// another thread had already cleared and a stale protection the handler restored), and their
+// handling time in nanoseconds from the handler's start to its end: the wait for the global
+// critical region, the protection lookup, the invalidation callbacks and the unprotect. The
+// operating system's own delivery of the fault (the signal or exception and the return to the
+// guest) is not in it. Resets both. Read by the frame cost CSV, whose header (fh1_frame_cost.h)
+// declares it again so that it needs no runtime header.
+void TakeWriteFaultStats(uint64_t* count, uint64_t* ns);
 
 struct MMIORange {
   uint32_t address;

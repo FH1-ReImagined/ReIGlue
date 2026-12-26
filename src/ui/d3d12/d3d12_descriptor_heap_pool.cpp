@@ -12,13 +12,14 @@
 #include <rex/assert.h>
 #include <rex/logging.h>
 #include <rex/ui/d3d12/d3d12_descriptor_heap_pool.h>
+#include <rex/ui/d3d12/d3d12_util.h>
 
 namespace rex::ui::d3d12 {
 
 D3D12DescriptorHeapPool::D3D12DescriptorHeapPool(ID3D12Device* device,
                                                  D3D12_DESCRIPTOR_HEAP_TYPE type,
-                                                 uint32_t page_size)
-    : device_(device), type_(type), page_size_(page_size) {}
+                                                 uint32_t page_size, const char* name)
+    : device_(device), type_(type), page_size_(page_size), name_(name ? name : "descriptors") {}
 
 D3D12DescriptorHeapPool::~D3D12DescriptorHeapPool() {
   ClearCache();
@@ -127,6 +128,13 @@ uint64_t D3D12DescriptorHeapPool::Request(uint64_t submission_index, uint64_t pr
     if (FAILED(device_->CreateDescriptorHeap(&new_heap_desc, IID_PPV_ARGS(&new_heap)))) {
       REXLOG_ERROR("Failed to create a heap for {} shader-visible descriptors", page_size_);
       return kHeapIndexInvalid;
+    }
+    // FH1 (#1093): "view heap page 2 32768", the page size in descriptors.
+    const uint32_t page_index = pages_created_++;
+    const util::ObjectNameScope scope;
+    if (scope.on()) {
+      scope.Set(new_heap.Get(),
+                object_names::DescriptorPageName(name_, page_index, page_size_).c_str());
     }
     writable_first_ = new Page;
     writable_first_->heap = new_heap;

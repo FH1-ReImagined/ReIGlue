@@ -160,11 +160,13 @@ bool D3D12ImmediateDrawer::Initialize() {
     REXLOG_ERROR("D3D12ImmediateDrawer: Failed to create the triangle pipeline");
     return false;
   }
+  util::SetObjectName(pipeline_triangle_.Get(), "ui triangles");
   pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
   if (FAILED(device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline_line_)))) {
     REXLOG_ERROR("D3D12ImmediateDrawer: Failed to create the line pipeline");
     return false;
   }
+  util::SetObjectName(pipeline_line_.Get(), "ui lines");
 
   // Create the samplers.
   D3D12_DESCRIPTOR_HEAP_DESC sampler_heap_desc;
@@ -176,6 +178,7 @@ bool D3D12ImmediateDrawer::Initialize() {
     REXLOG_ERROR("D3D12ImmediateDrawer: Failed to create the sampler descriptor heap");
     return false;
   }
+  util::SetObjectName(sampler_heap_.Get(), "ui sampler heap");
   sampler_heap_cpu_start_ = sampler_heap_->GetCPUDescriptorHandleForHeapStart();
   sampler_heap_gpu_start_ = sampler_heap_->GetGPUDescriptorHandleForHeapStart();
   uint32_t sampler_size = provider_.GetSamplerDescriptorSize();
@@ -209,9 +212,10 @@ bool D3D12ImmediateDrawer::Initialize() {
   device->CreateSampler(&sampler_desc, sampler_handle);
 
   // Create pools for draws.
-  vertex_buffer_pool_ = std::make_unique<D3D12UploadBufferPool>(provider_);
+  vertex_buffer_pool_ = std::make_unique<D3D12UploadBufferPool>(
+      provider_, D3D12UploadBufferPool::kDefaultPageSize, "ui vertex upload");
   texture_descriptor_pool_ = std::make_unique<D3D12DescriptorHeapPool>(
-      device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2048);
+      device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2048, "ui texture heap");
 
   // Reset the current state.
   batch_open_ = false;
@@ -243,6 +247,7 @@ std::unique_ptr<ImmediateTexture> D3D12ImmediateDrawer::CreateTexture(uint32_t w
   if (SUCCEEDED(device->CreateCommittedResource(
           &util::kHeapPropertiesDefault, heap_flag_create_not_zeroed, &resource_desc,
           D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&resource)))) {
+    util::SetObjectNameF(resource.Get(), "ui texture %ux%u", unsigned(width), unsigned(height));
     // Create and fill the upload buffer.
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT upload_footprint;
     UINT64 upload_size;
@@ -254,6 +259,8 @@ std::unique_ptr<ImmediateTexture> D3D12ImmediateDrawer::CreateTexture(uint32_t w
     if (SUCCEEDED(device->CreateCommittedResource(
             &util::kHeapPropertiesUpload, heap_flag_create_not_zeroed, &upload_buffer_desc,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload_buffer)))) {
+      util::SetObjectNameF(upload_buffer.Get(), "ui texture upload %ux%u", unsigned(width),
+                           unsigned(height));
       D3D12_RANGE upload_buffer_read_range;
       upload_buffer_read_range.Begin = 0;
       upload_buffer_read_range.End = 0;

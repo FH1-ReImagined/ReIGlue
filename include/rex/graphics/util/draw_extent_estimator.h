@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 
+#include <rex/graphics/fh1_clear_view.h>
 #include <rex/graphics/pipeline/shader/interpreter.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/register_file.h>
@@ -30,6 +31,11 @@ class DrawExtentEstimator {
   // The shader must have its ucode analyzed.
   uint32_t EstimateVertexMaxY(const Shader& vertex_shader);
   uint32_t EstimateMaxY(bool try_to_estimate_vertex_max_y, const Shader& vertex_shader);
+  // FH1 (1510): the positions the vertex shader exports for each index of the draw, in order, as
+  // EstimateVertexMaxY runs it on the CPU (indices, reset index, offset and clamp the same). False
+  // (count_out 0) when the draw cannot be run that way or has more than max_count indices.
+  bool Fh1VertexPositions(const Shader& vertex_shader, fh1_clear_view::Vertex* out,
+                          uint32_t max_count, uint32_t& count_out);
 
  private:
   class PositionYExportSink : public ShaderInterpreter::ExportSink {
