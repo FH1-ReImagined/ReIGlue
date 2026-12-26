@@ -255,6 +255,14 @@ set_target_properties(presenter_publish_deferrer_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME ui.presenter_publish_deferrer COMMAND presenter_publish_deferrer_test)
 
+# The fake surface needs no display. The Win32 presenter requires a native HWND.
+if(NOT WIN32)
+    add_executable(presenter_focus_recovery_test presenter_focus_recovery_test.cpp)
+    target_link_libraries(presenter_focus_recovery_test PRIVATE rexruntime)
+    target_include_directories(presenter_focus_recovery_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    add_test(NAME ui.presenter_focus_recovery COMMAND presenter_focus_recovery_test)
+endif()
+
 # The log file's size limit (0421, FH1 #609): rolls over to <stem>.1<ext>, one roll kept.
 add_executable(log_file_sink_test log_file_sink_test.cpp)
 target_include_directories(log_file_sink_test PRIVATE ${PROJECT_SOURCE_DIR}/include)

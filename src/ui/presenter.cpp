@@ -488,6 +488,16 @@ void Presenter::OnSurfaceResizeFromUIThread() {
   }
 }
 
+void Presenter::OnSurfaceFocusGainedFromUIThread() {
+  // A restore can arrive before the surface has an area or a new connection
+  // can be made. SDL need not send another resize or expose when focus returns.
+  // Check the mode first: only the UI thread owns the connection in kNone.
+  if (paint_mode_ == PaintMode::kNone && !is_in_ui_thread_paint_ &&
+      surface_paint_connection_state_ == SurfacePaintConnectionState::kUnconnectedRetryAtStateChange) {
+    OnSurfaceResizeFromUIThread();
+  }
+}
+
 void Presenter::PaintFromUIThread(bool force_paint) {
   // If there is no surface, this will be a no-op, nothing outdated, nothing to
   // paint. However, an explicit monitor check is needed because UI framerate

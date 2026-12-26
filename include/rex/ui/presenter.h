@@ -334,6 +334,7 @@ class Presenter {
   void SetWindowSurfaceFromUIThread(Window* new_window, Surface* new_surface);
   void OnSurfaceMonitorUpdateFromUIThread(bool old_monitor_potentially_disconnected);
   void OnSurfaceResizeFromUIThread();
+  void OnSurfaceFocusGainedFromUIThread();
 
   // For calling from the platform paint event handler. Refreshes the surface
   // connection if needed, and also paints if possible and if needed (if there
