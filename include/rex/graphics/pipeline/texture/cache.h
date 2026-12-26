@@ -163,13 +163,15 @@ class TextureCache {
   }
   bool IsActiveFh1FullRasterTexture(uint32_t index) const {
     if (!IsActiveFh1ScreenTexture(index)) return false;
-    const uint32_t page = GetValidTextureBinding(index)->texture->key().base_page;
+    // Both host versions come from the same guest page. A signed-only
+    // binding may have no unsigned texture.
+    const uint32_t page = GetValidTextureBinding(index)->key.base_page;
     return (fh1_full_raster_pages_[page >> 6] >> (page & 63)) & 1;
   }
   bool IsActiveFh1ScreenTexture(uint32_t index) const {
     const auto* binding = GetValidTextureBinding(index);
-    if (!binding || !binding->texture || !binding->texture->key().scaled_resolve ||
-        binding->key.dimension != xenos::DataDimension::k2DOrStacked)
+    if (!binding || binding->key.dimension != xenos::DataDimension::k2DOrStacked ||
+        !IsActiveTextureResolutionScaled(index))
       return false;
     const auto width = binding->key.GetWidth();
     return width == 1280 || width == 640 || width == 320 || width == 160;
