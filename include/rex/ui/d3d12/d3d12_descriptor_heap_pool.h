@@ -24,8 +24,9 @@ class D3D12DescriptorHeapPool {
  public:
   static constexpr uint64_t kHeapIndexInvalid = UINT64_MAX;
 
-  D3D12DescriptorHeapPool(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type,
-                          uint32_t page_size);
+  // name: the pool's name in its heaps' object names (FH1 #1093), a string that outlives the pool.
+  D3D12DescriptorHeapPool(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t page_size,
+                          const char* name = nullptr);
   ~D3D12DescriptorHeapPool();
 
   void Reclaim(uint64_t completed_submission_index);
@@ -76,6 +77,8 @@ class D3D12DescriptorHeapPool {
   ID3D12Device* device_;
   D3D12_DESCRIPTOR_HEAP_TYPE type_;
   uint32_t page_size_;
+  const char* name_;
+  uint32_t pages_created_ = 0;
 
   struct Page {
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;

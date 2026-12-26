@@ -27,6 +27,7 @@
 #include <rex/graphics/occlusion_query_ends.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/uninitialized_allocator.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
 #include <rex/memory/ring_buffer.h>
@@ -549,25 +550,9 @@ class CommandProcessor {
     kRecordCall,
   };
   // FH1 (#607, patch 0451): a vector that grows without zeroing the new words (RecordWords
-  // writes every one of them right after).
+  // writes every one of them right after). Shared with the deferred command streams (1470).
   template <typename T>
-  struct UninitializedAllocator : std::allocator<T> {
-    template <typename U>
-    struct rebind {
-      using other = UninitializedAllocator<U>;
-    };
-    UninitializedAllocator() = default;
-    template <typename U>
-    UninitializedAllocator(const UninitializedAllocator<U>&) noexcept {}
-    template <typename U>
-    void construct(U* p) noexcept {
-      ::new (static_cast<void*>(p)) U;
-    }
-    template <typename U, typename... Args>
-    void construct(U* p, Args&&... args) {
-      ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
-    }
-  };
+  using UninitializedAllocator = rex::graphics::UninitializedAllocator<T>;
   struct RecordBatch {
     std::vector<uint32_t, UninitializedAllocator<uint32_t>> words;
     std::vector<std::function<void()>> fns;
@@ -646,8 +631,16 @@ class CommandProcessor {
   uint64_t record_published_ = 0;          // decoder
   std::atomic<uint64_t> record_published_shared_{0};
   std::atomic<uint64_t> record_completed_{0};
-  // WAIT_REG_MEM's time on the decoder, added to the frame's cost by the recorder at the swap.
-  std::atomic<int64_t> record_guest_wait_ns_{0};
+  // FH1 (#607, patch 1460): the decoder's numbers between two swaps it decodes (its game waits,
+  // their part in RecordWaitStore, the time with the ring empty, its CPU time) and its CPU clock,
+  // in plain variables of the decoder thread (fh1_frame_cost.h DecoderTimes, DecoderSwapClock).
+  // Each swap hands them to the recorder's frame by value, in its recorded call. Made with the
+  // split (StartRecordThread).
+  struct Fh1DecoderTimers;
+  std::unique_ptr<Fh1DecoderTimers> fh1_decoder_timers_;
+  // Adds a stall's time with the ring empty to the frame: to the decoder's numbers while split,
+  // straight into the frame's counters otherwise (the command processor thread's own).
+  void Fh1AddRingEmpty(std::chrono::steady_clock::duration empty);
   uint64_t record_syncs_[kSyncReasonCount] = {};
   uint64_t record_batches_ = 0, record_swaps_ = 0;
   uint64_t record_registers_in_ = 0, record_registers_out_ = 0;

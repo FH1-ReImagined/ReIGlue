@@ -19,10 +19,12 @@ namespace rex::ui::d3d12 {
 // Align to D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT not to waste any space if
 // it's smaller (the size of the heap backing the buffer will be aligned to
 // D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT anyway).
-D3D12UploadBufferPool::D3D12UploadBufferPool(const D3D12Provider& provider, size_t page_size)
+D3D12UploadBufferPool::D3D12UploadBufferPool(const D3D12Provider& provider, size_t page_size,
+                                             const char* name)
     : GraphicsUploadBufferPool(
           rex::align(page_size, size_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))),
-      provider_(provider) {}
+      provider_(provider),
+      name_(name ? name : "upload") {}
 
 uint8_t* D3D12UploadBufferPool::Request(uint64_t submission_index, size_t size, size_t alignment,
                                         ID3D12Resource** buffer_out, size_t* offset_out,
@@ -70,6 +72,17 @@ uint8_t* D3D12UploadBufferPool::RequestPartial(uint64_t submission_index, size_t
   return reinterpret_cast<uint8_t*>(page->mapping_) + offset;
 }
 
+std::vector<D3D12_GPU_VIRTUAL_ADDRESS> D3D12UploadBufferPool::GetPageGpuAddresses() const {
+  std::vector<D3D12_GPU_VIRTUAL_ADDRESS> addresses;
+  for (const Page* list :
+       {static_cast<const Page*>(writable_first_), static_cast<const Page*>(submitted_first_)}) {
+    for (const Page* page = list; page; page = page->next_) {
+      addresses.push_back(static_cast<const D3D12Page*>(page)->gpu_address_);
+    }
+  }
+  return addresses;
+}
+
 GraphicsUploadBufferPool::Page* D3D12UploadBufferPool::CreatePageImplementation() {
   D3D12_RESOURCE_DESC buffer_desc;
   util::FillBufferResourceDesc(buffer_desc, page_size_, D3D12_RESOURCE_FLAG_NONE);
@@ -79,6 +92,12 @@ GraphicsUploadBufferPool::Page* D3D12UploadBufferPool::CreatePageImplementation(
           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer)))) {
     REXLOG_ERROR("Failed to create a D3D upload buffer with {} bytes", page_size_);
     return nullptr;
+  }
+  // FH1 (#1093): "constants upload page 3 1024K".
+  const uint32_t page_index = pages_created_++;
+  const util::ObjectNameScope scope;
+  if (scope.on()) {
+    scope.Set(buffer.Get(), object_names::PoolPageName(name_, page_index, page_size_).c_str());
   }
   D3D12_RANGE read_range;
   read_range.Begin = 0;

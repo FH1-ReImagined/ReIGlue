@@ -253,6 +253,120 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
          8;
 }
 
+namespace {
+// FH1 (1510): the whole position and the kill flag, for Fh1VertexPositions.
+class Fh1PositionExportSink : public ShaderInterpreter::ExportSink {
+ public:
+  void Export(ucode::ExportRegister export_register, const float* value,
+              uint32_t value_mask) override {
+    if (export_register == ucode::ExportRegister::kVSPosition) {
+      if ((value_mask & 0b0011) == 0b0011) {
+        vertex.x = value[0];
+        vertex.y = value[1];
+        vertex.has_xy = true;
+      }
+      if (value_mask & 0b0100) {
+        vertex.z = value[2];
+        vertex.has_z = true;
+      }
+      if (value_mask & 0b1000) {
+        vertex.w = value[3];
+        vertex.has_w = true;
+      }
+    } else if (export_register == ucode::ExportRegister::kVSPointSizeEdgeFlagKillVertex) {
+      if ((value_mask & 0b0100) &&
+          (rex::memory::Reinterpret<uint32_t>(value[2]) & ~(UINT32_C(1) << 31))) {
+        vertex.killed = true;
+      }
+    }
+  }
+  fh1_clear_view::Vertex vertex;
+};
+}  // namespace
+
+bool DrawExtentEstimator::Fh1VertexPositions(const Shader& vertex_shader,
+                                             fh1_clear_view::Vertex* out, uint32_t max_count,
+                                             uint32_t& count_out) {
+  count_out = 0;
+  const RegisterFile& regs = register_file_;
+  auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  uint32_t count = vgt_draw_initiator.num_indices;
+  if (!count || count > max_count) {
+    return false;
+  }
+  if (vgt_draw_initiator.source_select != xenos::SourceSelect::kDMA &&
+      vgt_draw_initiator.source_select != xenos::SourceSelect::kAutoIndex) {
+    return false;
+  }
+  if (xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type) &&
+      regs.Get<reg::VGT_OUTPUT_PATH_CNTL>().path_select ==
+          xenos::VGTOutputPath::kTessellationEnable) {
+    return false;
+  }
+  assert_true(vertex_shader.type() == xenos::ShaderType::kVertex);
+  assert_true(vertex_shader.is_ucode_analyzed());
+  if (!ShaderInterpreter::CanInterpretShader(vertex_shader)) {
+    return false;
+  }
+  auto vgt_dma_size = regs.Get<reg::VGT_DMA_SIZE>();
+  const uint16_t* index_buffer_16 = nullptr;
+  const uint32_t* index_buffer_32 = nullptr;
+  xenos::Endian index_endian = vgt_dma_size.swap_mode;
+  if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA) {
+    if (count > vgt_dma_size.num_words) {
+      return false;  // indices past the buffer read as 0 on the host too, but not handled here
+    }
+    uint32_t index_buffer_base = regs[XE_GPU_REG_VGT_DMA_BASE];
+    if (vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16) {
+      if (index_endian == xenos::Endian::k8in32) {
+        index_endian = xenos::Endian::k8in16;
+      } else if (index_endian == xenos::Endian::k16in32) {
+        index_endian = xenos::Endian::kNone;
+      }
+      index_buffer_16 = reinterpret_cast<const uint16_t*>(
+          memory_.TranslatePhysical(index_buffer_base & ~uint32_t(sizeof(uint16_t) - 1)));
+    } else {
+      index_buffer_32 = reinterpret_cast<const uint32_t*>(
+          memory_.TranslatePhysical(index_buffer_base & ~uint32_t(sizeof(uint32_t) - 1)));
+    }
+  }
+  auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  uint32_t reset_index = regs.Get<reg::VGT_MULTI_PRIM_IB_RESET_INDX>().reset_indx;
+  uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+
+  shader_interpreter_.SetShader(vertex_shader);
+  Fh1PositionExportSink sink;
+  shader_interpreter_.SetExportSink(&sink);
+  bool ok = true;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t vertex_index;
+    if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA) {
+      vertex_index = index_buffer_16 ? uint32_t(index_buffer_16[i]) : index_buffer_32[i];
+      vertex_index = xenos::GpuSwap(vertex_index, index_endian) & 0xFFFFFF;
+      if (pa_su_sc_mode_cntl.multi_prim_ib_ena && vertex_index == reset_index) {
+        ok = false;  // a restart moves the rectangles' corners: not looked at
+        break;
+      }
+    } else {
+      vertex_index = i;
+    }
+    vertex_index =
+        std::min(max_index, std::max(min_index, (vertex_index + index_offset) & 0xFFFFFF));
+    sink.vertex = fh1_clear_view::Vertex();
+    shader_interpreter_.temp_registers()[0] = float(vertex_index);
+    shader_interpreter_.Execute();
+    out[i] = sink.vertex;
+  }
+  shader_interpreter_.SetExportSink(nullptr);
+  if (!ok) {
+    return false;
+  }
+  count_out = count;
+  return true;
+}
+
 uint32_t DrawExtentEstimator::EstimateMaxY(bool try_to_estimate_vertex_max_y,
                                            const Shader& vertex_shader) {
   SCOPE_profile_cpu_f("gpu");

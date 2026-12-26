@@ -20,6 +20,7 @@
 #include <rex/assert.h>
 #include <rex/dbg.h>
 #include <rex/graphics/d3d12/command_processor.h>
+#include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/d3d12/shared_memory.h>
 #include <rex/graphics/d3d12/texture_cache.h>
 #include <rex/graphics/flags.h>
@@ -79,6 +80,37 @@ namespace shaders {
 #include "../shaders/bytecode/d3d12_5_1/texture_load_r5g6b5_b5g6r5_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/texture_load_r5g6b5_b5g6r5_scaled_cs.h"
 }  // namespace shaders
+
+namespace {
+// FH1 (#1093): a texture's name for DRED's page fault lists, from its key
+// (TextureCache::TextureKey, protected there, hence the template) and host size.
+template <typename TextureKey>
+void NameTexture(ID3D12Resource* resource, const TextureKey& key, const D3D12_RESOURCE_DESC& desc,
+                 bool as_2d) {
+  // Made first, so that the time counted includes building the name.
+  const ui::d3d12::util::ObjectNameScope scope;
+  if (!scope.on()) {
+    return;
+  }
+  ui::d3d12::object_names::TextureFacts facts;
+  facts.dimension = key.GetLogDimensionName();
+  facts.width = key.GetWidth();
+  facts.height = key.GetHeight();
+  facts.depth_or_array_size = key.GetDepthOrArraySize();
+  facts.format = FormatInfo::Get(key.format)->name;
+  facts.mip_levels = key.mip_max_level + 1;
+  facts.base_address = key.base_page << 12;
+  facts.mip_address = key.mip_page << 12;
+  facts.tiled = key.tiled;
+  facts.packed_mips = key.packed_mips;
+  facts.signed_separate = key.signed_separate;
+  facts.scaled = key.scaled_resolve;
+  facts.host_width = uint32_t(desc.Width);
+  facts.host_height = desc.Height;
+  facts.as_2d = as_2d;
+  scope.Set(resource, ui::d3d12::object_names::TextureName(facts).c_str());
+}
+}  // namespace
 
 const D3D12TextureCache::HostFormat D3D12TextureCache::host_formats_[64] = {
     // k_1_REVERSE
@@ -573,6 +605,7 @@ bool D3D12TextureCache::Initialize() {
           i);
       return false;
     }
+    ui::d3d12::util::SetObjectNameF(load_pipelines_[i].Get(), "texture load %u", unsigned(i));
     if (IsDrawResolutionScaled()) {
       const D3D12_SHADER_BYTECODE& current_load_shader_code_scaled = load_shader_code_scaled[i];
       if (current_load_shader_code_scaled.pShaderBytecode) {
@@ -587,6 +620,8 @@ bool D3D12TextureCache::Initialize() {
               i);
           return false;
         }
+        ui::d3d12::util::SetObjectNameF(load_pipelines_scaled_[i].Get(), "texture load %u scaled",
+                                        unsigned(i));
       }
     }
   }
@@ -608,6 +643,7 @@ bool D3D12TextureCache::Initialize() {
         "SRVs");
     return false;
   }
+  ui::d3d12::util::SetObjectName(null_srv_descriptor_heap_.Get(), "texture null srv heap");
   null_srv_descriptor_heap_start_ = null_srv_descriptor_heap_->GetCPUDescriptorHandleForHeapStart();
   D3D12_SHADER_RESOURCE_VIEW_DESC null_srv_desc;
   null_srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1169,6 +1205,9 @@ bool D3D12TextureCache::EnsureScaledResolveMemoryCommitted(uint32_t start_unscal
           "resolution scaling");
       return false;
     }
+    ui::d3d12::util::SetObjectNameF(
+        scaled_resolve_buffer_resource, "scaled resolve buffer %u %lluM", unsigned(i),
+        static_cast<unsigned long long>(scaled_resolve_buffer_desc.Width >> 20));
     scaled_resolve_2gb_buffers_[i] =
         std::unique_ptr<ScaledResolveVirtualBuffer>(new ScaledResolveVirtualBuffer(
             scaled_resolve_buffer_resource, kScaledResolveVirtualBufferInitialState));
@@ -1191,6 +1230,8 @@ bool D3D12TextureCache::EnsureScaledResolveMemoryCommitted(uint32_t start_unscal
       REXGPU_ERROR("D3D12TextureCache: Failed to create a scaled resolve tile heap");
       return false;
     }
+    ui::d3d12::util::SetObjectNameF(scaled_resolve_heap.Get(), "scaled resolve heap %u",
+                                    unsigned(i));
     scaled_resolve_heaps_[i] = scaled_resolve_heap;
     ++scaled_resolve_heap_count_;
     COUNT_profile_set("gpu/texture_cache/scaled_resolve_buffer_used_mb",
@@ -1554,6 +1595,7 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
                                              resource_state, nullptr, IID_PPV_ARGS(&resource)))) {
     return nullptr;
   }
+  NameTexture(resource.Get(), key, desc, false);
   return std::unique_ptr<Texture>(new D3D12Texture(*this, key, resource.Get(), resource_state));
 }
 
@@ -1564,6 +1606,17 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+
+  // FH1 (#1085): fh1_gpu_profile, by format, size and scaling, as on Vulkan (which also names
+  // its loads of only the rows a resolve wrote; Direct3D 12 has none).
+  uint16_t gpu_zone_id = Fh1GpuProfile::kTextureLoad;
+  if (Fh1GpuProfile* profile = command_list.fh1_gpu_profile()) {
+    gpu_zone_id = profile->TextureLoadZone(
+        uint32_t(texture_key.format), FormatInfo::Get(texture_key.format)->name,
+        texture_key.GetWidth(), texture_key.GetHeight(), texture_key.mip_max_level,
+        texture_key.scaled_resolve, load_base, load_mips, false);
+  }
+  Fh1GpuZoneScope gpu_zone(command_list, gpu_zone_id);
 
   // Get the pipeline.
   LoadShaderIndex load_shader = GetLoadShaderIndex(texture_key);
@@ -2014,6 +2067,7 @@ ID3D12Resource* D3D12TextureCache::D3D12Texture::GetOrCreate3DAs2DResource(
     REXGPU_ERROR("D3D12TextureCache: Failed to create 3D-as-2D wrapper resource");
     return nullptr;
   }
+  NameTexture(resource_2d.Get(), key(), desc, true);
 
   TextureKey key_2d = key();
   key_2d.depth_or_array_size_minus_1 = 0;
@@ -2156,6 +2210,8 @@ uint32_t D3D12TextureCache::FindOrCreateTextureDescriptor(D3D12Texture& texture,
                 "couldn't create a descriptor cache heap");
             return UINT32_MAX;
           }
+          ui::d3d12::util::SetObjectNameF(cache_heap.Get(), "texture srv cache page %u",
+                                          unsigned(srv_descriptor_cache_.size()));
           srv_descriptor_cache_.emplace_back(cache_heap.Get());
         }
       }

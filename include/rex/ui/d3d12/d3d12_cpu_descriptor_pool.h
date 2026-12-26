@@ -70,9 +70,13 @@ class D3D12CpuDescriptorPool : public std::enable_shared_from_this<D3D12CpuDescr
     size_t index_ = 0;
   };
 
+  // name: the pool's name in its heaps' object names (FH1 #1093), a string that outlives the pool.
   D3D12CpuDescriptorPool(const ui::d3d12::D3D12Provider& provider, D3D12_DESCRIPTOR_HEAP_TYPE type,
-                         uint32_t heap_size_log2)
-      : provider_(provider), type_(type), heap_size_log2_(heap_size_log2) {
+                         uint32_t heap_size_log2, const char* name = nullptr)
+      : provider_(provider),
+        type_(type),
+        heap_size_log2_(heap_size_log2),
+        name_(name ? name : "cpu descriptors") {
     assert_true(heap_size_log2 <= 31);
   }
   D3D12CpuDescriptorPool(const D3D12CpuDescriptorPool& pool) = delete;
@@ -101,6 +105,7 @@ class D3D12CpuDescriptorPool : public std::enable_shared_from_this<D3D12CpuDescr
   const ui::d3d12::D3D12Provider& provider_;
   D3D12_DESCRIPTOR_HEAP_TYPE type_;
   uint32_t heap_size_log2_;
+  const char* name_;
   std::vector<ID3D12DescriptorHeap*> heaps_;
   std::vector<size_t> freed_indices_;
   uint32_t last_heap_allocated_ = 0;

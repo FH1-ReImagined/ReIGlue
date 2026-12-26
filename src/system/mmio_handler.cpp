@@ -10,6 +10,8 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <utility>
 
@@ -364,6 +366,21 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p, DecodedLoadStore& decoded
 #endif  // REX_ARCH
 }
 
+namespace {
+// FH1 (#1176): TakeWriteFaultStats's counters. Constant-initialized (no init guard), so the fault
+// handler may update them inside a signal handler.
+struct WriteFaultStats {
+  std::atomic<uint64_t> count{0};
+  std::atomic<uint64_t> ns{0};
+};
+constinit WriteFaultStats write_fault_stats;
+}  // namespace
+
+void TakeWriteFaultStats(uint64_t* count, uint64_t* ns) {
+  *count = write_fault_stats.count.exchange(0, std::memory_order_relaxed);
+  *ns = write_fault_stats.ns.exchange(0, std::memory_order_relaxed);
+}
+
 bool MMIOHandler::ExceptionCallbackThunk(arch::Exception* ex, void* data) {
   return reinterpret_cast<MMIOHandler*>(data)->ExceptionCallback(ex);
 }
@@ -402,25 +419,36 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
     }
   }
   if (!range) {
-    // Recheck if the pages are still protected (race condition - another thread
-    // clears the watch we just hit).
-    // Do this under the lock so we don't introduce another race condition.
-    auto lock = global_critical_region_.Acquire();
-    memory::PageAccess cur_access;
-    size_t page_length = memory::page_size();
-    memory::QueryProtect(fault_host_address, page_length, cur_access);
-    if (cur_access != memory::PageAccess::kNoAccess &&
-        (!is_write || cur_access != memory::PageAccess::kReadOnly)) {
-      // Another thread has cleared this watch. Abort.
-      return true;
+    // FH1 (#1176): a resolved write fault and its time (TakeWriteFaultStats).
+    const auto fault_start = std::chrono::steady_clock::now();
+    bool handled = false;
+    {
+      // Recheck if the pages are still protected (race condition - another thread
+      // clears the watch we just hit).
+      // Do this under the lock so we don't introduce another race condition.
+      auto lock = global_critical_region_.Acquire();
+      memory::PageAccess cur_access;
+      size_t page_length = memory::page_size();
+      memory::QueryProtect(fault_host_address, page_length, cur_access);
+      if (cur_access != memory::PageAccess::kNoAccess &&
+          (!is_write || cur_access != memory::PageAccess::kReadOnly)) {
+        // Another thread has cleared this watch. Abort.
+        handled = true;
+      } else if (access_violation_callback_) {
+        // The address is not found within any range, so either a write watch or an
+        // actual access violation.
+        handled = access_violation_callback_(std::move(lock), access_violation_callback_context_,
+                                             fault_host_address, is_write);
+      }
     }
-    // The address is not found within any range, so either a write watch or an
-    // actual access violation.
-    if (access_violation_callback_) {
-      return access_violation_callback_(std::move(lock), access_violation_callback_context_,
-                                        fault_host_address, is_write);
+    if (handled && is_write) {
+      write_fault_stats.count.fetch_add(1, std::memory_order_relaxed);
+      write_fault_stats.ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - fault_start)
+                                                  .count()),
+                                     std::memory_order_relaxed);
     }
-    return false;
+    return handled;
   }
 
   auto rip = ex->pc();

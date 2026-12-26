@@ -37,7 +37,8 @@ class D3D12SubmissionTracker {
 
   // The queue may be null if it's going to be set dynamically. Will also take a
   // reference to the queue.
-  bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue);
+  // name: the fence's object name (FH1 #1093), or null.
+  bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, const char* name = nullptr);
   void Shutdown();
 
   // Will perform an ownership transfer if the queue is different than the

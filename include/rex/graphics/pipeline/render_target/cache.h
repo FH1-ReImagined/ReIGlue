@@ -192,9 +192,33 @@ class RenderTargetCache {
     bool valid = false;
   };
   void GetBindingPrediction(BindingPrediction& prediction) const;
+  // clear_view_on_owner: as Update with Fh1RequestClearViewOnOwner (the 4x view's depth as 1x).
   bool PredictUpdate(BindingPrediction& prediction, bool is_rasterization_done,
-                     reg::RB_DEPTHCONTROL normalized_depth_control,
-                     uint32_t normalized_color_mask) const;
+                     reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask,
+                     bool clear_view_on_owner = false) const;
+
+  // FH1 (1510, #1221; rex/graphics/fh1_clear_view.h): Direct3D's clear view drawn on its 1x owner.
+  // The implementation asks before Update for a draw its classifier accepted (a 4x depth-only
+  // window-space rectangle list on the half grid); Update then binds the depth target with the 1x
+  // key of the same base, pitch in tiles and format (the same EDRAM range: the view's pixels are
+  // 2x2 blocks of the owner's) where that 1x key owns some of the range already (Direct3D's 1x
+  // rectangles come first) and the 4x key none of it (a real 4x surface keeps its own clears), and
+  // says what it did through Fh1ClearViewOnOwner. Both are cleared after the draw.
+  void Fh1RequestClearViewOnOwner(bool request) {
+    fh1_clear_view_request_ = request;
+    fh1_clear_view_on_owner_ = false;
+  }
+  bool Fh1ClearViewRequested() const { return fh1_clear_view_request_; }
+  // Update's answer put back: by a reused Update (the full one's), and after the pipeline
+  // lookahead's walk.
+  void Fh1SetClearViewOnOwner(bool on_owner) { fh1_clear_view_on_owner_ = on_owner; }
+  bool Fh1ClearViewOnOwner() const { return fh1_clear_view_on_owner_; }
+  // The positions of the draw's vertices from the CPU's run of the vertex shader
+  // (DrawExtentEstimator::Fh1VertexPositions).
+  bool Fh1VertexPositions(const Shader& vertex_shader, fh1_clear_view::Vertex* out,
+                          uint32_t max_count, uint32_t& count_out) {
+    return draw_extent_estimator_.Fh1VertexPositions(vertex_shader, out, max_count, count_out);
+  }
 
  protected:
   RenderTargetCache(const RegisterFile& register_file, const memory::Memory& memory,
@@ -537,6 +561,9 @@ class RenderTargetCache {
   // changes, render targets created or dropped, the accumulated bindings reset, cache clears.
   uint64_t update_state_generation() const { return update_state_generation_; }
   void BumpUpdateStateGeneration() { ++update_state_generation_; }
+  // FH1 (1510): whether the key owns any tile of the range (its base relative, wrapping).
+  bool Fh1OwnsAnyOf(RenderTargetKey key, uint32_t start_tiles_base_relative,
+                    uint32_t length_tiles) const;
   // A reused Update: no transfers (the ranges are owned already), as the full one would leave.
   void ClearLastUpdateTransfers() {
     for (std::vector<Transfer>& transfers : last_update_transfers_) {
@@ -754,6 +781,10 @@ class RenderTargetCache {
 
   // FH1 (#45): see update_state_generation().
   uint64_t update_state_generation_ = 0;
+
+  // FH1 (1510): see Fh1RequestClearViewOnOwner.
+  bool fh1_clear_view_request_ = false;
+  bool fh1_clear_view_on_owner_ = false;
 };
 
 }  // namespace rex::graphics
