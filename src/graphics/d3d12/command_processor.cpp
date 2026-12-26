@@ -2813,15 +2813,19 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   void* pipeline_handle;
   ID3D12RootSignature* root_signature;
+  // A timed capture hold may expire during creation. Use one decision for the entire draw.
+  const bool force_sync = REXCVAR_GET(sync_pipeline_creation);
   if (!pipeline_cache_->ConfigurePipeline(
           vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
           normalized_depth_control, normalized_color_mask, bound_depth_and_color_render_target_bits,
-          bound_depth_and_color_render_target_formats, &pipeline_handle, &root_signature)) {
+          bound_depth_and_color_render_target_formats, force_sync, &pipeline_handle,
+          &root_signature)) {
     return false;
   }
-  if (REXCVAR_GET(async_shader_compilation) &&
+  if ((force_sync || REXCVAR_GET(async_shader_compilation)) &&
       pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
-    return true;
+    // After synchronous creation a null state means the pipeline failed.
+    return !force_sync;
   }
 
   // Update the textures - this may bind pipelines.

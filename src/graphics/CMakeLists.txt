@@ -18,6 +18,7 @@ set(REXGPU_XENOS_SOURCES
     # GPU system
     graphics_system.cpp
     command_processor.cpp
+    pipeline_sync.cpp
     fh1_native_shadow.cpp
     fh1_native_list.cpp
     fh1_gpu_profile.cpp

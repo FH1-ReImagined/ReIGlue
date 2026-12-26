@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <rex/cvar.h>
 
 // GPU Core
@@ -18,7 +20,8 @@ REXCVAR_DECLARE(bool, vsync);
 REXCVAR_DECLARE(bool, clear_memory_page_state);
 REXCVAR_DECLARE(bool, half_pixel_offset);
 REXCVAR_DECLARE(bool, async_shader_compilation);
-REXCVAR_DECLARE(bool, sync_pipeline_creation);
+// Capture hooks set this from the game and its timer while the GPU thread reads it.
+REXCVAR_DECLARE(std::atomic_bool, sync_pipeline_creation);
 
 // GPU Shader Storage
 REXCVAR_DECLARE(bool, store_shaders);

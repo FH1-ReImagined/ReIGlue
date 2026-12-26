@@ -340,6 +340,16 @@ add_executable(shader_prebuild_test shader_prebuild_test.cpp)
 target_include_directories(shader_prebuild_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME graphics.shader_prebuild COMMAND shader_prebuild_test)
 
+# 1320: real capture flag registration, accessed by guest/timer and GPU threads.
+add_executable(pipeline_sync_test pipeline_sync_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline_sync.cpp)
+target_include_directories(pipeline_sync_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(pipeline_sync_test PRIVATE rexruntime)
+set_target_properties(pipeline_sync_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME graphics.pipeline_sync COMMAND pipeline_sync_test)
+set_tests_properties(graphics.pipeline_sync PROPERTIES TIMEOUT 15)
+
 # The SPIR-V translator's switches for weak GPUs (1270), on hand-written microcode: off gives
 # the SPIR-V and keys of before, each switch only its change. Built from the plugin's translator
 # sources, as rexglue-shaders is (the plugin exports none of them); no GPU.

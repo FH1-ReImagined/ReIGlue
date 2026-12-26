@@ -1,0 +1,103 @@
+// CPU-only simulation of a cache miss or a hit on a pipeline already being built.
+#define REXCVAR_GET(name) (name)
+struct ID3D12RootSignature {};
+enum class State { Missing, Queued, Busy, Ready, Failed };
+
+struct Fixture {
+  bool async_shader_compilation = true;
+  bool sync_pipeline_creation = false;
+  struct {
+    bool enabled = true;
+    constexpr bool empty() const { return !enabled; }
+  } creation_threads_;
+  State state = State::Missing;
+  int waits = 0, draws = 0;
+  int* pixel_shader = &draws;
+  ID3D12RootSignature placeholder, real;
+  Fixture* pipeline_cache_ = this;
+
+  constexpr bool IsCreatingPipelines() { return state == State::Queued || state == State::Busy; }
+  constexpr void FinishPipelineCreation() {
+    ++waits;
+    state = State::Ready;
+  }
+  constexpr bool ConfigurePipeline(int, int, int, int, int, int, int, bool force_sync,
+                                   void** handle, ID3D12RootSignature** signature) {
+    // PRODUCTION_POLICY
+    if (state == State::Missing) {
+      state = use_async ? State::Queued : State::Ready;
+    }
+    *handle = this;
+    *signature = state == State::Ready ? &real : &placeholder;
+    sync_pipeline_creation = false;  // The timer may expire while creating the pipeline.
+    return true;
+  }
+  constexpr void* GetD3D12PipelineByHandle(void*) { return state == State::Ready ? this : nullptr; }
+  constexpr bool Draw() {
+    int vertex_shader_translation = 0, pixel_shader_translation = 0,
+        primitive_processing_result = 0;
+    int normalized_depth_control = 0, normalized_color_mask = 0;
+    int bound_depth_and_color_render_target_bits = 0,
+        bound_depth_and_color_render_target_formats = 0;
+    // PRODUCTION_DRAW
+    ++draws;
+    return root_signature == &real;
+  }
+};
+
+constexpr bool Check(State state, bool hold, int draws, int waits, bool success = true) {
+  Fixture f;
+  f.state = state;
+  f.sync_pipeline_creation = hold;
+  return f.Draw() == success && f.draws == draws && f.waits == waits;
+}
+
+static_assert(Check(State::Missing, false, 0, 0));
+static_assert(Check(State::Queued, false, 0, 0));
+static_assert(Check(State::Busy, false, 0, 0));
+static_assert(Check(State::Ready, false, 1, 0));
+static_assert(Check(State::Failed, false, 0, 0));
+static_assert(Check(State::Missing, true, 1, 0));
+static_assert(Check(State::Queued, true, 1, 1));
+static_assert(Check(State::Busy, true, 1, 1));
+static_assert(Check(State::Ready, true, 1, 0));
+static_assert(Check(State::Failed, true, 0, 0, false));
+
+constexpr bool CaptureBetweenOrdinaryDraws() {
+  Fixture f;
+  if (!f.Draw() || f.draws || f.state != State::Queued)
+    return false;
+  f.sync_pipeline_creation = true;
+  if (!f.Draw() || f.draws != 1 || f.waits != 1)
+    return false;
+  f.state = State::Missing;
+  return f.Draw() && f.draws == 1 && f.state == State::Queued;
+}
+static_assert(CaptureBetweenOrdinaryDraws());
+
+constexpr bool DirectDraw(bool async, bool workers, bool pixel_shader) {
+  Fixture f;
+  f.async_shader_compilation = async;
+  f.creation_threads_.enabled = workers;
+  if (!pixel_shader)
+    f.pixel_shader = nullptr;
+  return f.Draw() && f.draws == 1 && !f.waits;
+}
+static_assert(DirectDraw(false, true, true));
+static_assert(DirectDraw(true, false, true));
+static_assert(DirectDraw(true, true, false));
+
+// After disabling async draws, earlier draws can be queued or replay workers still busy.
+// A capture must wait for them and reject a failed pipeline even in that mode.
+constexpr bool CaptureWithAsyncOff(State state) {
+  Fixture f;
+  f.async_shader_compilation = false;
+  f.sync_pipeline_creation = true;
+  f.state = state;
+  if (state == State::Failed)
+    return !f.Draw() && !f.draws && !f.waits;
+  return f.Draw() && f.draws == 1 && f.waits == 1;
+}
+static_assert(CaptureWithAsyncOff(State::Queued));
+static_assert(CaptureWithAsyncOff(State::Busy));
+static_assert(CaptureWithAsyncOff(State::Failed));
