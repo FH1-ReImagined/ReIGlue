@@ -586,9 +586,15 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
       }
     }
     if_alpha_test_function_is_non_always.makeEndIf();
+    if (edram_fragment_shader_interlock_ && !features_.demote_to_helper_invocation) {
+      // The "always" path skips the test and keeps the incoming samples.
+      fsi_sample_mask_in_rt_0_alpha_tests = if_alpha_test_function_is_non_always.createMergePhi(
+          fsi_sample_mask_in_rt_0_alpha_tests, main_fsi_sample_mask_);
+    }
 
     // Alpha to coverage.
     if (edram_fragment_shader_interlock_ || output_fragment_sample_mask_ != spv::NoResult) {
+      spv::Id fsi_mask_with_coverage = spv::NoResult;
       id_vector_temp_.clear();
       id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantAlphaToMask));
       spv::Id alpha_to_mask = builder_->createLoad(
@@ -753,7 +759,7 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
         id_vector_temp_.push_back(block_alpha_to_coverage_msaa_4x.getId());
         alpha_to_coverage_mask = builder_->createOp(spv::OpPhi, type_uint_, id_vector_temp_);
         if (edram_fragment_shader_interlock_) {
-          fsi_sample_mask_in_rt_0_alpha_tests = alpha_to_coverage_mask;
+          fsi_mask_with_coverage = alpha_to_coverage_mask;
         } else {
           SpirvBuilder::IfBuilder alpha_to_coverage_kill_if(
               builder_->createBinOp(spv::OpIEqual, type_bool_, alpha_to_coverage_mask,
@@ -773,6 +779,12 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
         }
       }
       if_alpha_to_coverage_enabled.makeEndIf();
+      if (edram_fragment_shader_interlock_) {
+        // Demotion can discard a whole fragment, but coverage can drop individual
+        // samples and their deferred depth/stencil writes on either feature path.
+        fsi_sample_mask_in_rt_0_alpha_tests = if_alpha_to_coverage_enabled.createMergePhi(
+            fsi_mask_with_coverage, fsi_sample_mask_in_rt_0_alpha_tests);
+      }
     }
 
     if (edram_fragment_shader_interlock_) {
@@ -780,16 +792,10 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
       builder_->createBranch(block_fsi_rt_0_alpha_tests_rt_written_merge);
       spv::Block& block_fsi_rt_0_alpha_tests_rt_written_end = *builder_->getBuildPoint();
       builder_->setBuildPoint(block_fsi_rt_0_alpha_tests_rt_written_merge);
-      if (!features_.demote_to_helper_invocation) {
-        // The tests might have modified the sample mask via
-        // fsi_sample_mask_in_rt_0_alpha_tests.
-        id_vector_temp_.clear();
-        id_vector_temp_.push_back(fsi_sample_mask_in_rt_0_alpha_tests);
-        id_vector_temp_.push_back(block_fsi_rt_0_alpha_tests_rt_written_end.getId());
-        id_vector_temp_.push_back(main_fsi_sample_mask_);
-        id_vector_temp_.push_back(block_fsi_rt_0_alpha_tests_rt_written_head->getId());
-        main_fsi_sample_mask_ = builder_->createOp(spv::OpPhi, type_uint_, id_vector_temp_);
-      }
+      main_fsi_sample_mask_ = builder_->createQuadOp(
+          spv::OpPhi, type_uint_, fsi_sample_mask_in_rt_0_alpha_tests,
+          block_fsi_rt_0_alpha_tests_rt_written_end.getId(), main_fsi_sample_mask_,
+          block_fsi_rt_0_alpha_tests_rt_written_head->getId());
     }
   }
 
@@ -800,17 +806,18 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
   spv::Block* block_fsi_if_after_depth_stencil_merge = nullptr;
 
   if (edram_fragment_shader_interlock_) {
-    if (fsi_pixel_potentially_killed) {
-      if (features_.demote_to_helper_invocation) {
-        // Don't do anything related to writing to the EDRAM if the pixel was
-        // killed.
-        id_vector_temp_.clear();
-        // TODO(Triang3l): Use HelperInvocation volatile load on SPIR-V 1.6.
-        main_fsi_sample_mask_ = builder_->createTriOp(
-            spv::OpSelect, type_uint_,
-            builder_->createOp(spv::OpIsHelperInvocationEXT, type_bool_, id_vector_temp_),
-            const_uint_0_, main_fsi_sample_mask_);
-      }
+    if (fsi_pixel_potentially_killed && features_.demote_to_helper_invocation) {
+      // Don't write to the EDRAM if the pixel was killed.
+      id_vector_temp_.clear();
+      // TODO(Triang3l): Use HelperInvocation volatile load on SPIR-V 1.6.
+      main_fsi_sample_mask_ = builder_->createTriOp(
+          spv::OpSelect, type_uint_,
+          builder_->createOp(spv::OpIsHelperInvocationEXT, type_bool_, id_vector_temp_),
+          const_uint_0_, main_fsi_sample_mask_);
+    }
+    // The late path must enter the interlock even for zero coverage. It tests
+    // the mask inside FSI_DepthStencilTest and again before color writes.
+    if (fsi_pixel_potentially_killed && FSI_IsDepthStencilEarly()) {
       // Check the condition before the OpSelectionMerge, which must be the
       // penultimate instruction in a block.
       spv::Id pixel_not_killed =

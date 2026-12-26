@@ -377,6 +377,92 @@ bool FMulsAllNoContraction(const std::vector<uint32_t>& spirv, bool* any_fmul) {
   return all;
 }
 
+// Export RT0 so the interlock epilogue actually runs the alpha tests. Follow their masks
+// through the optional branches to the color and deferred depth/stencil sample checks.
+void CheckInterlockAlphaToMask(bool demote, bool writes_depth) {
+  Program program{"ps export oC0", xenos::ShaderType::kPixel, {}};
+  program.ucode.resize(writes_depth ? 9 : 6);
+  ExecEnd(writes_depth ? 2 : 1, 0, program.ucode.data());
+  VectorAlu(ucode::AluVectorOpcode::kMax, uint32_t(ucode::ExportRegister::kPSColor0), 1, 1, 0,
+            program.ucode.data() + 3);
+  program.ucode[3] |= 1u << 15;  // Export.
+  if (writes_depth) {
+    VectorAlu(ucode::AluVectorOpcode::kMax, uint32_t(ucode::ExportRegister::kPSDepth), 2, 2, 0,
+              program.ucode.data() + 6);
+    program.ucode[6] = (program.ucode[6] & ~(0xFu << 16)) | (1u << 15) | (1u << 16);
+  }
+  auto features = BaseFeatures();
+  features.fragment_shader_sample_interlock = true;
+  features.demote_to_helper_invocation = demote;
+  SpirvShaderTranslator translator(features, false, false, true);
+  const auto instructions =
+      Instructions(Translate(translator, program, DefaultModification(translator, program.type)));
+  std::map<uint32_t, const Instruction*> defs;
+  auto constant = [&](uint32_t id) {
+    const Instruction& value = *defs.at(id);
+    CHECK(value.opcode == spv::OpConstant && value.words.size() == 4);
+    return value.words[3];
+  };
+  uint32_t mask = 0, checked = 0, original = 0, sample_bits = 0;
+  uint32_t merges = 0;
+  bool began = false, helper_checked = false;
+  for (const Instruction& instruction : instructions) {
+    const auto& w = instruction.words;
+    bool result = false, type = false;
+    spv::HasResultAndType(spv::Op(instruction.opcode), &result, &type);
+    if (result && type)
+      defs[w[2]] = &instruction;
+    if (instruction.opcode == spv::OpBeginInvocationInterlockEXT)
+      began = true;
+    // The 1x, 2x and 4x branches each end in a selection on an alpha threshold.
+    if (!mask && instruction.opcode == spv::OpPhi && w.size() == 9 && defs.count(w[3]) &&
+        defs.at(w[3])->opcode == spv::OpSelect) {
+      const auto& first = defs.at(w[3])->words;
+      CHECK(defs.at(first[3])->opcode == spv::OpFOrdGreaterThanEqual);
+      CHECK(defs.at(w[5])->opcode == spv::OpSelect && defs.at(w[7])->opcode == spv::OpSelect);
+      mask = w[2];
+      checked = original = first[4];
+      if (!demote) {
+        // Alpha test disabled ("always") must retain the incoming mask.
+        CHECK(defs.at(checked)->opcode == spv::OpPhi);
+        const auto& test = defs.at(checked)->words;
+        CHECK(test.size() == 7 && defs.at(test[3])->opcode == spv::OpSelect);
+        original = test[5];
+        const auto& select = defs.at(test[3])->words;
+        CHECK(select[4] == original && constant(select[5]) == 0);
+      }
+    }
+    if (!mask)
+      continue;
+    if (instruction.opcode == spv::OpPhi && w.size() == 7 && w[3] == mask) {
+      // Coverage off retains the alpha test result. RT0 unwritten retains the original.
+      CHECK(w[5] == (merges ? original : checked));
+      ++merges;
+      mask = w[2];
+    }
+    if (instruction.opcode == spv::OpSelect &&
+        defs.at(w[3])->opcode == spv::OpIsHelperInvocationEXT) {
+      CHECK(demote && w[5] == mask && constant(w[4]) == 0);
+      helper_checked = true;
+      mask = w[2];
+    }
+    // Even a zero mask must enter the interlock before skipping late depth and color.
+    if (instruction.opcode == spv::OpBranchConditional)
+      CHECK(began);
+    if (!writes_depth && instruction.opcode == spv::OpBitwiseAnd && w[3] == mask) {
+      uint32_t bit = constant(w[4]);
+      if (std::has_single_bit(bit))
+        sample_bits |= bit;
+    }
+    if (sample_bits == 0xFF ||
+        (writes_depth && instruction.opcode == spv::OpINotEqual && w[3] == mask)) {
+      CHECK(began && merges == 2 && helper_checked == demote);
+      return;
+    }
+  }
+  CHECK(false);  // No sample checks fed by alpha to coverage.
+}
+
 // The float additions, subtractions and multiplications computed from the fragment's depth
 // (gl_FragCoord.z), and whether each is decorated NoContraction.
 std::vector<bool> DepthArithmeticNoContraction(const std::vector<uint32_t>& spirv) {
@@ -1022,6 +1108,11 @@ int main(int argc, char** argv) {
     } else {
       CHECK(CountGlsl(program_off, GLSLstd450NMin) > 0);
     }
+  }
+
+  for (bool demote : {true, false}) {
+    CheckInterlockAlphaToMask(demote, false);
+    CheckInterlockAlphaToMask(demote, true);
   }
 
   // Fragment shader interlock does the depth test in every pixel shader; fast pixel math must
