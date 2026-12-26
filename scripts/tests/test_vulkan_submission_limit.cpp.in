@@ -26,6 +26,7 @@ struct Recorder {
 
   bool EndSubmission(bool) {
     assert(submission_open_ && !active_occlusion_query_.valid);
+    assert(fh1_draws_in_submission == recorded);
     last_split = recorded;
     recorded = 0;
     submission_open_ = false;
@@ -39,12 +40,47 @@ struct Recorder {
     return true;
   }
 
-  void Issue(bool copy = false) {
+  void Fh1NoteResolve(unsigned, unsigned) {
+    @NOTE@
+  }
+
+  bool resolve_ok = true;
+  bool Resolve(int, int, int, unsigned&, unsigned&) { return resolve_ok; }
+  bool Readback() {
+    auto* render_target_cache_ = this;
+    int dummy = 0;
+    int *memory_ = &dummy, *shared_memory_ = &dummy, *texture_cache_ = &dummy;
+    unsigned written_address = 0, written_length = 0;
+    @READBACK@
+    return true;
+  }
+
+  enum class Step { kDraw, kCopy, kReadback, kSkip, kRetry, kRestart, kResize };
+  void Issue(Step step = Step::kDraw) {
     @COUNT@
-    if (copy) {
+    if (step == Step::kCopy || step == Step::kReadback) {
       @COPY@;
+      if (step == Step::kReadback) {
+        if (!Readback())
+          return;
+      } else {
+        unsigned written_address = 0, written_length = 0;
+        bool resolved = resolve_ok;
+        @RESOLVE@
+        if (!resolved)
+          return;
+      }
     } else {
       @DRAW@;
+      if (step == Step::kSkip)
+        return;  // Primitive processing produced no host vertices.
+      if (step == Step::kRestart || step == Step::kResize)
+        EndSubmission(false);  // Wait for the current submission.
+      if (step == Step::kRetry || step == Step::kRestart)
+        @DRAW@;
+      if (step == Step::kResize)
+        @RESUME@;
+      @EMITTED@
     }
     ++recorded;
     if (fh1_draws_in_submission != recorded) {
@@ -52,17 +88,15 @@ struct Recorder {
       std::exit(1);
     }
   }
-
-  void Retry() { @DRAW@; }
-  void Resume() { @RESUME@; }
 };
 
 int main() {
+  using Step = Recorder::Step;
   for (int setting : {-1, 0, 1, 100, 250, 1000}) {
     const uint32_t limit = setting < 0 ? 100 : uint32_t(setting);
     Recorder r{setting};
     for (uint32_t i = 0; i < 2001; ++i) {
-      r.Issue(i % 3 == 1);
+      r.Issue(i % 3 == 1 ? Step::kCopy : Step::kDraw);
       assert(r.recorded == (limit ? i % limit + 1 : i + 1));
       if (limit && i >= limit)
         assert(r.last_split == limit);
@@ -71,19 +105,35 @@ int main() {
   Recorder r{1};
   r.BeginSubmission(true);  // A query can open a submission before the first draw.
   assert(r.fh1_draws_in_submission == 0);
-  r.Issue(true);
+  r.Issue(Step::kCopy);
   r.active_occlusion_query_.valid = true;
   r.Issue();
   assert(r.recorded == 2);
   r.active_occlusion_query_.valid = false;
   r.Issue();
   assert(r.last_split == 2 && r.recorded == 1);
-  r.Retry();  // Sampler retry in the same submission does not count twice.
-  assert(r.fh1_draws_in_submission == 1);
-  r.EndSubmission(false);
-  r.Retry();  // Sampler retry after waiting on the current submission.
-  assert(r.fh1_draws_in_submission == 1);
-  r.EndSubmission(false);
-  r.Resume();  // An AO resize can also end a submission in the middle of a draw.
-  assert(r.fh1_draws_in_submission == 1);
+
+  Recorder dropped{-1};
+  dropped.Issue(Step::kSkip);
+  for (int i = 0; i < 100; ++i)
+    dropped.Issue();
+  assert(dropped.fh1_split_count.splits() == 0 && dropped.recorded == 100);
+
+  Recorder waits{0};
+  waits.Issue(Step::kRetry);  // A wait on an older submission leaves this one open.
+  waits.Issue(Step::kRestart);
+  assert(waits.last_split == 1 && waits.recorded == 1);
+  waits.Issue(Step::kResize);
+  assert(waits.last_split == 1 && waits.recorded == 1);
+  assert(waits.fh1_split_count.splits() == 0);
+
+  for (auto copy : {Step::kCopy, Step::kReadback}) {
+    Recorder resolve{1};
+    resolve.resolve_ok = false;
+    resolve.Issue(copy);
+    resolve.resolve_ok = true;
+    resolve.Issue(copy);
+    assert(resolve.fh1_split_count.splits() == 0 && resolve.recorded == 1);
+    resolve.EndSubmission(false);
+  }
 }

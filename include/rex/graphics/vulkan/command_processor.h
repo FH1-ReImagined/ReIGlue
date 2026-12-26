@@ -543,9 +543,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   // resources and, if needed, starting capturing - is opened if pending (as
   // opposed to simply resuming after mid-frame synchronization). Returns
   // whether a submission is open currently and the device is not lost.
-  // starts_with_draw counts the draw or resolve that opens a new submission.
-  // Re-entering an already open submission (a sampler retry) leaves its count alone.
-  bool BeginSubmission(bool is_guest_command, bool starts_with_draw = false);
+  bool BeginSubmission(bool is_guest_command);
   // If is_swap is true, a full frame is closed - with, if needed, cache
   // clearing and stopping capturing. Returns whether the submission was done
   // successfully, if it has failed, leaves it open.

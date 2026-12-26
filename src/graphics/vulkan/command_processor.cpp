@@ -7379,11 +7379,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       REXGPU_INFO("{}", fh1_submission_watch::SplitLine("Vulkan", held, limit, fh1_split_count));
     }
   }
-  // A draw after a split belongs to the next submission. BeginSubmission counts
-  // it when that submission opens, including a resolve or a retry after a wait.
-  if (submission_open_) {
-    ++fh1_draws_in_submission;
-  }
   const RegisterFile& regs = *register_file_;
   (void)index_buffer_info;
   auto draw_fail = [&](const char* stage) {
@@ -7424,7 +7419,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // Test hook (FORZA_TEST_GPU_HANG_AT_FRAME): from the 50th draw of a submission of that frame
   // on, the GPU waits for an event never set (outside a render pass, as Vulkan wants).
   if (fh1_breadcrumbs.hang_event && !fh1_test_hang_done && TestGpuHangFrame() &&
-      frame_current_ >= TestGpuHangFrame() && fh1_draws_in_submission >= 50 && submission_open_) {
+      frame_current_ >= TestGpuHangFrame() && fh1_draws_in_submission + 1 >= 50 && submission_open_) {
     fh1_test_hang_done = true;
     EndRenderPass();
     deferred_command_buffer_.CmdFh1TestHang();
@@ -7528,7 +7523,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // before the awaiting may be referencing objects destroyed by
   // CompletedSubmissionUpdated.
   for (uint32_t i = 0; i < 2; ++i) {
-    if (!BeginSubmission(true, /*starts_with_draw=*/true)) {
+    if (!BeginSubmission(true)) {
       return draw_fail("begin_submission");
     }
 
@@ -8331,6 +8326,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     deferred_command_buffer_.CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
                                               0, 0, 0);
   }
+  // Only now is the draw recorded. Setup may skip it or resume in another submission.
+  ++fh1_draws_in_submission;
   // FH1 (#551): the draw's number, written by the GPU once issued and once finished.
   if (fh1_breadcrumbs_on) {
     // FH1 (#1131): how it was drawn, for the report's list of the draws after the unfinished one.
@@ -8754,7 +8751,7 @@ bool VulkanCommandProcessor::IssueCopy() {
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
-  if (!BeginSubmission(true, /*starts_with_draw=*/true)) {
+  if (!BeginSubmission(true)) {
     return false;
   }
   Fh1GpuZoneScope gpu_zone(deferred_command_buffer_, Fh1GpuProfile::kResolve);
@@ -9118,6 +9115,8 @@ void VulkanCommandProcessor::Fh1TestAidsSwap() {
 // part, which the HUD's shaders assume for every screen texture. Recorded in the texture cache
 // the HUD samples from (the scene's copy at another scale is mirrored there in full, too).
 void VulkanCommandProcessor::Fh1NoteResolve(uint32_t address, uint32_t length) {
+  // Both copy paths reach here on success, before readback can close this submission.
+  ++fh1_draws_in_submission;
   if (!fh1_split_enabled_ || !length) return;
   VulkanTextureCache* hud_textures =
       fh1_native_hud_active_ || !fh1_other_textures_ ? texture_cache_.get() : fh1_other_textures_.get();
@@ -10763,7 +10762,7 @@ bool VulkanCommandProcessor::CanEndSubmissionImmediately() const {
           !(waits && (creating(pipeline_cache_.get()) || creating(fh1_other_pipelines_.get()))));
 }
 
-bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command, bool starts_with_draw) {
+bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -10816,7 +10815,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command, bool starts_
 
   if (!submission_open_) {
     submission_open_ = true;
-    fh1_draws_in_submission = starts_with_draw ? 1 : 0;
+    fh1_draws_in_submission = 0;
 
     // Start a new deferred command buffer - will submit it to the real one in
     // the end of the submission (when async pipeline object creation requests

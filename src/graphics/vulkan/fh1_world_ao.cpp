@@ -678,9 +678,7 @@ bool VulkanCommandProcessor::Fh1WorldAoBeforeDraw(const Shader* pixel_shader,
   // caller must stop this draw instead of recording into a closed submission.
   const auto resources = ao_policy::PrepareResourcesForDraw(
       [&] { return Fh1WorldAoResources(width, height); },
-      [&] { return submission_open_; },
-      [&] { return BeginSubmission(false, /*starts_with_draw=*/true); },
-      [&] {
+      [&] { return submission_open_; }, [&] { return BeginSubmission(false); }, [&] {
         // The old texture request marked the submission just completed. Mark these images
         // for the resumed submission and reacquire the depth view before recording.
         texture_cache_->RequestTextures(used_texture_mask);
