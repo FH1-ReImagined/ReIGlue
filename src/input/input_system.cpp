@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -69,6 +70,10 @@ struct InputSystemSync {
 
 std::mutex g_input_systems_mutex;
 std::unordered_map<const InputSystem*, std::unique_ptr<InputSystemSync>> g_input_systems;
+
+// 1800: the guest timer samples this thread's counter around an SDK read (FH1 #187).
+// Count the initial acquisition only. Recursive calls and device I/O stay outside it.
+thread_local uint64_t get_state_lock_ns = 0;
 
 std::unique_lock<std::recursive_mutex> LockInputSystem(const InputSystem* system) {
   InputSystemSync* sync = nullptr;
@@ -375,7 +380,10 @@ void InputSystem::UpdateConnectedUser(uint32_t user_index, bool connected) {
 
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
+  const auto start = std::chrono::steady_clock::now();
   auto lock = LockInputSystem(this);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  get_state_lock_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
 
   // A dialog owns the controller.
   if (ui_input_blockers_.load() > 0) {
@@ -759,6 +767,11 @@ extern "C" FORZA_TRIGGER_EXPORT uint32_t ForzaInputWheelUsers() {
   }
   auto* input = dynamic_cast<rex::input::InputSystem*>(kernel->emulator()->input_system());
   return input ? input->WheelUsers() : 0;
+}
+
+// Cumulative wall time in GetState's initial LockInputSystem, including lookup and scheduling.
+extern "C" FORZA_TRIGGER_EXPORT uint64_t ForzaInputGetStateLockNs() {
+  return rex::input::get_state_lock_ns;
 }
 
 // Optional, read-only bridge: no class layout/vtable change and no enumeration on its caller.
