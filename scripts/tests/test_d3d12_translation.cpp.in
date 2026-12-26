@@ -131,7 +131,8 @@ void Check(bool pause_pixel) {
   assert(cache.Prepare(&b, processor));
   thread.join();
   assert(worker.root_signature == &cache.roots[1] && a.root_signature == worker.root_signature);
-  assert(processor.root_signature == &cache.roots[2] && b.root_signature == processor.root_signature);
+  assert(processor.root_signature == &cache.roots[2] &&
+         b.root_signature == processor.root_signature);
 
   Translation bad_vs, bad_ps;
   bad_vs.fail = bad_ps.fail = true;

@@ -36,7 +36,8 @@ bool D3D12PrimitiveProcessor::Initialize() {
   frame_index_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
       command_processor_.GetD3D12Provider(),
       std::max(size_t(kMinRequiredConvertedIndexBufferSize),
-               ui::GraphicsUploadBufferPool::kDefaultPageSize));
+               ui::GraphicsUploadBufferPool::kDefaultPageSize),
+      "converted index upload");
   return true;
 }
 
@@ -103,6 +104,7 @@ bool D3D12PrimitiveProcessor::InitializeBuiltinIndexBuffer(
         size_bytes);
     return false;
   }
+  ui::d3d12::util::SetObjectName(draw_resource.Get(), "builtin index buffer");
   Microsoft::WRL::ComPtr<ID3D12Resource> upload_resource;
   if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesUpload,
                                              provider.GetHeapFlagCreateNotZeroed(), &resource_desc,
@@ -114,6 +116,7 @@ bool D3D12PrimitiveProcessor::InitializeBuiltinIndexBuffer(
         size_bytes);
     return false;
   }
+  ui::d3d12::util::SetObjectName(upload_resource.Get(), "builtin index upload");
 
   D3D12_RANGE upload_read_range = {};
   void* mapping;

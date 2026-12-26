@@ -39,5 +39,14 @@ def test_capture_sync():
         subprocess.run([compiler, *args], cwd=directory, timeout=60, check=True)
 
 
+def test_submission_drains_before_reading_worker_flush_flag():
+    # A worker can finish a shader while the processor is draining the creation queue.
+    cache = (D3D12 / "pipeline_cache.cpp").read_text(encoding="utf-8")
+    end = cache.split("void PipelineCache::EndSubmission() {", 1)[1].split("\n}", 1)[0]
+    end = "\n".join(line.split("//", 1)[0] for line in end.splitlines())
+    assert end.index("FinishPipelineCreation();") < end.index("shader_storage_file_flush_needed_")
+
+
 if __name__ == "__main__":
     test_capture_sync()
+    test_submission_drains_before_reading_worker_flush_flag()

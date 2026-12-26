@@ -12,10 +12,12 @@
 #include <rex/assert.h>
 #include <rex/logging.h>
 #include <rex/ui/d3d12/d3d12_submission_tracker.h>
+#include <rex/ui/d3d12/d3d12_util.h>
 
 namespace rex::ui::d3d12 {
 
-bool D3D12SubmissionTracker::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) {
+bool D3D12SubmissionTracker::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
+                                        const char* name) {
   Shutdown();
   fence_completion_event_ = CreateEvent(nullptr, FALSE, FALSE, nullptr);
   if (!fence_completion_event_) {
@@ -29,6 +31,9 @@ bool D3D12SubmissionTracker::Initialize(ID3D12Device* device, ID3D12CommandQueue
     REXLOG_ERROR("D3D12SubmissionTracker: Failed to create the fence");
     Shutdown();
     return false;
+  }
+  if (name) {
+    util::SetObjectName(fence_.Get(), name);
   }
   queue_ = queue;
   submission_signal_queued_ = submission_current_ - 1;

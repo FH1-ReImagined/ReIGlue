@@ -782,6 +782,9 @@ void PipelineCache::ShutdownShaderStorage() {
 }
 
 void PipelineCache::EndSubmission() {
+  // Queued translation can still set shader_storage_file_flush_needed_ and enqueue
+  // its shader. Finish that work before reading or clearing the flush flags.
+  FinishPipelineCreation();
   if (shader_storage_file_flush_needed_ || pipeline_storage_file_flush_needed_) {
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
@@ -796,7 +799,6 @@ void PipelineCache::EndSubmission() {
     shader_storage_file_flush_needed_ = false;
     pipeline_storage_file_flush_needed_ = false;
   }
-  FinishPipelineCreation();
 }
 
 void PipelineCache::FinishPipelineCreation() {

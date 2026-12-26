@@ -131,3 +131,18 @@ constexpr bool DirectDraw(bool async, bool workers, bool pixel_shader) {
 static_assert(DirectDraw(false, true, true));
 static_assert(DirectDraw(true, false, true));
 static_assert(DirectDraw(true, true, false));
+
+// After disabling async draws, earlier draws can be queued or replay workers still busy.
+// A capture must wait for them and reject a failed pipeline even in that mode.
+constexpr bool CaptureWithAsyncOff(State state) {
+  Fixture f;
+  f.async_shader_compilation = false;
+  f.sync_pipeline_creation = true;
+  f.state = state;
+  if (state == State::Failed)
+    return !f.Draw() && !f.draws && !f.waits;
+  return f.Draw() && f.draws == 1 && f.waits == 1;
+}
+static_assert(CaptureWithAsyncOff(State::Queued));
+static_assert(CaptureWithAsyncOff(State::Busy));
+static_assert(CaptureWithAsyncOff(State::Failed));

@@ -16,6 +16,8 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/graphics/fh1_gpu_profile.h>
+#include <rex/graphics/uninitialized_allocator.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/api.h>
 #include <rex/graphics/vulkan/fh1_dlss.h>
@@ -38,6 +40,12 @@ class DeferredCommandBuffer {
   DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
                         size_t initial_size_bytes = 1024 * 1024);
 
+  // FH1 (#607, patch 1470): a command stream. It grows without zeroing the new words: every
+  // command writes the fields its replay reads (WriteCommand's caller); the padding between and
+  // after them is never read. uintmax_t to ensure uint64_t and pointer alignment of all
+  // structures.
+  using Stream = std::vector<uintmax_t, UninitializedAllocator<uintmax_t>>;
+
   void Reset();
   void CmdFh1Dlss(Fh1Dlss* effect, VkImage src, VkImage dst) {
     auto& args = *reinterpret_cast<ArgsFh1Dlss*>(
@@ -50,6 +58,12 @@ class DeferredCommandBuffer {
     auto& args = *reinterpret_cast<ArgsVkBlitImage*>(
         WriteCommand(Command::kVkBlitImage, sizeof(ArgsVkBlitImage)));
     args.src = src; args.dst = dst; args.region = region;
+  }
+  void CmdVkCopyImage(PFN_vkCmdCopyImage copy, VkImage src, VkImage dst,
+                      const VkImageCopy& region) {
+    auto& args = *reinterpret_cast<ArgsVkCopyImage*>(
+        WriteCommand(Command::kVkCopyImage, sizeof(ArgsVkCopyImage)));
+    args = {copy, src, dst, region};
   }
   // A square cube view is populated from an integer-stride 2D-array resolve.
   void CmdFh1NativeCubeBlit(VkImage src, VkImage dst, const VkImageBlit& region) {
@@ -124,23 +138,21 @@ class DeferredCommandBuffer {
     fh1_write_hooks_.zone_pending = false;
   }
   uint16_t SetFh1GpuZone(uint16_t zone) {
-    const uint16_t previous = fh1_gpu_zone_;
-    fh1_gpu_zone_ = zone;
-    // A zone left without commands of its own back to the marked one needs no timestamp.
-    fh1_write_hooks_.zone_pending = fh1_gpu_profile_ != nullptr && zone != fh1_gpu_zone_marked_;
-    return previous;
+    return fh1_gpu_zones_.Set(zone, fh1_gpu_profile_ != nullptr, fh1_write_hooks_.zone_pending);
   }
   // The profile wrote a timestamp starting `zone`.
   void Fh1GpuZoneMarked(uint16_t zone) {
-    fh1_gpu_zone_marked_ = zone;
-    fh1_write_hooks_.zone_pending = false;
+    fh1_gpu_zones_.Marked(zone, fh1_write_hooks_.zone_pending);
   }
-  uint16_t fh1_gpu_zone() const { return fh1_gpu_zone_; }
+  uint16_t fh1_gpu_zone() const { return fh1_gpu_zones_.zone(); }
   Fh1GpuProfile* fh1_gpu_profile() const { return fh1_gpu_profile_; }
   bool fh1_gpu_profiling() const { return fh1_gpu_profile_ != nullptr; }
   // FH1 (0670): a timestamp before the next command even in the same zone (the pass ledger's
-  // tag changed), and the words recorded so far (both streams).
-  void Fh1ForceGpuZoneMark() { fh1_write_hooks_.zone_pending = fh1_gpu_profile_ != nullptr; }
+  // tag changed; 1440: kept through zone scopes that open and close before it,
+  // Fh1GpuZoneTracker::Force), and the words recorded so far (both streams).
+  void Fh1ForceGpuZoneMark() {
+    fh1_gpu_zones_.Force(fh1_gpu_profile_ != nullptr, fh1_write_hooks_.zone_pending);
+  }
   size_t Fh1RecordedWords() const { return command_stream_.size() + hoisted_stream_.size(); }
   // FH1 (#640): the stencil bit masks of render target transfers (render_target_cache.cpp).
   void CmdFh1FillBuffer(PFN_vkCmdFillBuffer fill, VkBuffer buffer, VkDeviceSize offset,
@@ -176,8 +188,8 @@ class DeferredCommandBuffer {
 
   // The recorded commands, taken out for another thread to execute (threaded submission).
   struct Streams {
-    std::vector<uintmax_t> main;
-    std::vector<uintmax_t> hoisted;
+    Stream main;
+    Stream hoisted;
     bool native_upscale = false;
   };
   // Swaps the recorded commands with `streams` (normally empty ones, whose allocations are
@@ -542,6 +554,7 @@ class DeferredCommandBuffer {
   enum class Command {
     kFh1Dlss,
     kVkBlitImage,
+    kVkCopyImage,
     kFh1NativeCubeBlit,
     kVkBeginRenderPass,
     kVkBeginQuery,
@@ -589,6 +602,11 @@ class DeferredCommandBuffer {
     Fh1Dlss* effect;
     VkImage src, dst;
     Fh1Dlss::FrameInput input;
+  };
+  struct ArgsVkCopyImage {
+    PFN_vkCmdCopyImage copy;
+    VkImage src, dst;
+    VkImageCopy region;
   };
   struct ArgsVkBlitImage {
     VkImage src, dst;
@@ -846,31 +864,21 @@ class DeferredCommandBuffer {
 
   const VulkanCommandProcessor& command_processor_;
 
-  // uintmax_t to ensure uint64_t and pointer alignment of all structures.
-  std::vector<uintmax_t> command_stream_;
-  std::vector<uintmax_t> hoisted_stream_;
-  std::vector<uintmax_t>* write_stream_ = &command_stream_;
+  Stream command_stream_;
+  Stream hoisted_stream_;
+  Stream* write_stream_ = &command_stream_;
+  // FH1 (#607, patch 1470): fh1_deferred_stream_fill's byte for the new words (-1: none), read at
+  // each Reset (DeferredStreamFillByte; a test setting).
+  int fh1_fill_byte_ = -1;
   bool native_upscale_ = false;
   const Fh1Breadcrumbs* fh1_breadcrumbs_ = nullptr;
   Fh1Work fh1_work_;
   Fh1GpuProfile* fh1_gpu_profile_ = nullptr;
-  uint16_t fh1_gpu_zone_ = 0;
-  uint16_t fh1_gpu_zone_marked_ = 0;
+  Fh1GpuZoneTracker fh1_gpu_zones_;
   Fh1WriteHooks fh1_write_hooks_;
 };
 
-// FH1 (#640): the zone of the commands recorded in a scope.
-class Fh1GpuZoneScope {
- public:
-  Fh1GpuZoneScope(DeferredCommandBuffer& commands, uint16_t zone)
-      : commands_(commands), previous_(commands.SetFh1GpuZone(zone)) {}
-  ~Fh1GpuZoneScope() { commands_.SetFh1GpuZone(previous_); }
-  Fh1GpuZoneScope(const Fh1GpuZoneScope&) = delete;
-  Fh1GpuZoneScope& operator=(const Fh1GpuZoneScope&) = delete;
-
- private:
-  DeferredCommandBuffer& commands_;
-  uint16_t previous_;
-};
+// FH1 (#640): the zone of the commands recorded in a scope (rex/graphics/fh1_gpu_profile.h, 1085).
+using Fh1GpuZoneScope = Fh1GpuZoneScopeOf<DeferredCommandBuffer>;
 
 }  // namespace rex::graphics::vulkan

@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -108,6 +109,17 @@ class MnkInputDriver final : public InputDriver,
   // Guest thread to UI thread. The queued flag coalesces the posts.
   std::atomic<bool> mouse_capture_requested_{false};
   std::atomic<bool> mouse_capture_update_queued_{false};
+
+  // What a queued capture update reaches the driver through. The guest thread
+  // posts the update without holding state_mutex_ (QueueMouseCaptureUpdate), so
+  // one can reach the UI thread's queue after DetachFromWindow has run it out.
+  // DetachFromWindow clears `driver` on the UI thread, where the updates run, and
+  // such a late update then does nothing.
+  struct CaptureLink {
+    MnkInputDriver* driver;
+  };
+  // Replaced on attach and taken on detach under state_mutex_.
+  std::shared_ptr<CaptureLink> capture_link_;
 
   std::atomic<bool> has_focus_{true};
 

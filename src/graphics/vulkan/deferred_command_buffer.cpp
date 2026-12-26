@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/vulkan/command_processor.h>
@@ -37,6 +38,7 @@ void DeferredCommandBuffer::Reset() {
   hoisted_stream_.clear();
   native_upscale_ = false;
   write_stream_ = &command_stream_;
+  fh1_fill_byte_ = DeferredStreamFillByte(REXCVAR_GET(fh1_deferred_stream_fill));
 }
 
 size_t DeferredCommandBuffer::CmdHoistPoint() {
@@ -88,6 +90,11 @@ VkCommandBuffer DeferredCommandBuffer::ExecuteStream(VkCommandBuffer command_buf
         } else {
           args.effect->Execute(command_buffer, args.src, args.dst, args.input);
         }
+      } break;
+      case Command::kVkCopyImage: {
+        const auto& args = *reinterpret_cast<const ArgsVkCopyImage*>(stream);
+        args.copy(command_buffer, args.src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, args.dst,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &args.region);
       } break;
       case Command::kVkBlitImage: {
         const auto& args = *reinterpret_cast<const ArgsVkBlitImage*>(stream);
@@ -538,7 +545,7 @@ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering
 
 void DeferredCommandBuffer::Fh1GpuZoneMark() {
   fh1_write_hooks_.zone_pending = false;
-  fh1_gpu_profile_->Mark(*this, fh1_gpu_zone_);
+  fh1_gpu_profile_->Mark(*this, fh1_gpu_zones_.zone());
 }
 
 void DeferredCommandBuffer::Fh1WriteHook(Command command) {
@@ -578,6 +585,7 @@ void DeferredCommandBuffer::Fh1CountWork(Command command) {
     case Command::kVkCopyBufferToImage:
     case Command::kVkCopyQueryPoolResults:
     case Command::kVkBlitImage:
+    case Command::kVkCopyImage:
     case Command::kFh1NativeCubeBlit:
     case Command::kVkClearColorImage:
     case Command::kFh1FillBuffer:
@@ -637,9 +645,15 @@ void* DeferredCommandBuffer::WriteCommand(Command command, size_t arguments_size
   }
   size_t arguments_size_elements =
       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);
-  std::vector<uintmax_t>& stream = *write_stream_;
+  Stream& stream = *write_stream_;
   size_t offset = stream.size();
+  // FH1 (#607, patch 1470): the new words are not zeroed (Stream); fh1_deferred_stream_fill (a
+  // test setting) zeroes them as before, to measure that, or fills them with 0xCD bytes.
   stream.resize(offset + kCommandHeaderSizeElements + arguments_size_elements);
+  if (fh1_fill_byte_ >= 0) [[unlikely]] {
+    std::memset(stream.data() + offset, fh1_fill_byte_,
+                sizeof(uintmax_t) * (kCommandHeaderSizeElements + arguments_size_elements));
+  }
   CommandHeader& header = *reinterpret_cast<CommandHeader*>(stream.data() + offset);
   header.command = command;
   header.arguments_size_elements = uint32_t(arguments_size_elements);

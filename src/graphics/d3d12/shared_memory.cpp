@@ -21,6 +21,9 @@
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
+#include "../fh1_frame_cost.h"
+#include "../fh1_frame_cost_csv.h"
+
 REXCVAR_DEFINE_BOOL(d3d12_tiled_shared_memory, true, "GPU/D3D12",
                     "Use tiled shared memory on D3D12")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -78,6 +81,10 @@ bool D3D12SharedMemory::Initialize() {
       return false;
     }
   }
+  // FH1 (#1093): the names of the buffer and its tile heaps say which guest memory they hold.
+  ui::d3d12::util::SetObjectNameF(
+      buffer_, "shared memory %uM %s", unsigned(kBufferSize >> 20),
+      host_gpu_memory_sparse_granularity_log2() != UINT32_MAX ? "tiled" : "committed");
   buffer_gpu_address_ = buffer_->GetGPUVirtualAddress();
   buffer_uav_writes_commit_needed_ = false;
 
@@ -92,6 +99,7 @@ bool D3D12SharedMemory::Initialize() {
     Shutdown();
     return false;
   }
+  ui::d3d12::util::SetObjectName(buffer_descriptor_heap_, "shared memory view heap");
   buffer_descriptor_heap_start_ = buffer_descriptor_heap_->GetCPUDescriptorHandleForHeapStart();
   ui::d3d12::util::CreateBufferRawSRV(
       device,
@@ -135,8 +143,9 @@ bool D3D12SharedMemory::Initialize() {
       buffer_, DXGI_FORMAT_R32G32B32A32_UINT, kBufferSize >> 4);
 
   upload_buffer_pool_ = std::make_unique<ui::d3d12::D3D12UploadBufferPool>(
-      provider, rex::align(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
-                           size_t(1) << page_size_log2()));
+      provider,
+      rex::align(ui::d3d12::D3D12UploadBufferPool::kDefaultPageSize, size_t(1) << page_size_log2()),
+      "shared memory upload");
 
   return true;
 }
@@ -282,6 +291,8 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocat
     REXGPU_ERROR("Shared memory: Failed to create a tile heap");
     return false;
   }
+  ui::d3d12::util::SetObjectNameF(heap, "shared memory tiles 0x%08X %uK", unsigned(offset_bytes),
+                                  unsigned(length_bytes >> 10));
   buffer_tiled_heaps_.push_back(heap);
 
   D3D12_TILED_RESOURCE_COORDINATE region_start_coordinates;
@@ -303,8 +314,22 @@ bool D3D12SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocat
 
 bool D3D12SharedMemory::UploadRanges(
     const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) {
+  // FH1 (#1085): fh1_gpu_profile: the uploads and their barriers, as on Vulkan (nothing recorded,
+  // no timestamp, when there is nothing to upload).
+  Fh1GpuZoneScope gpu_zone(command_processor_.GetDeferredCommandList(),
+                           Fh1GpuProfileCore::kUpload);
   if (upload_page_ranges.empty()) {
     return true;
+  }
+  // FH1 (#1198): guest memory the CPU wrote, copied for the GPU, for the frame cost CSV while it
+  // is written (as Vulkan's VulkanSharedMemory::UploadRanges).
+  const bool cost_on = fh1_frame_cost::D3D12CountersOn();
+  fh1_frame_cost::Frame& cost = fh1_frame_cost::Current();
+  fh1_frame_cost::GatedTimer cost_timer(cost_on, cost.upload_ms);
+  if (cost_on) {
+    for (const auto& range : upload_page_ranges) {
+      cost.upload_bytes += uint64_t(range.second) << page_size_log2();
+    }
   }
   CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
   command_processor_.SubmitBarriers();

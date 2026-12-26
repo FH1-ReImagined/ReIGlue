@@ -131,6 +131,8 @@ void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
   }
   switch (event.type) {
     case SDL_EVENT_QUIT:
+      // Each quit is handled once: here, or on macOS by WatchEvent as SDL
+      // queued it (only WatchEvent counts those).
       if (synchronously_handled_quit_events_ != 0) {
         --synchronously_handled_quit_events_;
       } else {
@@ -180,7 +182,17 @@ void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
   }
 }
 
+// SDL calls event watchers while it holds its watcher list's lock, and every
+// SDL_PushEvent, from any thread, waits for that lock: CallInUIThreadDeferred
+// and Window::RequestPaint push from the guest, GPU and timer threads. So
+// nothing on the close path (close request, OnLostFocus, OnClosing) may wait
+// for a lock that a thread calling SDL_PushEvent can hold. On every platform it
+// also may not wait for a lock held by a thread that is itself waiting for the
+// UI thread (CallInUIThreadSynchronous, such as the XAM dialogs). On Windows and Linux
+// the quit is handled by ProcessEvent, outside the watcher, like every other
+// event; a close handled here deadlocked with keyboard and mouse on (FH1 #1079).
 bool SDLCALL SDLWindowedAppContext::WatchEvent(void* userdata, SDL_Event* event) {
+#if REX_PLATFORM_MAC
   auto* context = static_cast<SDLWindowedAppContext*>(userdata);
   if (event->type == SDL_EVENT_QUIT && SDL_IsMainThread() && context->IsInUIThread()) {
     // Cocoa stops making Metal drawables available as part of its termination
@@ -189,6 +201,10 @@ bool SDLCALL SDLWindowedAppContext::WatchEvent(void* userdata, SDL_Event* event)
     ++context->synchronously_handled_quit_events_;
     context->ProcessQuitRequest();
   }
+#else
+  (void)userdata;
+  (void)event;
+#endif
   return true;
 }
 

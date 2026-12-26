@@ -10,6 +10,7 @@
  */
 
 #include "../../fh1_frame_cost.h"
+#include "../../fh1_shadow_ceiling.h"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -422,6 +423,29 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
       !(mips_outdated && shared_memory().Fh1WrittenInReplay(
                              texture.key().mip_page << 12, uint32_t(texture.GetGuestMipsSize())))) {
     return false;
+  }
+  // FH1 (1550, test only, FORZA_TEST_SHADOW_CEILING): a sun shadow map texture, once its resolves
+  // are skipped, is not loaded again (after its own first load): up to date and watched as it is
+  // (fh1_shadow_ceiling.h). Null unless the switch is on (Vulkan only).
+  if (fh1_shadow_ceiling::Ceiling* const ceiling = fh1_shadow_ceiling::active) [[unlikely]] {
+    const TextureKey& key = texture.key();
+    fh1_shadow_ceiling::TextureFacts facts;
+    facts.format = uint32_t(key.format);
+    facts.width = key.GetWidth();
+    facts.height = key.GetHeight();
+    facts.plain_2d = key.dimension == xenos::DataDimension::k2DOrStacked &&
+                     key.GetDepthOrArraySize() == 1 && key.tiled && !key.mip_max_level;
+    facts.scaled = key.scaled_resolve;
+    facts.base = key.base_page << 12;
+    const int map = fh1_shadow_ceiling::ReloadMap(facts);
+    if (map >= 0 && !mips_outdated &&
+        ceiling->KeepsTexture(map, texture.fh1_shadow_ceiling_loaded)) {
+      if (texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())) {
+        ceiling->ReloadSkipped(map);
+        return false;
+      }
+      ceiling->ReloadAfterCpuWrite();
+    }
   }
 
   pending_load_out.texture = &texture;
@@ -956,7 +980,15 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
                                  bool invalidated_by_gpu) {
   Texture& texture = *static_cast<Texture*>(context);
   texture.WatchCallback(global_lock, argument != 0);
-  texture.texture_cache().texture_became_outdated_.store(true, std::memory_order_release);
+  TextureCache& texture_cache = texture.texture_cache();
+  texture_cache.texture_became_outdated_.store(true, std::memory_order_release);
+  // ReIGlue 1280: a texture that was up to date, whose base level the resolve being made writes.
+  // Relaxed: only the resolve's own thread finds its id there.
+  if (invalidated_by_gpu && !argument &&
+      texture_cache.resolve_capture_thread_.load(std::memory_order_relaxed) ==
+          std::this_thread::get_id()) {
+    texture_cache.resolve_captured_.push_back(&texture);
+  }
 }
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
@@ -1338,6 +1370,144 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
         scaled_resolve_pages_l2_[i] &= ~(UINT64_C(1) << resolve_block_relative_index);
       }
     }
+  }
+}
+
+// ReIGlue 1280 (FH1 #1032): resolves into up-to-date textures. The idea and the conditions of a
+// texture a resolve may write follow Pinyon Shift's ShiftGlue (79090f0, Brandon G. Neri; see
+// NOTICE); there the resolve's own dispatch also stores into the texture, here the texture's own
+// load shader loads the rows the resolve wrote, right after it.
+
+void TextureCache::SetResolveIntoTextures(bool into_current) {
+  resolve_into_current_ = into_current;
+}
+
+bool TextureCache::GetResolveRowBand(const TextureKey& key,
+                                     const texture_util::TextureGuestLayout& layout, uint32_t first,
+                                     uint32_t end, uint32_t& row_first_out,
+                                     uint32_t& row_count_out) {
+  row_first_out = 0;
+  row_count_out = 0;
+  // One level of a tiled 2D texture, not in a packed mip tail, of blocks of one texel and of 4
+  // bytes or more: the 32 rows of each tile row are then the bytes [k, k + 1) * row pitch * 32
+  // of the level (texture_util::GetTiledOffset2D: rows 32 * k further are row pitch * 32 * k
+  // bytes further for any x; tests/resolve_into_textures_test.cpp), so a band of tile rows is a
+  // texture of its own at that offset.
+  if (!key.tiled || key.dimension != xenos::DataDimension::k2DOrStacked ||
+      key.GetDepthOrArraySize() != 1 || key.mip_max_level != 0 || layout.packed_level == 0) {
+    return false;
+  }
+  const FormatInfo* format_info = FormatInfo::Get(key.format);
+  if (format_info->block_width != 1 || format_info->block_height != 1 ||
+      format_info->bytes_per_block() < 4) {
+    return false;
+  }
+  const uint32_t tile_row_bytes = layout.base.row_pitch_bytes * 32;
+  const uint32_t size = layout.base.level_data_extent_bytes;
+  if (!tile_row_bytes || !size) {
+    return false;
+  }
+  first = std::min(first, size);
+  end = std::min(end, size);
+  const uint32_t height = key.GetHeight();
+  if (end <= first || first / tile_row_bytes * 32 >= height) {
+    return true;  // No rows of the texture.
+  }
+  row_first_out = first / tile_row_bytes * 32;
+  const uint64_t row_end = (uint64_t(end) + tile_row_bytes - 1) / tile_row_bytes * 32;
+  row_count_out = uint32_t(std::min(row_end, uint64_t(height))) - row_first_out;
+  return true;
+}
+
+void TextureCache::BeginResolveIntoTextures(uint32_t extent_start, uint32_t extent_length) {
+  resolve_captured_.clear();
+  resolve_targets_.clear();
+  // Not with texture packs (a replaced texture is not its guest memory), nor in VR's second eye
+  // (0396: textures load only from what that pass writes).
+  if (!resolve_into_current_ || packs_state_ != 0 || shared_memory().fh1_keep_uploaded() ||
+      !extent_length) {
+    return;
+  }
+  resolve_extent_start_ = extent_start;
+  resolve_extent_length_ = extent_length;
+  resolve_capture_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+}
+
+void TextureCache::EndResolveIntoTextures() {
+  if (resolve_capture_thread_.exchange(std::thread::id(), std::memory_order_relaxed) ==
+      std::thread::id()) {
+    return;
+  }
+  // Textures that were up to date until this resolve wrote their memory in part: the rows it
+  // wrote. Only while every page of the texture is still valid: a page another thread's CPU
+  // write invalidated after the resolve took the watch would not call back again, and it may
+  // share a page with the rows loaded here (pages larger than a tile row), so its rows would be
+  // left behind; such a texture stays outdated and is loaded whole when used.
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    const uint64_t extent_end = uint64_t(resolve_extent_start_) + resolve_extent_length_;
+    for (Texture* texture : resolve_captured_) {
+      const TextureKey& key = texture->key();
+      if (bool(key.scaled_resolve) != IsDrawResolutionScaled() ||
+          !texture->base_outdated(global_lock) || texture->mips_outdated(global_lock) ||
+          !shared_memory().IsRangeValid(key.base_page << 12,
+                                        rex::align(texture->GetGuestBaseSize(), UINT32_C(16)))) {
+        continue;
+      }
+      const uint64_t base = uint64_t(key.base_page) << 12;
+      const uint64_t first = std::max(uint64_t(resolve_extent_start_), base) - base;
+      const uint64_t end = extent_end > base ? extent_end - base : 0;
+      uint32_t row_first, row_count;
+      if (!GetResolveRowBand(key, texture->guest_layout(), uint32_t(std::min(first, end)),
+                             uint32_t(std::min(end, uint64_t(UINT32_MAX))), row_first, row_count) ||
+          (!row_first && row_count >= key.GetHeight())) {
+        continue;  // All of it: the usual load when it is used.
+      }
+      resolve_targets_.push_back({texture, row_first, row_count});
+    }
+  }
+  resolve_captured_.clear();
+  for (const ResolveTarget& target : resolve_targets_) {
+    Texture& texture = *target.texture;
+    const TextureKey& key = texture.key();
+    const texture_util::TextureGuestLayout& layout = texture.guest_layout();
+    if (target.row_count) {
+      // The rows' memory resident, as LoadTextureData requests a whole level.
+      const uint32_t tile_row_bytes = layout.base.row_pitch_bytes * 32;
+      const uint32_t band_offset = target.row_first / 32 * tile_row_bytes;
+      const uint32_t band_start = (key.base_page << 12) + band_offset;
+      const uint32_t band_length = std::min(layout.base.level_data_extent_bytes - band_offset,
+                                            (target.row_count + 31) / 32 * tile_row_bytes);
+      const bool resident =
+          key.scaled_resolve
+              ? EnsureScaledResolveMemoryCommitted(band_start, band_length, 4)
+              : shared_memory().RequestRange(band_start, rex::align(band_length, UINT32_C(16)));
+      if (!resident || !LoadTextureBaseRowsImpl(texture, target.row_first, target.row_count)) {
+        continue;  // Out of date: loaded whole when used.
+      }
+    }
+    // Up to date and watched again, unless a page of its memory was written by the CPU since
+    // the check above (then it is loaded whole when used).
+    if (!texture.MakeUpToDateAndWatch(global_critical_region_.Acquire())) {
+      texture_became_outdated_.store(true, std::memory_order_release);
+      continue;
+    }
+    if (target.row_count) {
+      ++resolve_into_current_count_;
+      resolve_into_current_rows_ += target.row_count;
+    } else {
+      ++resolve_into_current_unwritten_;
+    }
+  }
+  resolve_targets_.clear();
+  const uint64_t applied = resolve_into_current_count_ + resolve_into_current_unwritten_;
+  // At 1, 2, 4, 8... times.
+  if (applied > resolve_into_textures_logged_ && !(applied & (applied - 1))) {
+    resolve_into_textures_logged_ = applied;
+    REXGPU_INFO(
+        "Resolves into textures: {} up-to-date textures loaded only the rows a resolve wrote "
+        "({} rows), {} kept as they were (the resolve wrote none of their bytes)",
+        resolve_into_current_count_, resolve_into_current_rows_, resolve_into_current_unwritten_);
   }
 }
 
