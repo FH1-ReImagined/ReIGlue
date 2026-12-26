@@ -271,6 +271,15 @@ set_target_properties(input_system_concurrency_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME input.system_concurrency COMMAND input_system_concurrency_test)
 
+# Initial guest poll lock acquisition, separate from device work (1800, FH1 #187).
+add_executable(input_state_lock_test input_state_lock_test.cpp)
+target_include_directories(input_state_lock_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(input_state_lock_test PRIVATE rexruntime)
+set_target_properties(input_state_lock_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME input.state_lock COMMAND input_state_lock_test)
+set_tests_properties(input.state_lock PROPERTIES TIMEOUT 30)
+
 # A window close handled inside SDL's event watcher against the keyboard and mouse driver's
 # capture update (FH1 #1079): a fake app context whose wakeup waits like SDL_PushEvent. A
 # deadlock fails after the wakeup's timeout instead of hanging.
