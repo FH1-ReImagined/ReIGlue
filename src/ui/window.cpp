@@ -631,6 +631,9 @@ void Window::OnFocusUpdate(bool new_has_focus, WindowDestructionReceiver& destru
   REXLOG_INFO("Window {} focus", has_focus_ ? "gained" : "lost");
   UISetupEvent e(this);
   if (has_focus_) {
+    if (presenter_surface_) {
+      presenter_->OnSurfaceFocusGainedFromUIThread();
+    }
     SendEventToListeners([&e](auto listener) { listener->OnGotFocus(e); }, destruction_receiver);
   } else {
     SendEventToListeners([&e](auto listener) { listener->OnLostFocus(e); }, destruction_receiver);

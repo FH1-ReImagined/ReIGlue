@@ -402,6 +402,9 @@ void Presenter::SetWindowSurfaceFromUIThread(Window* new_window, Surface* new_su
     // may be going away, and there will be a forced paint when the connection
     // becomes available.
     SetPaintModeFromUIThread(PaintMode::kNone);
+    // A pending paint belongs to the old surface. Its window may be closed
+    // or drawing for a different presenter by the time the event arrives.
+    ui_thread_paint_requested_.store(false, std::memory_order_relaxed);
     DisconnectPaintingFromSurfaceFromUIThread(
         SurfacePaintConnectionState::kUnconnectedRetryAtStateChange);
     surface_ = nullptr;
@@ -485,6 +488,16 @@ void Presenter::OnSurfaceResizeFromUIThread() {
   // Request to repaint as soon as possible in the UI thread if needed.
   if (request_repaint) {
     RequestPaintOrConnectionRecoveryViaWindow(true);
+  }
+}
+
+void Presenter::OnSurfaceFocusGainedFromUIThread() {
+  // A restore can arrive before the surface has an area or a new connection
+  // can be made. SDL need not send another resize or expose when focus returns.
+  // Check the mode first: only the UI thread owns the connection in kNone.
+  if (paint_mode_ == PaintMode::kNone && !is_in_ui_thread_paint_ &&
+      surface_paint_connection_state_ == SurfacePaintConnectionState::kUnconnectedRetryAtStateChange) {
+    OnSurfaceResizeFromUIThread();
   }
 }
 
