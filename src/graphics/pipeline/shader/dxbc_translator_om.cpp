@@ -1764,10 +1764,14 @@ void DxbcShaderTranslator::CompletePixelShader_AlphaToMask() {
     // initializes the result for sample index 0.
     CompletePixelShader_AlphaToMaskSample(true, 0, 0.75f, temp_x_src, 1.0f / 16.0f, coverage_temp,
                                           coverage_temp_component, temp, 1);
-    CompletePixelShader_AlphaToMaskSample(false, 1, 0.25f, temp_x_src, 1.0f / 16.0f, coverage_temp,
-                                          coverage_temp_component, temp, 1);
-    CompletePixelShader_AlphaToMaskSample(false, 2, 0.5f, temp_x_src, 1.0f / 16.0f, coverage_temp,
-                                          coverage_temp_component, temp, 1);
+    // ROV coverage is already in guest order (TL, BL, TR, BR). RTV writes
+    // SV_Coverage in Direct3D order (TL, TR, BL, BR).
+    CompletePixelShader_AlphaToMaskSample(false, edram_rov_used_ ? 1 : 2, 0.25f, temp_x_src,
+                                          1.0f / 16.0f, coverage_temp, coverage_temp_component,
+                                          temp, 1);
+    CompletePixelShader_AlphaToMaskSample(false, edram_rov_used_ ? 2 : 1, 0.5f, temp_x_src,
+                                          1.0f / 16.0f, coverage_temp, coverage_temp_component,
+                                          temp, 1);
     CompletePixelShader_AlphaToMaskSample(false, 3, 1.0f, temp_x_src, 1.0f / 16.0f, coverage_temp,
                                           coverage_temp_component, temp, 1);
     // 2x MSAA.
