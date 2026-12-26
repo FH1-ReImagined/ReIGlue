@@ -25,10 +25,18 @@ class D3D12Shader : public DxbcShader {
     D3D12Translation(D3D12Shader& shader, uint64_t modification)
         : DxbcTranslation(shader, modification) {}
 
+    // The shared translator sets is_translated() before validity, bindings and layout IDs
+    // are final. Only read those fields outside the translation lock after publication.
+    bool IsTranslationPublished() const { return published_.load(std::memory_order_acquire); }
+    void PublishTranslation() { published_.store(true, std::memory_order_release); }
+
     void DisassembleDxbcAndDxil(const ui::d3d12::D3D12Provider& provider, bool disassemble_dxbc,
                                 IDxbcConverter* dxbc_converter = nullptr,
                                 IDxcUtils* dxc_utils = nullptr,
                                 IDxcCompiler* dxc_compiler = nullptr);
+
+   private:
+    std::atomic<bool> published_{false};
   };
 
   D3D12Shader(xenos::ShaderType shader_type, uint64_t ucode_data_hash, const uint32_t* ucode_dwords,

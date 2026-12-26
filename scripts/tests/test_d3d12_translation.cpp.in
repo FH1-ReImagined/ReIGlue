@@ -1,0 +1,157 @@
+// Run the actual draw-side translation checks, root lookup and queue preparation
+// with a translator suspended between its internal flag and the binding writes.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <atomic>
+#include <cassert>
+#include <condition_variable>
+#include <cstring>
+#include <latch>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#define assert_not_null(p) assert(p)
+#define REXGPU_ERROR(...) ((void)0)
+using ID3D12RootSignature = int;
+struct DxbcShader {
+  std::vector<int> bindings;
+  int ucode_storage_index() { return 0; }
+  void set_ucode_storage_index(int) {}
+  void AnalyzeUcode(int) {}
+};
+struct D3D12Shader {
+  struct D3D12Translation {
+    DxbcShader data;
+    std::atomic<bool> published_{false};
+    // PRODUCTION_PUBLICATION
+    bool translated = false, valid = false, fail = false;
+    int count = 1;
+    bool is_translated() const {
+      assert(!translated || IsTranslationPublished());
+      return translated;
+    }
+    bool is_valid() const {
+      assert(IsTranslationPublished());
+      return valid;
+    }
+    DxbcShader& shader() { return data; }
+    int modification() const { return 0; }
+  };
+};
+using Translation = D3D12Shader::D3D12Translation;
+struct Shader {
+  static bool IsHostVertexShaderTypeDomain(int) { return false; }
+};
+struct DxbcShaderTranslator {
+  struct Modification {
+    explicit Modification(int) {}
+    struct {
+      int host_vertex_shader_type = 0;
+    } vertex;
+  };
+};
+struct PipelineRuntimeDescription {
+  ID3D12RootSignature* root_signature = nullptr;
+  Translation* vertex_shader = nullptr;
+};
+struct Pipeline {
+  PipelineRuntimeDescription description;
+  std::atomic<ID3D12RootSignature*> root_signature{nullptr};
+  Translation* pending_vertex_shader;
+  Translation* pending_pixel_shader;
+  Pipeline(Translation* vs, Translation* ps)
+      : description{nullptr, vs}, pending_vertex_shader(vs), pending_pixel_shader(ps) {}
+};
+
+struct Cache {
+  std::latch started{1}, resume{1};
+  Translation* paused = nullptr;
+  int roots[3]{};
+  bool bindless = false;
+  Cache& command_processor_ = *this;
+  std::mutex translation_request_lock_, storage_write_request_lock_;
+  bool shader_storage_file_ = false, shader_storage_file_flush_needed_ = false;
+  int shader_storage_index_ = 0, ucode_disasm_buffer_ = 0, storage_write_thread_ = 0;
+  int* shader_translator_ = &shader_storage_index_;
+  int dxbc_converter_ = 0, dxc_utils_ = 0, dxc_compiler_ = 0;
+  std::condition_variable storage_write_request_cond_;
+  std::vector<DxbcShader*> storage_write_shader_queue_;
+
+  bool TranslateAnalyzedShader(int, Translation& t, int, int, int) {
+    assert(!t.translated);
+    t.translated = true;
+    if (&t == paused) {
+      started.count_down();
+      resume.wait();
+    }
+    t.valid = !t.fail;
+    if (t.valid)
+      t.data.bindings.resize(t.count);
+    t.PublishTranslation();
+    return t.valid;
+  }
+
+  int* GetRootSignature(const DxbcShader* vs, const DxbcShader* ps, bool) {
+    if (bindless)
+      return &roots[0];
+    assert(vs->bindings.size() == 1 && ps && !ps->bindings.empty());
+    return &roots[ps->bindings.size()];
+  }
+
+  bool Describe(Translation* vertex_shader, Translation* pixel_shader, bool use_async,
+                PipelineRuntimeDescription& runtime_description_out) {
+    // PRODUCTION_TRANSLATION_CHECKS
+    bool for_placeholder = use_async, tessellated = false;
+    // PRODUCTION_LOOKUP
+    return true;
+  }
+
+  bool Prepare(Pipeline* pipeline, PipelineRuntimeDescription& runtime_description) {
+    // PRODUCTION_PREPARE
+  }
+};
+
+void Check(bool pause_pixel) {
+  Cache cache;
+  Translation vertex, first, second;
+  cache.paused = pause_pixel ? &first : &vertex;
+  second.count = 2;
+  Pipeline a(&vertex, &first), b(&vertex, &second);
+  PipelineRuntimeDescription worker, processor, placeholder;
+  std::thread thread([&] { assert(cache.Prepare(&a, worker)); });
+  cache.started.wait();
+  // The worker still holds the translation lock. Ordinary async draws must neither
+  // wait on that lock nor touch partially written bindings.
+  assert(cache.Describe(&vertex, &first, true, placeholder));
+  assert(cache.Describe(&vertex, &second, true, placeholder));
+  assert(!placeholder.root_signature && !cache.paused->IsTranslationPublished());
+  cache.resume.count_down();
+  assert(cache.Prepare(&b, processor));
+  thread.join();
+  assert(worker.root_signature == &cache.roots[1] && a.root_signature == worker.root_signature);
+  assert(processor.root_signature == &cache.roots[2] &&
+         b.root_signature == processor.root_signature);
+
+  Translation bad_vs, bad_ps;
+  bad_vs.fail = bad_ps.fail = true;
+  Pipeline failed_vs(&bad_vs, &first), failed_ps(&vertex, &bad_ps);
+  assert(!cache.Prepare(&failed_vs, processor) && !failed_vs.root_signature);
+  assert(!cache.Prepare(&failed_ps, processor) && !failed_ps.root_signature);
+  assert(!cache.Describe(&bad_vs, &first, false, placeholder));
+  assert(!cache.Describe(&vertex, &bad_ps, true, placeholder));
+  Pipeline replay(nullptr, nullptr);
+  replay.root_signature = &cache.roots[1];
+  assert(cache.Prepare(&replay, processor) && processor.root_signature == &cache.roots[1]);
+  assert(cache.Describe(&vertex, &second, false, processor));
+  assert(processor.root_signature == &cache.roots[2]);
+  cache.bindless = true;
+  Pipeline bindless(&vertex, &first);
+  assert(cache.Prepare(&bindless, processor) && processor.root_signature == &cache.roots[0]);
+}
+
+int main() {
+  Check(false);
+  Check(true);
+}

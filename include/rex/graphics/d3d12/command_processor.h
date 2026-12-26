@@ -24,6 +24,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/d3d12/bindful_root_signature_cache.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/pipeline_cache.h>
@@ -289,6 +290,12 @@ class D3D12CommandProcessor : public CommandProcessor {
 
     kRootParameter_Bindless_Count,
   };
+
+  ID3D12RootSignature* CreateBindfulRootSignature(D3D12_SHADER_VISIBILITY vertex_visibility,
+                                                  uint32_t texture_count_vertex,
+                                                  uint32_t sampler_count_vertex,
+                                                  uint32_t texture_count_pixel,
+                                                  uint32_t sampler_count_pixel);
 
   struct RootBindfulExtraParameterIndices {
     uint32_t textures_pixel;
@@ -567,7 +574,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   std::unordered_map<uint32_t, uint32_t> texture_cache_bindless_sampler_map_;
 
   // Root signatures for different descriptor counts.
-  std::unordered_map<uint32_t, ID3D12RootSignature*> root_signatures_bindful_;
+  BindfulRootSignatureCache<ID3D12RootSignature> root_signatures_bindful_;
   ID3D12RootSignature* root_signature_bindless_vs_ = nullptr;
   ID3D12RootSignature* root_signature_bindless_ds_ = nullptr;
 

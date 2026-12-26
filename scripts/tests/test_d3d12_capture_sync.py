@@ -17,11 +17,16 @@ def test_capture_sync():
     configure = cache[cache.index("bool PipelineCache::ConfigurePipeline("):]
     policy = configure.split("assert_not_null(root_signature_out);", 1)[1].split(
         "// Ensure shaders are translated", 1)[0]
+    selection = configure[configure.index("auto select_pipeline ="):configure.index(
+        "if (current_pipeline_ != nullptr")]
+    for name in ("current_pipeline_", "found_pipeline", "new_pipeline"):
+        assert f"return select_pipeline({name});" in configure
     processor = (D3D12 / "command_processor.cpp").read_text(encoding="utf-8")
     draw = processor[processor.index("bool D3D12CommandProcessor::IssueDraw("):]
     draw = draw[draw.index("void* pipeline_handle;"):draw.index("// Update the textures")]
     harness = Path(__file__).with_suffix(".cpp.in").read_text(encoding="utf-8")
     harness = harness.replace("// PRODUCTION_POLICY", policy).replace("// PRODUCTION_DRAW", draw)
+    harness = harness.replace("// PRODUCTION_SELECTION", selection)
 
     compiler = os.environ.get("CXX", "cl" if os.name == "nt" else "c++")
     with tempfile.TemporaryDirectory(prefix="d3d12-capture-") as directory:
