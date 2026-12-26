@@ -952,6 +952,26 @@ int main(int argc, char** argv) {
     }
   }
 
+  // 1690: rexglue-shaders accepts independent draw and raster scales. A fractional
+  // 2D fetch must never select an absent reciprocal on an unscaled axis.
+  for (uint32_t x : {1u, 2u}) {
+    for (uint32_t y : {1u, 2u}) {
+      auto translator = std::make_unique<SpirvShaderTranslator>(
+          BaseFeatures(), true, true, false, x, y, 0.75f, 0.375f);
+      for (const char* name : {"ps tfetch2D", "vs tfetch2D"}) {
+        const Program& fetch = programs[index_of(name)];
+        const auto spirv =
+            Translate(*translator, fetch, DefaultModification(*translator, fetch.type));
+        CHECK(CountOpcode(spirv, spv::OpImageSampleExplicitLod) > 0);
+        for (const Instruction& instruction : Instructions(spirv)) {
+          if (instruction.opcode != spv::OpSelect) continue;
+          CHECK(instruction.words.size() == 6);
+          CHECK(instruction.words[4] != spv::NoResult && instruction.words[5] != spv::NoResult);
+        }
+      }
+    }
+  }
+
   // Where a switch must not apply: a program with a jump or a loop keeps explicit gradients
   // with implicit LOD on, and a shader writing depth keeps the multiply rule with fast pixel
   // math on (only the modification bit differs, so the SPIR-V is the switch-off one).
