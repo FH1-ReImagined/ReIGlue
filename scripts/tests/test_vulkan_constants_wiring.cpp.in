@@ -1,0 +1,140 @@
+// Compile UpdateBindings' production descriptor batch with CPU-only allocation and write calls.
+#include <rex/graphics/vulkan/fh1_descriptor_memo.h>
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <utility>
+#include <vector>
+
+namespace fh1_descriptor_memo = rex::graphics::vulkan::fh1_descriptor_memo;
+namespace SpirvShaderTranslator {
+enum : uint32_t {
+  kDescriptorSetSharedMemoryAndEdram,
+  kDescriptorSetConstants,
+  kDescriptorSetTexturesVertex,
+  kDescriptorSetTexturesPixel,
+  kConstantBufferCount = 5
+};
+}
+
+using VkDescriptorSet = uint64_t;
+constexpr VkDescriptorSet VK_NULL_HANDLE = 0;
+enum {
+  VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+};
+struct VkDescriptorBufferInfo {
+  uint64_t buffer, offset, range;
+};
+struct VkDescriptorPoolSize {
+  uint32_t type, descriptorCount;
+};
+struct VkWriteDescriptorSet {
+  uint32_t sType, dstBinding, descriptorCount, descriptorType;
+  VkDescriptorSet dstSet;
+  const VkDescriptorBufferInfo* pBufferInfo;
+};
+#define REXLOG_ERROR(...) ((void)0)
+#define CHECK(x)                                                 \
+  do {                                                           \
+    if (!(x)) {                                                  \
+      std::fprintf(stderr, "descriptor batch failed: %s\n", #x); \
+      std::exit(1);                                              \
+    }                                                            \
+  } while (false)
+#define assert_not_zero(x) CHECK(x)
+
+struct Draw {
+  bool dynamic_uniform_constants_ = true, binding_stats_ = true;
+  uint64_t frame_current_ = 1, binding_constant_hits_ = 0, binding_constant_sets_ = 0;
+  // CONSTANTS_MEMO
+  VkDescriptorBufferInfo current_constant_buffer_infos_[5] = {};
+  VkDescriptorSet current_graphics_descriptor_sets_[4] = {};
+  uint32_t current_graphics_descriptor_set_values_up_to_date_ = 1;
+  std::vector<VkDescriptorSet> constants_transient_descriptors_free_;
+  std::vector<std::pair<uint64_t, VkDescriptorSet>> constants_transient_descriptors_used_;
+  struct Allocator {
+    VkDescriptorSet next = 0;
+    VkDescriptorSet Allocate(int, VkDescriptorPoolSize*, int) { return ++next; }
+  } transient_descriptor_allocator_dynamic_uniform_buffer_,
+      transient_descriptor_allocator_uniform_buffer_;
+
+  int descriptor_set_layout_constants_ = 0, device = 0;
+  int descriptor_set_layout_textures_vertex_ref() { return 1; }
+  int descriptor_set_layout_textures_pixel_ref() { return 2; }
+  std::array<int, 2> descriptor_write_image_info_ = {};
+  uint32_t fail_stage = 0;
+  uint32_t WriteTransientTextureBindings(bool, int, int, uint32_t stage, int*, int*,
+                                         VkWriteDescriptorSet* out) {
+    if (stage == fail_stage) {
+      return 0;
+    }
+    *out = {};
+    out->dstSet = 100 + stage;
+    return 1;
+  }
+
+  VkDescriptorSet written = 0;
+  unsigned updates = 0;
+  void vkUpdateDescriptorSets(int, uint32_t count, const VkWriteDescriptorSet* writes, int, void*) {
+    // The first batch includes all five constants. A hit still writes both textures.
+    CHECK(dynamic_constants_sets_.size() == (written ? 1u : 0u));
+    CHECK(count == (written ? 2u : 7u));
+    if (!written) {
+      written = writes[0].dstSet;
+      for (unsigned i = 0; i < 5; ++i) {
+        CHECK(writes[i].dstSet == written && writes[i].dstBinding == i);
+        CHECK(writes[i].pBufferInfo && !writes[i].pBufferInfo->offset);
+      }
+    }
+    ++updates;
+  }
+
+  bool Update() {
+    auto& dfn = *this;
+    auto* current_guest_graphics_pipeline_layout_ = this;
+    bool write_vertex_textures = true, write_pixel_textures = true;
+    int texture_count_vertex = 1, texture_count_pixel = 1;
+    int sampler_count_vertex = 0, sampler_count_pixel = 0;
+    int vertex_texture_image_info_offset = 0, pixel_texture_image_info_offset = 1;
+    int vertex_sampler_image_info_offset = 0, pixel_sampler_image_info_offset = 0;
+    uint32_t texture_set_word_counts[2] = {}, texture_set_word_offsets[2] = {};
+    uint64_t texture_set_hashes[2] = {};
+    std::vector<uint64_t> fh1_texture_set_words_;
+    fh1_descriptor_memo::DescriptorMemo<VkDescriptorSet> fh1_texture_set_memo_;
+    // DESCRIPTOR_BATCH
+    CHECK(dynamic_offsets[0] == current_constant_buffer_infos_[0].offset);
+    return true;
+  }
+};
+
+int main() {
+  for (unsigned stage : {1u, 2u}) {
+    Draw draw;
+    for (auto& info : draw.current_constant_buffer_infos_) {
+      info = {10, 256, 16};
+    }
+    draw.fail_stage = stage;
+    CHECK(!draw.Update());
+    CHECK(!draw.updates && !draw.dynamic_constants_sets_.size());
+    const auto& used = draw.constants_transient_descriptors_used_;
+    CHECK(used.size() == 1);
+
+    // Retry without invalidating anything. The first allocation is still fence-owned.
+    draw.fail_stage = 0;
+    CHECK(draw.Update());
+    CHECK(used.size() == 2 && used.front().second != used.back().second);
+    CHECK(draw.written == used.back().second &&
+          draw.current_graphics_descriptor_sets_[1] == draw.written);
+    CHECK(draw.dynamic_constants_sets_.size() == 1 && !draw.binding_constant_hits_);
+
+    // Same key, different offset. A texture write must not reinsert the constants hit.
+    draw.current_constant_buffer_infos_[0].offset += 256;
+    draw.current_graphics_descriptor_set_values_up_to_date_ = 1;
+    CHECK(draw.Update());
+    CHECK(draw.updates == 2 && draw.current_graphics_descriptor_sets_[1] == draw.written);
+    CHECK(draw.binding_constant_hits_ == 1 && draw.dynamic_constants_sets_.size() == 1);
+  }
+}

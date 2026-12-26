@@ -1242,20 +1242,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   // existing fence-retired transient queues. Never reuse entries across frames.
   bool dynamic_uniform_constants_ = false;
   bool binding_stats_ = false;
-  using DynamicConstantsKey = std::array<std::pair<VkBuffer, VkDeviceSize>,
-                                        SpirvShaderTranslator::kConstantBufferCount>;
-  struct DynamicConstantsHasher {
-    size_t operator()(const DynamicConstantsKey& key) const {
-      size_t hash = 0;
-      for (const auto& [buffer, range] : key) {
-        hash ^= std::hash<VkBuffer>{}(buffer) + size_t(0x9e3779b9) + (hash << 6) + (hash >> 2);
-        hash ^= std::hash<VkDeviceSize>{}(range) + size_t(0x9e3779b9) + (hash << 6) + (hash >> 2);
-      }
-      return hash;
-    }
-  };
-  std::unordered_map<DynamicConstantsKey, VkDescriptorSet, DynamicConstantsHasher>
-      dynamic_constants_sets_;
+  // Store each binding as two words so the descriptor memo can compare the entire key.
+  // Reuse its storage across frames instead of allocating a map node per distinct set.
+  using DynamicConstantsKey = std::array<uint64_t, 2 * SpirvShaderTranslator::kConstantBufferCount>;
+  fh1_descriptor_memo::DescriptorMemo<VkDescriptorSet, 512, 256> dynamic_constants_sets_;
   uint64_t dynamic_constants_frame_ = UINT64_MAX;
   uint64_t binding_draws_ = 0, binding_constant_sets_ = 0, binding_constant_hits_ = 0;
 
