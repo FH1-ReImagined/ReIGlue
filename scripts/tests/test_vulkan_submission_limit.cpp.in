@@ -1,0 +1,89 @@
+// Vulkan submission accounting in isolation. The Python test inserts the production code.
+#include "fh1_submission_watch.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+
+namespace fh1_submission_watch = rex::graphics::vulkan::fh1_submission_watch;
+#define REXCVAR_GET(name) setting
+#define REXGPU_INFO(...) ((void)0)
+
+struct Recorder {
+  explicit Recorder(int limit) : setting(limit) {}
+
+  int setting;
+  bool submission_open_ = false;
+  bool frame_open_ = false;
+  struct { bool valid = false; } active_occlusion_query_;
+  fh1_submission_watch::Gpu fh1_submission_gpu{true, false, true, true};
+  fh1_submission_watch::SplitCount fh1_split_count;
+  uint32_t fh1_draws_in_submission = 0;
+  uint32_t recorded = 0;
+  uint32_t last_split = 0;
+
+  int64_t Fh1NowMs() const { return 0; }
+
+  bool EndSubmission(bool) {
+    assert(submission_open_ && !active_occlusion_query_.valid);
+    last_split = recorded;
+    recorded = 0;
+    submission_open_ = false;
+    return true;
+  }
+
+  @BEGIN@ {
+    @OPEN@
+    }
+    frame_open_ |= is_guest_command;
+    return true;
+  }
+
+  void Issue(bool copy = false) {
+    @COUNT@
+    if (copy) {
+      @COPY@;
+    } else {
+      @DRAW@;
+    }
+    ++recorded;
+    if (fh1_draws_in_submission != recorded) {
+      std::fprintf(stderr, "counted %u, recorded %u\n", fh1_draws_in_submission, recorded);
+      std::exit(1);
+    }
+  }
+
+  void Retry() { @DRAW@; }
+  void Resume() { @RESUME@; }
+};
+
+int main() {
+  for (int setting : {-1, 0, 1, 100, 250, 1000}) {
+    const uint32_t limit = setting < 0 ? 100 : uint32_t(setting);
+    Recorder r{setting};
+    for (uint32_t i = 0; i < 2001; ++i) {
+      r.Issue(i % 3 == 1);
+      assert(r.recorded == (limit ? i % limit + 1 : i + 1));
+      if (limit && i >= limit)
+        assert(r.last_split == limit);
+    }
+  }
+  Recorder r{1};
+  r.BeginSubmission(true);  // A query can open a submission before the first draw.
+  assert(r.fh1_draws_in_submission == 0);
+  r.Issue(true);
+  r.active_occlusion_query_.valid = true;
+  r.Issue();
+  assert(r.recorded == 2);
+  r.active_occlusion_query_.valid = false;
+  r.Issue();
+  assert(r.last_split == 2 && r.recorded == 1);
+  r.Retry();  // Sampler retry in the same submission does not count twice.
+  assert(r.fh1_draws_in_submission == 1);
+  r.EndSubmission(false);
+  r.Retry();  // Sampler retry after waiting on the current submission.
+  assert(r.fh1_draws_in_submission == 1);
+  r.EndSubmission(false);
+  r.Resume();  // An AO resize can also end a submission in the middle of a draw.
+  assert(r.fh1_draws_in_submission == 1);
+}

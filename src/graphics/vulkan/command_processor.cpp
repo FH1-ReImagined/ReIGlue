@@ -7379,7 +7379,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       REXGPU_INFO("{}", fh1_submission_watch::SplitLine("Vulkan", held, limit, fh1_split_count));
     }
   }
-  ++fh1_draws_in_submission;
+  // A draw after a split belongs to the next submission. BeginSubmission counts
+  // it when that submission opens, including a resolve or a retry after a wait.
+  if (submission_open_) {
+    ++fh1_draws_in_submission;
+  }
   const RegisterFile& regs = *register_file_;
   (void)index_buffer_info;
   auto draw_fail = [&](const char* stage) {
@@ -7524,7 +7528,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // before the awaiting may be referencing objects destroyed by
   // CompletedSubmissionUpdated.
   for (uint32_t i = 0; i < 2; ++i) {
-    if (!BeginSubmission(true)) {
+    if (!BeginSubmission(true, /*starts_with_draw=*/true)) {
       return draw_fail("begin_submission");
     }
 
@@ -8750,7 +8754,7 @@ bool VulkanCommandProcessor::IssueCopy() {
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
-  if (!BeginSubmission(true)) {
+  if (!BeginSubmission(true, /*starts_with_draw=*/true)) {
     return false;
   }
   Fh1GpuZoneScope gpu_zone(deferred_command_buffer_, Fh1GpuProfile::kResolve);
@@ -10759,7 +10763,7 @@ bool VulkanCommandProcessor::CanEndSubmissionImmediately() const {
           !(waits && (creating(pipeline_cache_.get()) || creating(fh1_other_pipelines_.get()))));
 }
 
-bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command, bool starts_with_draw) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -10812,7 +10816,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (!submission_open_) {
     submission_open_ = true;
-    fh1_draws_in_submission = 0;
+    fh1_draws_in_submission = starts_with_draw ? 1 : 0;
 
     // Start a new deferred command buffer - will submit it to the real one in
     // the end of the submission (when async pipeline object creation requests
