@@ -3,11 +3,14 @@
 Offsets select per-draw slices of the same buffer. Only the buffer and range
 identify the descriptor, and a recycled set must be written again.
 
+The CPU retry test needs a C++20 compiler on PATH (CXX). No Vulkan SDK or GPU is needed.
 Run with: python -m pytest scripts/tests/test_vulkan_constants_wiring.py
 """
 
+import os
 from pathlib import Path
 import re
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,3 +74,29 @@ def test_constants_memo_is_bounded_by_frame_and_pool_lifetime():
         "constants_transient_descriptors_used_.emplace_back(frame_current_,constants_descriptor_set);"
     )
     assert find < miss < retire < insert
+
+
+def test_constants_publish_only_written_misses(tmp_path):
+    """Fail either texture allocation after staging constants, then retry in the same frame."""
+    source = (ROOT / "src/graphics/vulkan/command_processor.cpp").read_text(encoding="utf-8")
+    header = (ROOT / "include/rex/graphics/vulkan/command_processor.h").read_text(encoding="utf-8")
+    memo = header.index("  using DynamicConstantsKey")
+    declarations = header[memo:header.index("  uint64_t binding_draws_", memo)]
+    update = source.index("bool VulkanCommandProcessor::UpdateBindings(")
+    start = source.index("  std::array<VkWriteDescriptorSet,", update)
+    batch = source[start:source.index("  uint32_t descriptor_sets_needed =", start)]
+
+    harness = Path(__file__).with_suffix(".cpp.in").read_text(encoding="utf-8")
+    harness = harness.replace("  // CONSTANTS_MEMO", declarations)
+    harness = harness.replace("    // DESCRIPTOR_BATCH", batch)
+    cpp = tmp_path / "constants.cpp"
+    binary = tmp_path / ("constants.exe" if os.name == "nt" else "constants")
+    cpp.write_text(harness, encoding="utf-8")
+    cxx = os.environ.get("CXX", "clang-cl" if os.name == "nt" else "c++")
+    include = ROOT / "include"
+    if Path(cxx).stem.lower() in ("cl", "clang-cl"):
+        flags = ["/nologo", "/std:c++20", "/EHsc", "/W4", f"/I{include}", f"/Fe:{binary}"]
+    else:
+        flags = ["-std=c++20", "-Wall", "-Wextra", f"-I{include}", "-o", str(binary)]
+    subprocess.run([cxx, *flags, str(cpp)], cwd=tmp_path, check=True, timeout=60)
+    subprocess.run([str(binary)], cwd=tmp_path, check=True, timeout=10)
