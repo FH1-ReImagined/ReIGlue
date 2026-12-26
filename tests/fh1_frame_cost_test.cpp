@@ -1,7 +1,7 @@
 // FH1 (#607, patch 1460): the thread timers of the frame cost (src/graphics/fh1_frame_cost.h):
 // the frame's new counters add up over a minute, the game waits split into the recorder's
-// stores and the rest, and the minute line's clause with them. The rest of the header (the
-// slow-frame report, the minute line's other parts, the CPU clocks) is tested by Forza Horizon 1:
+// stores and the rest, and the minute line's clause with them. Also the slow-frame report's
+// attribution (#400). The rest of the report and the CPU clocks are tested by Forza Horizon 1:
 // ReImagined's tools/test_frame_cost.cpp against the pinned SDK; the CSV's header and row are
 // checked from the sources by scripts/tests/test_frame_cost_csv_wiring.py.
 #include "../src/graphics/fh1_frame_cost.h"
@@ -34,6 +34,93 @@ cost::Frame Typical(double ms) {
   f.guest_wait_ms = 5;
   f.draws = 4000;
   return f;
+}
+
+// FH1 #400: a small CPU reading alone says nothing about who held up the frame.
+cost::Report SlowFrame(const cost::Frame& frame) {
+  cost::Report report;
+  CHECK(!report.OnFrame(Typical(16), 0));
+  CHECK(!report.OnFrame(frame, 60));
+  CHECK(report.slow_count() == 1);
+  CHECK(report.OnFrame(Typical(16), 70));
+  return report;
+}
+
+void SlowFrameCauses() {
+  // Six single-frame windows. The pipeline timer alone covers most of each interval,
+  // including when the command processor's CPU time is under half of it.
+  const struct {
+    double ms, cpu, gpu_wait, guest_wait, shader, pipeline;
+  } windows[] = {
+      {75, 33, 0, 0, 1.4, 65.7}, {65, 29, 0, 2, 0.6, 55.9}, {55, 11, 7, 2, 1.5, 40.1},
+      {67, 31, 0, 3, 0.7, 56.3}, {71, 37, 0, 1, 1.7, 58.4}, {73, 37, 0, 2, 1.2, 61.2},
+  };
+  for (const auto& w : windows) {
+    cost::Frame f = Typical(w.ms);
+    f.cpu_ms = w.cpu;
+    f.gpu_wait_ms = w.gpu_wait;
+    f.guest_wait_ms = w.guest_wait;
+    f.shader_ms = w.shader;
+    f.pipelines = 1;
+    f.pipeline_ms = w.pipeline;
+    CHECK(Has(SlowFrame(f).Line(70), "cause: shaders and pipelines"));
+  }
+
+  cost::Frame f = Typical(67);
+  f.cpu_ms = 2;
+  f.guest_wait_ms = 0;
+  CHECK(Has(SlowFrame(f).Line(70), "cause: unclear"));
+  f.thread_timed = true;
+  f.ring_empty_ms = 63;
+  CHECK(Has(SlowFrame(f).Line(70), "cause: empty command ring"));
+  cost::Report mixed;
+  mixed.OnFrame(Typical(16), 0);
+  mixed.OnFrame(f, 60);
+  f.ring_empty_ms = 0;
+  f.present_wait_ms = 63;
+  CHECK(Has(SlowFrame(f).Line(70), "cause: wait for the previous frame's publish step"));
+  mixed.OnFrame(f, 61);
+  CHECK(mixed.slow_count() == 2 && mixed.MainCause() == cost::Cause::kUnclear);
+
+  // Different threads can wait at the same time. Neither order nor a sum picks a cause.
+  f.ring_empty_ms = 62;
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kUnclear);
+  f.ring_empty_ms = 0;
+  f.pipeline_ms = 61;
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kUnclear);
+  f.pipeline_ms = 0;
+  f.present_wait_ms = 0;
+  f.gpu_wait_ms = 61;
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kGpuWaits);
+  f.readback_wait_ms = 61;  // Already part of the GPU wait.
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kReadbacks);
+  f.gpu_wait_ms = f.readback_wait_ms = 0;
+  f.guest_wait_ms = 63;
+  CHECK(Has(SlowFrame(f).Line(70), "cause: wait for a register or memory value (WAIT_REG_MEM)"));
+  f.guest_wait_ms = 0;
+  f.ring_empty_ms = f.present_wait_ms = 33.5;
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kUnclear);
+}
+
+// AwaitAllQueueOperationsCompletion can end a submission and wait for pipelines before
+// it reaches the fence. That time is in both the pipeline and readback wait counters.
+void NestedReadbackWait() {
+  cost::Frame f = Typical(67);
+  f.cpu_ms = 2;
+  f.guest_wait_ms = 0;
+  f.readback_ms = 1;
+  f.readback_wait_ms = 28;
+  f.pipeline_ms = 25;
+  f.gpu_wait_ms = 38;
+  // The 28 ms could include 25 ms of pipelines and 3 ms of GPU waits or all 28 ms
+  // could be GPU waits. The GPU waits outside the readback could be 35 ms or 10 ms.
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kUnclear);
+  f.readback_wait_ms = 3;
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kGpuWaits);
+  f.pipeline_ms = 55;
+  f.readback_wait_ms = 58;
+  f.gpu_wait_ms = 3;
+  CHECK(SlowFrame(f).MainCause() == cost::Cause::kUnclear);
 }
 
 // A minute of frames into a fresh summary; the line it logs.
@@ -195,6 +282,8 @@ void Line() {
 }  // namespace
 
 int main() {
+  SlowFrameCauses();
+  NestedReadbackWait();
   Sums();
   HandOff();
   DecoderClock();

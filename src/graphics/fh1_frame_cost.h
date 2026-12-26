@@ -61,7 +61,7 @@ struct Frame {
   uint32_t readbacks = 0;  // resolves copied back to guest memory (readback_resolve)
   uint64_t readback_bytes = 0;
   double readback_ms = 0;  // their buffers and copies
-  double readback_wait_ms = 0;  // their waits for the GPU (also in gpu_wait_ms)
+  double readback_wait_ms = 0;     // waiting for the readback, including submission and GPU waits
   uint32_t readbacks_skipped = 0;  // scene render targets back after a gap, not copied (0181)
   uint32_t readbacks_deferred = 0;  // of readbacks: copied when the GPU was done, no wait (#536)
   // FH1 (#614): fh1_frame_cost_csv only. Work of other threads in the frame (Background), and
@@ -394,7 +394,7 @@ class Timer {
 // What made the slow frames slow, as the report names it.
 enum class Cause {
   kUnclear,
-  kGame,  // the command processor was mostly idle: the game's frame came late
+  kGame,  // WAIT_REG_MEM (including vblank and pending recorder stores)
   kDraws,
   kTextures,
   kUploads,
@@ -402,12 +402,14 @@ enum class Cause {
   kRenderTargets,
   kReadbacks,
   kGpuWaits,
+  kRingEmpty,
+  kPresentWait,
 };
 
 inline const char* CauseName(Cause cause) {
   switch (cause) {
     case Cause::kGame:
-      return "the game (the command processor waited for its commands)";
+      return "wait for a register or memory value (WAIT_REG_MEM)";
     case Cause::kDraws:
       return "more draws";
     case Cause::kTextures:
@@ -422,6 +424,10 @@ inline const char* CauseName(Cause cause) {
       return "resolve readbacks";
     case Cause::kGpuWaits:
       return "waits for the GPU";
+    case Cause::kRingEmpty:
+      return "empty command ring";
+    case Cause::kPresentWait:
+      return "wait for the previous frame's publish step";
     default:
       return "unclear";
   }
@@ -510,9 +516,10 @@ class Report {
     const double ms = slow_.ms / n;
     const double cpu = slow_.cpu_ms / n;
     const double gpu_wait = slow_.gpu_wait_ms / n;
-    // Mostly idle (neither working nor waiting for the GPU): the game was late. Only with the
-    // slow frames' own CPU time (#400).
-    if (slow_.cpu_per_frame && cpu > 0 && cpu + gpu_wait < 0.5 * ms) return Cause::kGame;
+    // FH1 #400: even the sum is only an upper bound on time covered by these two clocks.
+    // A gap by itself says nothing about what the command processor waited for.
+    const double half_ms = 0.5 * ms;
+    const bool gap = slow_.cpu_per_frame && cpu > 0 && cpu + gpu_wait < half_ms;
     double extra_draws_ms = 0;
     if (slow_.cpu_per_frame && typical_cpu_frames_ && typical_draws_ > 0 && typical_cpu_ms_ > 0) {
       const double draws = double(slow_.draws) / n;
@@ -521,6 +528,7 @@ class Report {
     const struct {
       Cause cause;
       double ms;
+      bool majority_only = false;
     } costs[] = {
         {Cause::kDraws, extra_draws_ms},
         {Cause::kTextures, (slow_.texture_create_ms + slow_.texture_load_ms) / n},
@@ -529,14 +537,42 @@ class Report {
         {Cause::kRenderTargets, slow_.render_target_ms / n},
         {Cause::kReadbacks, (slow_.readback_ms + slow_.readback_wait_ms) / n},
         {Cause::kGpuWaits, std::max(0.0, gpu_wait - slow_.readback_wait_ms / n)},
+        {Cause::kGame, slow_.guest_wait_ms / n, true},
+        {Cause::kRingEmpty, slow_.thread_timed ? slow_.ring_empty_ms / n : 0, true},
+        {Cause::kPresentWait, slow_.thread_timed ? slow_.present_wait_ms / n : 0, true},
     };
+    Cause dominant = Cause::kUnclear;
     Cause best = Cause::kUnclear;
     double best_ms = kCauseMs;
     for (const auto& c : costs) {
-      if (c.ms >= best_ms) {
+      // A measured cost may itself cover most of the interval, even with little CPU time.
+      // Timers on different threads can overlap. Two such majorities are ambiguous.
+      if (c.cause != Cause::kDraws && c.ms > half_ms) {
+        if (dominant != Cause::kUnclear) {
+          return Cause::kUnclear;
+        }
+        dominant = c.cause;
+      }
+      if (!c.majority_only && c.ms >= best_ms) {
         best = c.cause;
         best_ms = c.ms;
       }
+    }
+    // Keep the per-frame CPU check for guest waits. The split decoder can wait for the
+    // recorder itself while the recorder is busy.
+    if (dominant == Cause::kGame && !gap) {
+      return Cause::kUnclear;
+    }
+    if (dominant != Cause::kUnclear) {
+      best = dominant;
+    } else if (gap) {
+      return Cause::kUnclear;
+    }
+    // Subtracting the whole readback wait gives only a lower bound on other GPU waits:
+    // EndSubmission can wait for pipelines inside it. When GPU waits cover most of the
+    // interval, require a measured readback majority to attribute them to readbacks.
+    if (gpu_wait > half_ms && dominant != Cause::kReadbacks && best != Cause::kGpuWaits) {
+      return Cause::kUnclear;
     }
     return best;
   }
