@@ -12777,6 +12777,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   std::array<VkDescriptorBufferInfo, SpirvShaderTranslator::kConstantBufferCount>
       dynamic_infos;
   DynamicConstantsKey dynamic_key;
+  uint64_t dynamic_hash = 0;
+  VkDescriptorSet pending_dynamic_set = VK_NULL_HANDLE;
   if (dynamic_uniform_constants_) {
     if (dynamic_constants_frame_ != frame_current_) {
       dynamic_constants_sets_.Clear();
@@ -12798,7 +12800,6 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   if (!(current_graphics_descriptor_set_values_up_to_date_ &
         (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants))) {
     VkDescriptorSet constants_descriptor_set = VK_NULL_HANDLE;
-    uint64_t dynamic_hash = 0;
     if (dynamic_uniform_constants_) {
       dynamic_hash = fh1_descriptor_memo::HashWords(dynamic_key.data(), dynamic_key.size());
       constants_descriptor_set = dynamic_constants_sets_.Find(
@@ -12838,10 +12839,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         write_constants.pBufferInfo = dynamic_uniform_constants_
             ? &dynamic_infos[i] : &current_constant_buffer_infos_[i];
       }
-      // Bounded memo: misses beyond the cap still use ordinary transient sets.
       if (dynamic_uniform_constants_) {
-        dynamic_constants_sets_.Insert(dynamic_key.data(), uint32_t(dynamic_key.size()),
-                                       dynamic_hash, constants_descriptor_set);
+        pending_dynamic_set = constants_descriptor_set;
       }
     }
     write_descriptor_set_bits |= UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
@@ -12886,6 +12885,11 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   if (write_descriptor_set_count) {
     dfn.vkUpdateDescriptorSets(device, write_descriptor_set_count, write_descriptor_sets.data(), 0,
                                nullptr);
+    // Texture allocation can fail after the constants writes are staged. Only reuse a written set.
+    if (pending_dynamic_set != VK_NULL_HANDLE) {
+      dynamic_constants_sets_.Insert(dynamic_key.data(), uint32_t(dynamic_key.size()), dynamic_hash,
+                                     pending_dynamic_set);
+    }
   }
   // Patch 0444: remembered once written (a failed draw above writes none of its sets).
   for (uint32_t stage = 0; stage < 2; ++stage) {
