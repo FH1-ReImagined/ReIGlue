@@ -18,6 +18,21 @@
 
 namespace rex::graphics::vulkan::fh1_pipeline_lookahead {
 
+// Publish the pending state before a worker can see this job. A driver that needs a
+// drawable placeholder must have it ready first. A failed placeholder uses the caller's
+// synchronous real-pipeline fallback.
+template <typename BuildPlaceholder, typename Enqueue>
+bool QueueFirstUsePipeline(std::atomic<bool>& pending, bool needs_placeholder,
+                           BuildPlaceholder build_placeholder, Enqueue enqueue_real) {
+  pending.store(true, std::memory_order_release);
+  if (needs_placeholder && !build_placeholder()) {
+    pending.store(false, std::memory_order_release);
+    return false;
+  }
+  enqueue_real();
+  return true;
+}
+
 // Why a walk stopped.
 enum class End : uint32_t {
   kQueueEnd,   // everything queued was walked
@@ -93,9 +108,9 @@ namespace pm4 {
 constexpr uint32_t kDrawIndx = 0x22, kDrawIndx2 = 0x36, kImLoad = 0x27, kImLoadImmediate = 0x2B,
                    kSetConstant = 0x2D, kSetConstant2 = 0x55, kSetShaderConstants = 0x56,
                    kLoadAluConstant = 0x2F, kIndirectBuffer = 0x3F, kIndirectBufferPfd = 0x37,
-                   kWaitRegMem = 0x3C, kXeSwap = 0x64, kSetBinMaskLo = 0x60,
-                   kSetBinMaskHi = 0x61, kSetBinSelectLo = 0x62, kSetBinSelectHi = 0x63,
-                   kSetBinMask = 0x50, kSetBinSelect = 0x51;
+                   kWaitRegMem = 0x3C, kXeSwap = 0x64, kSetBinMaskLo = 0x60, kSetBinMaskHi = 0x61,
+                   kSetBinSelectLo = 0x62, kSetBinSelectHi = 0x63, kSetBinMask = 0x50,
+                   kSetBinSelect = 0x51, kNop = 0x10;
 }  // namespace pm4
 
 inline uint32_t Swap32(uint32_t v) {
@@ -112,9 +127,15 @@ inline uint32_t Swap32(uint32_t v) {
 //   End Draw(uint32_t initiator, bool dma, uint32_t dma_base, uint32_t dma_size)
 //                                                  a draw (kQueueEnd to go on, else why to stop)
 //   End Swap()                                     the end of a frame
+//   End HostPacket(const uint32_t* words, uint32_t n)  an FH1 host packet (0610, a NOP whose
+//                                                  first word is "FH1N"; 0691 walks the scene
+//                                                  marks): at most kHostPacketWords host-order
+//                                                  words, the magic first
 //   bool Out()                                     the time limit was reached (asked every
 //                                                  kOutInterval words, padding included)
 constexpr uint32_t kOutInterval = 64;
+constexpr uint32_t kHostPacketWords = 16;
+constexpr uint32_t kHostPacketMagic = 0x4648314Eu;  // "FH1N" (fh1_host_packet.h kMagic)
 
 template <typename Hooks>
 class Walker {
@@ -304,6 +325,17 @@ class Walker {
       case pm4::kXeSwap: {
         End end = hooks_.Swap();
         if (end != End::kQueueEnd) return end;
+      } break;
+      case pm4::kNop: {
+        if (n < 2 || arg(0) != kHostPacketMagic)
+          break;
+        uint32_t words[kHostPacketWords];
+        const uint32_t count = n < kHostPacketWords ? n : kHostPacketWords;
+        for (uint32_t k = 0; k < count; ++k)
+          words[k] = arg(k);
+        End end = hooks_.HostPacket(words, count);
+        if (end != End::kQueueEnd)
+          return end;
       } break;
       case pm4::kSetBinMaskLo:
         if (n >= 1) bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | arg(0);

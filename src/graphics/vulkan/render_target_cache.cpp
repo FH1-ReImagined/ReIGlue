@@ -10,6 +10,7 @@
  */
 
 #include "../fh1_frame_cost.h"
+#include "../fh1_shadow_ceiling.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -41,7 +42,11 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "fh1_device_memory.h"
+#include "fh1_scene_surface.h"
 
+REXCVAR_DEFINE_BOOL(fh1_hud_seed_copy, false, "GPU/Vulkan",
+                    "Probe the first compatible 1440p split HUD seed with a copy; later seeds use the normal blit")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(vulkan_render_target_initial_fill, 0, "GPU/Vulkan",
                      "Fill a host color render target before its first use: 0 leaves the driver's "
                      "memory (undefined), 1 clears it to zero, 2 to a loud magenta (64, 0, 64, 1) to "
@@ -233,6 +238,10 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
   const ui::vulkan::VulkanDevice::Properties& device_properties = vulkan_device->properties();
+  if (REXCVAR_GET(fh1_hud_seed_copy)) {
+    fh1_seed_copy_ = reinterpret_cast<PFN_vkCmdCopyImage>(
+        ifn.vkGetDeviceProcAddr(device, "vkCmdCopyImage"));
+  }
 
   bool fsi_path_supported =
       (device_properties.fragmentShaderSampleInterlock ||
@@ -1014,6 +1023,11 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   last_update_framebuffer_ = VK_NULL_HANDLE;
 
   InitializeCommon();
+  // FH1 (0690, test only): FORZA_TEST_SCENE_SURFACE.
+  fh1_scene_surface_ = Fh1SceneSurface::CreateFromEnvironment(*this);
+  if (fh1_scene_surface_) {
+    command_processor_.Fh1SceneRunAheadEnable();  // FH1 (0691): its forced faults' run-ahead
+  }
   return true;
 }
 
@@ -1135,6 +1149,11 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+
+  // FH1 (0690): the scene image first (it uses the descriptor set pools too).
+  if (fh1_scene_surface_) {
+    fh1_scene_surface_->Release(fh1_scene_pass::FreeCause::kShutdown);
+  }
 
   // Destroy all render targets before the descriptor set pool is destroyed -
   // may happen if shutting down the VulkanRenderTargetCache by destroying it,
@@ -1258,6 +1277,10 @@ void VulkanRenderTargetCache::ClearCache() {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  // FH1 (0690): the scene image is outside render_targets_: the common ClearCache never sees it.
+  if (fh1_scene_surface_) {
+    fh1_scene_surface_->Release(fh1_scene_pass::FreeCause::kClearCache);
+  }
 
   // Framebuffer objects must be destroyed because they reference views of
   // attachment images, which may be removed by the common ClearCache.
@@ -1283,6 +1306,10 @@ void VulkanRenderTargetCache::TrimRenderTargets() {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  // FH1 (0690): the scene image is outside render_targets_: the common ClearCache never sees it.
+  if (fh1_scene_surface_) {
+    fh1_scene_surface_->Release(fh1_scene_pass::FreeCause::kTrim);
+  }
   // Framebuffers reference views of the images that may be deleted.
   last_update_framebuffer_ = VK_NULL_HANDLE;
   for (const auto& framebuffer_pair : framebuffers_) {
@@ -1295,6 +1322,12 @@ void VulkanRenderTargetCache::TrimRenderTargets() {
 }
 
 void VulkanRenderTargetCache::CompletedSubmissionUpdated() {
+  if (hud_seed_copy_submission_ &&
+      command_processor_.GetCompletedSubmission() >= hud_seed_copy_submission_) {
+    REXGPU_INFO("FH1 HUD seed copy retired: submission={} completed={}",
+                hud_seed_copy_submission_, command_processor_.GetCompletedSubmission());
+    hud_seed_copy_submission_ = 0;
+  }
   if (transfer_vertex_buffer_pool_) {
     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
   }
@@ -1344,6 +1377,41 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   // Nothing to copy/clear.
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
     return true;
+  }
+
+  // FH1 (0690, test only): the scene's resolves are made from the scene image. (0691: Update,
+  // UpdateFull and PredictRenderPassKey read the surface through fh1_scene_surface(); this test
+  // keeps the member, through the accessor the compiler allocates this function's registers
+  // differently. A build that makes the accessor a compile-time nullptr changes this line too.)
+  if (fh1_scene_surface_) {
+    fh1_scene_surface_->NoteResolve();
+    if (fh1_scene_surface_->TakesResolve(resolve_info)) {
+      fh1_fractional_readback_ = {};
+      return fh1_scene_surface_->Resolve(resolve_info, shared_memory, texture_cache,
+                                         written_address_out, written_length_out);
+    }
+  }
+
+  // FH1 (1550, test only, FORZA_TEST_SHADOW_CEILING): a sun shadow map's resolve does nothing,
+  // no dump, no copy, no invalidation (fh1_shadow_ceiling.h). Null unless the switch is on.
+  if (fh1_shadow_ceiling::Ceiling* const ceiling = fh1_shadow_ceiling::active) [[unlikely]] {
+    fh1_shadow_ceiling::ResolveFacts facts;
+    facts.copies_depth = resolve_info.IsCopyingDepth();
+    facts.clears = resolve_info.rb_copy_control.depth_clear_enable ||
+                   resolve_info.rb_copy_control.color_clear_enable;
+    facts.depth_format = uint32_t(resolve_info.depth_edram_info.format);
+    facts.msaa_samples = uint32_t(resolve_info.depth_edram_info.msaa_samples);
+    // The registers as the guest set them (ResolveInfo's format is already k_24_8 for depth).
+    facts.dest_format = uint32_t(register_file().Get<reg::RB_COPY_DEST_INFO>().copy_dest_format);
+    const auto dest_pitch = register_file().Get<reg::RB_COPY_DEST_PITCH>();
+    facts.dest_pitch = dest_pitch.copy_dest_pitch;
+    facts.dest_height = dest_pitch.copy_dest_height;
+    facts.dest_base = register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
+    facts.copy_length = resolve_info.copy_dest_extent_length;
+    facts.scaled = draw_resolution_scaled;
+    if (ceiling->Resolve(facts)) {
+      return true;
+    }
   }
 
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
@@ -1579,6 +1647,13 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           command_processor_.SubmitBarriers(true);
           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
 
+          // ReIGlue 1280: resolves into up-to-date textures (off by default), noted around the
+          // invalidation of the textures below.
+          const bool into_textures = texture_cache.resolves_into_textures();
+          if (into_textures) {
+            texture_cache.BeginResolveIntoTextures(copy_info.copy_dest_extent_start,
+                                                   copy_info.copy_dest_extent_length);
+          }
           written_address_out = copy_info.copy_dest_extent_start;
           written_length_out = copy_info.copy_dest_extent_length;
           if (Fh1TracksResolveProducers()) {
@@ -1595,6 +1670,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
             texture_cache.MarkRangeAsResolved(written_address_out, written_length_out);
           }
           copied = true;
+          if (into_textures) {
+            texture_cache.EndResolveIntoTextures();
+          }
         }
       }
     }
@@ -1688,6 +1766,21 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
   return copied && cleared;
 }
 
+// FH1 (0691): the scene surface for the game's marks.
+Fh1SceneSurface* VulkanRenderTargetCache::Fh1SceneSurfaceForMarks(uint32_t& reason_out) {
+  if (!fh1_scene_surface_) {
+    fh1_scene_pass::Reason reason = fh1_scene_pass::Reason::kNone;
+    fh1_scene_surface_ = Fh1SceneSurface::CreateForMarks(*this, reason);
+    reason_out = uint32_t(reason);
+  }
+  return fh1_scene_surface_.get();
+}
+
+// FH1 (0690, test only): the scene surface's sample count for the draw being recorded.
+xenos::MsaaSamples VulkanRenderTargetCache::Fh1SceneSamplesRouted(xenos::MsaaSamples guest) const {
+  return fh1_scene_surface_->HostSamples(guest);
+}
+
 // FH1 (#45): nearly every draw (95% in a race) binds the render targets of the one before,
 // with the same registers, and nothing touched the render targets between the two. Update
 // then finds the same render targets, owns the same EDRAM ranges already (no transfers),
@@ -1715,6 +1808,15 @@ bool VulkanRenderTargetCache::AccumulatedRenderTargetsInDrawUsage() const {
 bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
                                      reg::RB_DEPTHCONTROL normalized_depth_control,
                                      uint32_t normalized_color_mask, const Shader& vertex_shader) {
+  // FH1 (0690, test only): the routing is an input the registers do not show; leaving it, the
+  // accumulated bindings still point at the scene image.
+  if (Fh1SceneSurface* const scene = fh1_scene_surface(); scene && scene->RoutingChanges()) {
+    update_reuse_valid_ = false;
+    if (!scene->routed()) {
+      ResetAccumulatedRenderTargets();
+    }
+    scene->NoteRoutingUpdated();
+  }
   if (GetPath() != Path::kHostRenderTargets || !REXCVAR_GET(vulkan_render_target_update_reuse)) {
     update_reuse_valid_ = false;
     return UpdateFull(is_rasterization_done, normalized_depth_control, normalized_color_mask,
@@ -1730,6 +1832,7 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
     ++update_reuse_hits_;
     if (!REXCVAR_GET(vulkan_render_target_update_reuse_verify)) {
       ClearLastUpdateTransfers();
+      Fh1SetClearViewOnOwner(update_reuse_clear_view_on_owner_);
       return true;
     }
   }
@@ -1775,6 +1878,7 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
   }
   update_reuse_inputs_ = inputs;
   update_reuse_generation_ = update_state_generation();
+  update_reuse_clear_view_on_owner_ = Fh1ClearViewOnOwner();
   update_reuse_valid_ = true;
   return true;
 }
@@ -1783,6 +1887,11 @@ bool VulkanRenderTargetCache::UpdateFull(bool is_rasterization_done,
                                          reg::RB_DEPTHCONTROL normalized_depth_control,
                                          uint32_t normalized_color_mask,
                                          const Shader& vertex_shader) {
+  // FH1 (0690, test only): a routed draw binds the scene image (no keys, ownership or transfers).
+  if (Fh1SceneSurface* const scene = fh1_scene_surface(); scene && scene->routed()) {
+    return scene->UpdateRouted(is_rasterization_done, normalized_depth_control,
+                               normalized_color_mask);
+  }
   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
                                  normalized_color_mask, vertex_shader)) {
     return false;
@@ -1792,8 +1901,10 @@ bool VulkanRenderTargetCache::UpdateFull(bool is_rasterization_done,
 
   RenderPassKey render_pass_key;
   // Needed even with the fragment shader interlock render backend for passing
-  // the sample count to the pipeline cache.
-  render_pass_key.msaa_samples = rb_surface_info.msaa_samples;
+  // the sample count to the pipeline cache. FH1 (1510): 1x for a clear view on its 1x owner (its
+  // pitch in tiles below is the owner's too).
+  render_pass_key.msaa_samples =
+      Fh1ClearViewOnOwner() ? xenos::MsaaSamples::k1X : rb_surface_info.msaa_samples;
 
   switch (GetPath()) {
     case Path::kHostRenderTargets: {
@@ -1919,13 +2030,41 @@ bool VulkanRenderTargetCache::PredictRenderPassKey(BindingPrediction& prediction
                                                    bool is_rasterization_done,
                                                    reg::RB_DEPTHCONTROL normalized_depth_control,
                                                    uint32_t normalized_color_mask,
-                                                   RenderPassKey& key_out) const {
+                                                   RenderPassKey& key_out,
+                                                   bool clear_view_on_owner) const {
+  // FH1 (0690, test only): a walked draw the scene image would take. It binds the image, which is
+  // in no key; Update resets the accumulated bindings when the routing stops, so the stock draw
+  // after the scope accumulates from none.
+  if (const Fh1SceneSurface* const scene = fh1_scene_surface();
+      scene && scene->PredictRenderPassKey(key_out)) {
+    prediction = BindingPrediction();
+    return true;
+  }
+  // FH1 (1510): a clear view goes to its 1x owner as Update decides it, when the 1x key owns its
+  // first tile now and the 4x key does not (the walk keeps no ownership map: a guess, costing at
+  // most a pipeline built for nothing).
+  if (clear_view_on_owner) {
+    const auto& regs = register_file();
+    RenderTargetKey view_key;
+    view_key.base_tiles = regs.Get<reg::RB_DEPTH_INFO>().depth_base;
+    view_key.pitch_tiles_at_32bpp = ((regs.Get<reg::RB_SURFACE_INFO>().surface_pitch << 1) +
+                                     (xenos::kEdramTileWidthSamples - 1)) /
+                                    xenos::kEdramTileWidthSamples;
+    view_key.msaa_samples = xenos::MsaaSamples::k4X;
+    view_key.is_depth = 1;
+    view_key.resource_format = uint32_t(regs.Get<reg::RB_DEPTH_INFO>().depth_format);
+    RenderTargetKey owner_key = view_key;
+    owner_key.msaa_samples = xenos::MsaaSamples::k1X;
+    clear_view_on_owner = !Fh1OwnsAnyOf(view_key, 0, 1) && Fh1OwnsAnyOf(owner_key, 0, 1);
+  }
   if (!PredictUpdate(prediction, is_rasterization_done, normalized_depth_control,
-                     normalized_color_mask)) {
+                     normalized_color_mask, clear_view_on_owner)) {
     return false;
   }
   RenderPassKey render_pass_key;
-  render_pass_key.msaa_samples = register_file().Get<reg::RB_SURFACE_INFO>().msaa_samples;
+  render_pass_key.msaa_samples = clear_view_on_owner
+                                     ? xenos::MsaaSamples::k1X
+                                     : register_file().Get<reg::RB_SURFACE_INFO>().msaa_samples;
   if (GetPath() == Path::kHostRenderTargets) {
     for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
       if (!prediction.accumulated_keys[i]) {
@@ -2324,7 +2463,9 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
   image_create_info.imageType = VK_IMAGE_TYPE_2D;
   image_create_info.extent.width = key.GetWidth() * draw_resolution_scale_x();
   image_create_info.extent.height =
-      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * draw_resolution_scale_y();
+      fh1_create_height_ ? fh1_create_height_  // FH1 (0690): the scene image
+                         : GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) *
+                               draw_resolution_scale_y();
   image_create_info.extent.depth = 1;
   image_create_info.mipLevels = 1;
   image_create_info.arrayLayers = 1;
@@ -2547,6 +2688,11 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
       key, *this, image, memory, view_depth_color, view_depth_stencil, view_stencil, view_srgb,
       view_color_transfer_separate, descriptor_set_index_transfer_source);
   render_target->memory_size_ = memory_size;
+  render_target->hud_seed_surface = {
+      image_create_info.extent.width, image_create_info.extent.height,
+      uint32_t(image_create_info.format), image_create_info.samples == VK_SAMPLE_COUNT_1_BIT,
+      bool(image_create_info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+      bool(image_create_info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)};
   render_target_memory_bytes_ += memory_size;
   cost.render_target_bytes += memory_size;
   ++render_target_count_;
@@ -5462,18 +5608,11 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       const RenderTarget* source = current_transfers.empty() ? nullptr : current_transfers[0].source;
       const RenderTarget* depth_source =
           current_transfers.empty() ? nullptr : current_transfers[0].host_depth_source;
-      const uint64_t key = (uint64_t(0x7E) << 56) ^ (uint64_t(dest_rt_key.key) << 24) ^
-                           (source ? uint64_t(source->key().key) * 0x9E3779B1ull : 0) ^
-                           (depth_source ? 0x5555 : 0) ^ (current_transfers.size() << 50);
-      uint16_t zone = profile->FindZone(key);
-      if (zone == Fh1GpuProfile::kNoZone) {
-        zone = profile->AddZone(
-            key, fmt::format("~xfer {} <- {}{} ({} transfers{})", dest_rt_key.GetDebugName(),
-                             source ? source->key().GetDebugName() : std::string("none"),
-                             depth_source ? " +host depth" : "", current_transfers.size(),
-                             resolve_clear_needed ? ", clear" : ""));
-      }
-      gpu_zone.emplace(command_buffer, zone);
+      const RenderTargetKey source_key = source ? source->key() : RenderTargetKey();
+      gpu_zone.emplace(command_buffer,
+                       profile->TransferZone(dest_rt_key, source ? &source_key : nullptr,
+                                             depth_source != nullptr, current_transfers.size(),
+                                             resolve_clear_needed));
     }
 
     // Late barriers in case there was cross-copying that prevented merging of
@@ -5663,6 +5802,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
               continue;
             }
             const uint32_t slot = Fh1StencilMaskAllocateSlot();
+            if (slot == UINT32_MAX) {
+              ++(fh1_stencil_mask_region_usable_ ? fh1_stencil_mask_region_full_
+                                                 : fh1_stencil_mask_region_busy_);
+            }
             if (slot == UINT32_MAX || (!fh1_stencil_mask_sources_.empty() &&
                                        slot != fh1_stencil_mask_sources_.back().slot + 1)) {
               // Out of slots (or not contiguous): all the draws, as before.
@@ -5774,6 +5917,9 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
                                                   stencil_clear_rect_write_ptr);
         stencil_clear_attachment->aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         stencil_clear_attachment->colorAttachment = 0;
+        // FH1 (#607, patch 1470): the whole union (the deferred stream is not zeroed any more;
+        // the stencil clear uses only depthStencil, its first 8 bytes).
+        stencil_clear_attachment->clearValue = {};
         stencil_clear_attachment->clearValue.depthStencil.depth = 0.0f;
         stencil_clear_attachment->clearValue.depthStencil.stencil = 0;
         for (const Transfer& transfer : current_transfers) {
@@ -7007,7 +7153,37 @@ bool VulkanRenderTargetCache::SeedNativeHud(VulkanRenderTargetCache& scene,
     // NGX may change pipeline bindings on the real command buffer; subsequent
     // guest work is rebound by the command processor before rendering the HUD.
   } else {
-    command_processor_.deferred_command_buffer().CmdVkBlitImage(src->image(), dst->image(), region);
+    const auto& input = src->hud_seed_surface;
+    const auto& output = dst->hud_seed_surface;
+    const uint64_t submission = command_processor_.GetCurrentSubmission();
+    if (fh1_seed_copy_ && !hud_seed_copy_used_ && command_processor_.submission_open() &&
+        submission > command_processor_.GetCompletedSubmission() &&
+        src->key().base_tiles == dst->key().base_tiles &&
+        fh1::CanCopyHudSeed(input, output, region.srcOffsets[1].x, region.srcOffsets[1].y,
+                            region.dstOffsets[1].x, region.dstOffsets[1].y,
+                            src->image() != dst->image(), VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
+      // Both RTs own dedicated images. The original blit uses positive,
+      // zero-origin color regions in mip zero, layer zero, one layer.
+      VkImageCopy copy{};
+      copy.srcSubresource = region.srcSubresource;
+      copy.dstSubresource = region.dstSubresource;
+      copy.extent = {uint32_t(region.srcOffsets[1].x), uint32_t(region.srcOffsets[1].y), 1};
+      command_processor_.deferred_command_buffer().CmdVkCopyImage(
+          fh1_seed_copy_, src->image(), dst->image(), copy);
+      hud_seed_copy_used_ = true;
+      hud_seed_copy_submission_ = submission;
+      REXGPU_INFO("FH1 HUD seed copy recorded: frame={} submission={} src={:X} dst={:X} format={} width={} height={}",
+                  command_processor_.GetCurrentFrame(), submission, uint64_t(src->image()),
+                  uint64_t(dst->image()), input.format, copy.extent.width, copy.extent.height);
+    } else {
+      command_processor_.deferred_command_buffer().CmdVkBlitImage(src->image(), dst->image(), region);
+      if (fh1_seed_copy_ && !hud_seed_copy_used_ && !hud_seed_blit_reported_) {
+        hud_seed_blit_reported_ = true;
+        REXGPU_INFO("FH1 HUD seed blit fallback recorded: frame={} submission={} src={}x{} dst={}x{}",
+                    command_processor_.GetCurrentFrame(), submission, region.srcOffsets[1].x,
+                    region.srcOffsets[1].y, region.dstOffsets[1].x, region.dstOffsets[1].y);
+      }
+    }
   }
   command_processor_.PushImageMemoryBarrier(dst->image(), range, dst->current_stage_mask(),
       VulkanRenderTarget::kColorDrawStageMask, dst->current_access_mask(),

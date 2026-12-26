@@ -139,9 +139,12 @@ inline Entry MakeEntry(uint64_t key, std::vector<uint8_t> data, size_t fresh_siz
 // entry: the driver did not find the pipeline in the entry and added it, so the entry is stale
 // and must be rebuilt from an empty cache rather than kept growing.
 enum class Outcome { kReused, kStored, kStale };
+enum class CacheContents { kCompletePipelines, kShaderLibraries };
 inline size_t StaleLimit(size_t fresh_size) { return fresh_size + fresh_size / 2 + 4096; }
-inline Outcome Classify(const Entry* seed, const std::vector<uint8_t>& data) {
+inline Outcome Classify(const Entry* seed, const std::vector<uint8_t>& data,
+                        bool reported_miss = false, CacheContents contents = CacheContents::kCompletePipelines) {
   if (!seed || !seed->data) return Outcome::kStored;
+  if (reported_miss && contents == CacheContents::kCompletePipelines) return Outcome::kStale;
   if (data == *seed->data) return Outcome::kReused;
   const size_t fresh = seed->fresh_size ? seed->fresh_size : seed->size();
   return data.size() > StaleLimit(fresh) ? Outcome::kStale : Outcome::kStored;

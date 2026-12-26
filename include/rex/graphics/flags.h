@@ -20,6 +20,10 @@ REXCVAR_DECLARE(bool, half_pixel_offset);
 REXCVAR_DECLARE(bool, async_shader_compilation);
 REXCVAR_DECLARE(bool, sync_pipeline_creation);
 
+// GPU Shader Storage
+REXCVAR_DECLARE(bool, store_shaders);
+REXCVAR_DECLARE(bool, shader_prebuild_only);
+
 // GPU Resolution / Readback / Queries
 REXCVAR_DECLARE(int32_t, resolution_scale);
 REXCVAR_DECLARE(uint32_t, fh1_native_scene_width);
@@ -108,5 +112,8 @@ REXCVAR_DECLARE(std::string, render_target_path_d3d12);
 REXCVAR_DECLARE(bool, d3d12_readback_memexport);
 REXCVAR_DECLARE(bool, d3d12_readback_resolve);
 #endif  // REX_HAS_D3D12
+
+// FH1 (#607, patch 1470): testing, how the deferred command streams fill their new words.
+REXCVAR_DECLARE(int32_t, fh1_deferred_stream_fill);
 
 #define XE_GPU_FINE_GRAINED_DRAW_SCOPES 1

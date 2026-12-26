@@ -34,6 +34,10 @@
 #include <SDL3/SDL_metal.h>
 
 #include <rex/ui/surface_mac.h>
+
+REXCVAR_DEFINE_BOOL(macos_high_pixel_density, true, "UI/Window",
+                    "Use Retina backing pixels for the macOS Metal drawable")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #else
 #include <X11/Xlib-xcb.h>
 #include <rex/ui/surface_gnulinux.h>
@@ -105,6 +109,9 @@ bool WindowSDL::OpenImpl() {
   // uses logical points and applies the backing scale itself.
   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
 #if REX_PLATFORM_MAC
+  if (!REXCVAR_GET(macos_high_pixel_density)) {
+    flags &= ~SDL_WINDOW_HIGH_PIXEL_DENSITY;
+  }
   int initial_width = int(GetDesiredLogicalWidth());
   int initial_height = int(GetDesiredLogicalHeight());
 #else

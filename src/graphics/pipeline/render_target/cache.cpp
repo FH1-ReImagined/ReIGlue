@@ -406,7 +406,8 @@ void RenderTargetCache::GetBindingPrediction(BindingPrediction& prediction) cons
 
 bool RenderTargetCache::PredictUpdate(BindingPrediction& prediction, bool is_rasterization_done,
                                       reg::RB_DEPTHCONTROL normalized_depth_control,
-                                      uint32_t normalized_color_mask) const {
+                                      uint32_t normalized_color_mask,
+                                      bool clear_view_on_owner) const {
   // Update's choice of render targets and its accumulation, on keys instead of render targets
   // (one render target per key).
   if (GetPath() != Path::kHostRenderTargets) {
@@ -489,6 +490,11 @@ bool RenderTargetCache::PredictUpdate(BindingPrediction& prediction, bool is_ras
     return true;
   }
 
+  // FH1 (1510): the clear view on its 1x owner, as Update binds it.
+  if (clear_view_on_owner && msaa_samples == xenos::MsaaSamples::k4X &&
+      depth_and_color_rts_used_bits == 1) {
+    msaa_samples = xenos::MsaaSamples::k1X;
+  }
   uint32_t used[1 + xenos::kMaxColorRenderTargets] = {};
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
     if (!(depth_and_color_rts_used_bits & (uint32_t(1) << i))) {
@@ -580,7 +586,9 @@ void RenderTargetCache::GetUpdateInputs(bool is_rasterization_done,
                            draw_extent_estimator_.EstimateMaxY(true, vertex_shader));
   }
   values[8] = height_used;
-  values[9] = 0;
+  // FH1 (1510): the clear view asked onto its 1x owner (the answer also depends on the ownership
+  // map, which the update state generation covers).
+  values[9] = uint32_t(fh1_clear_view_request_);
   values[10] = 0;
 }
 
@@ -624,6 +632,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                                uint32_t normalized_color_mask, const Shader& vertex_shader) {
   const RegisterFile& regs = register_file();
   bool interlock_barrier_only = GetPath() == Path::kPixelShaderInterlock;
+  fh1_clear_view_on_owner_ = false;
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
   xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
@@ -851,6 +860,28 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       ((height_used << uint32_t(msaa_samples >= xenos::MsaaSamples::k2X)) +
        (xenos::kEdramTileHeightSamples - 1)) /
       xenos::kEdramTileHeightSamples * pitch_tiles_at_32bpp;
+  // FH1 (1510, Fh1RequestClearViewOnOwner): Direct3D's clear view binds the depth target with the
+  // 1x key of its own base, pitch in tiles and format (the same tiles; the height in 1x pixels is
+  // twice the view's, so the range above is the same), where that 1x key owns some of the range
+  // (Direct3D's clear draws its 1x rectangles first) and the 4x key none of it (a real 4x surface
+  // keeps its own clears).
+  xenos::MsaaSamples key_msaa_samples = msaa_samples;
+  if (fh1_clear_view_request_ && !interlock_barrier_only &&
+      msaa_samples == xenos::MsaaSamples::k4X && depth_and_color_rts_used_bits == 1) {
+    RenderTargetKey view_key;
+    view_key.base_tiles = edram_bases[0];
+    view_key.pitch_tiles_at_32bpp = pitch_tiles_at_32bpp;
+    view_key.msaa_samples = msaa_samples;
+    view_key.is_depth = 1;
+    view_key.resource_format = resource_formats[0];
+    RenderTargetKey owner_key = view_key;
+    owner_key.msaa_samples = xenos::MsaaSamples::k1X;
+    const uint32_t view_tiles = std::min(length_used_tiles_at_32bpp, xenos::kEdramTileCount);
+    if (!Fh1OwnsAnyOf(view_key, 0, view_tiles) && Fh1OwnsAnyOf(owner_key, 0, view_tiles)) {
+      key_msaa_samples = xenos::MsaaSamples::k1X;
+      fh1_clear_view_on_owner_ = true;
+    }
+  }
   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
     uint32_t rt_base = rt_base_index.first;
@@ -858,7 +889,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     RenderTargetKey& rt_key = rt_keys[rt_bit_index];
     rt_key.base_tiles = rt_base;
     rt_key.pitch_tiles_at_32bpp = pitch_tiles_at_32bpp;
-    rt_key.msaa_samples = msaa_samples;
+    rt_key.msaa_samples = key_msaa_samples;
     rt_key.is_depth = rt_bit_index == 0;
     rt_key.resource_format = resource_formats[rt_bit_index];
     if (!interlock_barrier_only) {
@@ -950,7 +981,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       } else {
         RenderTargetKey accumulated_rt_key = accumulated_rt->key();
         if (accumulated_rt_key.pitch_tiles_at_32bpp != pitch_tiles_at_32bpp ||
-            accumulated_rt_key.msaa_samples != msaa_samples) {
+            accumulated_rt_key.msaa_samples != key_msaa_samples) {
           // The previously bound render target is incompatible with the
           // current surface info.
           are_accumulated_render_targets_valid_ = false;
@@ -980,6 +1011,41 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     are_accumulated_render_targets_valid_ = true;
   }
 
+  return true;
+}
+
+void RenderTargetCache::BindDetachedRenderTargets(RenderTarget* depth, RenderTarget* color,
+                                                  uint32_t used_bits) {
+  ClearLastUpdateTransfers();
+  std::memset(last_update_used_render_targets_, 0, sizeof(last_update_used_render_targets_));
+  if (used_bits & 1) {
+    last_update_used_render_targets_[0] = depth;
+  }
+  if (used_bits & 2) {
+    last_update_used_render_targets_[1] = color;
+  }
+  if (!are_accumulated_render_targets_valid_ || last_update_accumulated_render_targets_[0] != depth ||
+      last_update_accumulated_render_targets_[1] != color ||
+      last_update_accumulated_render_targets_[2] || last_update_accumulated_render_targets_[3] ||
+      last_update_accumulated_render_targets_[4]) {
+    std::memset(last_update_accumulated_render_targets_, 0,
+                sizeof(last_update_accumulated_render_targets_));
+    last_update_accumulated_render_targets_[0] = depth;
+    last_update_accumulated_render_targets_[1] = color;
+    are_accumulated_render_targets_valid_ = depth || color;
+  }
+}
+
+bool RenderTargetCache::TakeOwnershipWithoutTransfer(RenderTargetKey color_key,
+                                                     uint32_t color_tiles,
+                                                     RenderTargetKey depth_key,
+                                                     uint32_t depth_tiles) {
+  if (!GetOrCreateRenderTarget(color_key) || !GetOrCreateRenderTarget(depth_key)) {
+    return false;
+  }
+  ChangeOwnership(color_key, 0, color_tiles, nullptr);
+  ChangeOwnership(depth_key, 0, depth_tiles, nullptr);
+  ResetAccumulatedRenderTargets();
   return true;
 }
 
@@ -1459,6 +1525,36 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
     }
   }
   return false;
+}
+
+bool RenderTargetCache::Fh1OwnsAnyOf(RenderTargetKey key, uint32_t start_tiles_base_relative,
+                                     uint32_t length_tiles) const {
+  if (!length_tiles) {
+    return false;
+  }
+  auto owns_in_extent = [&](uint32_t extent_start, uint32_t extent_end) -> bool {
+    auto it = ownership_ranges_.lower_bound(extent_start);
+    if (it != ownership_ranges_.begin()) {
+      auto it_pre = std::prev(it);
+      if (it_pre->second.end_tiles > extent_start) {
+        it = it_pre;
+      }
+    }
+    for (; it != ownership_ranges_.end() && it->first < extent_end; ++it) {
+      if (it->second.render_target == key) {
+        return true;
+      }
+    }
+    return false;
+  };
+  uint32_t start_tiles =
+      (key.base_tiles + start_tiles_base_relative) & (xenos::kEdramTileCount - 1);
+  uint32_t end_tiles = start_tiles + length_tiles;
+  if (owns_in_extent(start_tiles, std::min(end_tiles, xenos::kEdramTileCount))) {
+    return true;
+  }
+  return end_tiles > xenos::kEdramTileCount &&
+         owns_in_extent(0, std::min(end_tiles & (xenos::kEdramTileCount - 1), start_tiles));
 }
 
 void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
