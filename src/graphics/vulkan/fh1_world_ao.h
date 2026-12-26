@@ -65,9 +65,30 @@ inline bool IsShadowPass(uint64_t hash) {
 struct Grid {
   uint32_t downsample, width, height;
 };
-inline Grid GridFor(uint32_t width, uint32_t height) {
+constexpr Grid GridFor(uint32_t width, uint32_t height) {
   const uint32_t d = width >= 1920 ? 2 : 1;
   return {d, (width + d - 1) / d, (height + d - 1) / d};
+}
+
+struct ImageSize {
+  uint32_t width = 0, height = 0;
+};
+
+// In split rendering the scene and HUD can alternate on successive frames. Keep the larger
+// images only while that size still belongs to the other cache. A live mode change can shrink
+// the allocation. The compose shader bounds its 8x8 groups by the allocated image size, so
+// require whole groups (four pixels per texel) when drawing into a smaller rectangle.
+constexpr bool CanReuseImages(ImageSize allocated, ImageSize draw, ImageSize other) {
+  if (allocated.width == draw.width && allocated.height == draw.height)
+    return true;
+  if (allocated.width != other.width || allocated.height != other.height ||
+      draw.width > allocated.width || draw.height > allocated.height || draw.width % 32 ||
+      draw.height % 8)
+    return false;
+  // Below 1920 the AO grid is full resolution and may grow even when the scene shrinks.
+  const auto capacity = GridFor(allocated.width, allocated.height);
+  const auto grid = GridFor(draw.width, draw.height);
+  return grid.width <= capacity.width && grid.height <= capacity.height;
 }
 
 // The shadow passes rebuild a pixel's view position from the depth with their pixel constants:

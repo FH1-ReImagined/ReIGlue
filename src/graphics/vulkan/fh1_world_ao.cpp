@@ -235,6 +235,7 @@ struct VulkanCommandProcessor::Fh1WorldAo {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
   };
+  ao_policy::ImageSize allocated;
   uint32_t full_width = 0, full_height = 0, ao_width = 0, ao_height = 0, downsample = 1;
   bool images_new = false;
   Image z, a, b, factor;
@@ -293,7 +294,7 @@ void VulkanCommandProcessor::Fh1WorldAoShutdown() {
   fh1_world_ao_ = nullptr;
 }
 
-bool VulkanCommandProcessor::Fh1WorldAoResources(uint32_t width, uint32_t height) {
+bool VulkanCommandProcessor::Fh1WorldAoResources(uint32_t guest_width, uint32_t guest_height) {
   auto& ao = *fh1_world_ao_;
   const auto* device = GetVulkanDevice();
   const auto& f = device->functions();
@@ -381,8 +382,23 @@ bool VulkanCommandProcessor::Fh1WorldAoResources(uint32_t width, uint32_t height
       if (!(stage ? ao.apply_fragment : ao.apply_vertex)) return false;
     }
   }
-  if (width == ao.full_width && height == ao.full_height) return true;
-  // A new size (the render scale changed): nothing may still use the old images.
+  const uint32_t width = guest_width * texture_cache_->draw_resolution_scale_x();
+  const uint32_t height = guest_height * texture_cache_->draw_resolution_scale_y();
+  ao_policy::ImageSize other;
+  if (fh1_other_textures_) {
+    other = {guest_width * fh1_other_textures_->draw_resolution_scale_x(),
+             guest_height * fh1_other_textures_->draw_resolution_scale_y()};
+  }
+  // Dispatch and sample only this draw's rectangle, even in a larger allocation.
+  const auto grid = ao_policy::GridFor(width, height);
+  ao.full_width = width;
+  ao.full_height = height;
+  ao.downsample = grid.downsample;
+  ao.ao_width = grid.width;
+  ao.ao_height = grid.height;
+  if (ao_policy::CanReuseImages(ao.allocated, {width, height}, other))
+    return true;
+  // Replacing the images requires all uses of their views to have finished.
   if (ao.z.image && !AwaitAllQueueOperationsCompletion()) return false;
   for (auto* image : {&ao.z, &ao.a, &ao.b, &ao.factor}) {
     if (image->view) f.vkDestroyImageView(d, image->view, nullptr);
@@ -390,11 +406,7 @@ bool VulkanCommandProcessor::Fh1WorldAoResources(uint32_t width, uint32_t height
     if (image->memory) f.vkFreeMemory(d, image->memory, nullptr);
     *image = {};
   }
-  ao.full_width = ao.full_height = 0;
-  const auto grid = ao_policy::GridFor(width, height);
-  ao.downsample = grid.downsample;
-  ao.ao_width = grid.width;
-  ao.ao_height = grid.height;
+  ao.allocated = {};
   auto create = [&](Fh1WorldAo::Image& image, uint32_t w, uint32_t h, VkFormat format,
                     VkImageUsageFlags usage) {
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -430,8 +442,7 @@ bool VulkanCommandProcessor::Fh1WorldAoResources(uint32_t width, uint32_t height
   write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
   write.pImageInfo = &factor;
   f.vkUpdateDescriptorSets(d, 1, &write, 0, nullptr);
-  ao.full_width = width;
-  ao.full_height = height;
+  ao.allocated = {width, height};
   ao.images_new = true;
   REXGPU_INFO("FH1 world AO: {}x{} scene, occlusion at {}x{}", width, height, ao.ao_width,
               ao.ao_height);
@@ -669,16 +680,15 @@ bool VulkanCommandProcessor::Fh1WorldAoBeforeDraw(const Shader* pixel_shader,
   ao->computed_frame = frame;
   ao->ready = false;
   if (!Fh1WorldAoProjection(ao->params)) return true;
-  const uint32_t width =
-      (uint32_t(fetch.size_2d.width) + 1) * texture_cache_->draw_resolution_scale_x();
-  const uint32_t height =
-      (uint32_t(fetch.size_2d.height) + 1) * texture_cache_->draw_resolution_scale_y();
+  const uint32_t guest_width = uint32_t(fetch.size_2d.width) + 1;
+  const uint32_t guest_height = uint32_t(fetch.size_2d.height) + 1;
   // Resizing waits for the old images, closing the draw's current submission. Resume even
   // on allocation failure so the guest draw can continue without AO. On device loss the
   // caller must stop this draw instead of recording into a closed submission.
   const auto resources = ao_policy::PrepareResourcesForDraw(
-      [&] { return Fh1WorldAoResources(width, height); },
-      [&] { return submission_open_; }, [&] { return BeginSubmission(false); }, [&] {
+      [&] { return Fh1WorldAoResources(guest_width, guest_height); },
+      [&] { return submission_open_; }, [&] { return BeginSubmission(false); },
+      [&] {
         // The old texture request marked the submission just completed. Mark these images
         // for the resumed submission and reacquire the depth view before recording.
         texture_cache_->RequestTextures(used_texture_mask);
