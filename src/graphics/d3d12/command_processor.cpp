@@ -3736,8 +3736,9 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
 
   texture_cache_->CompletedSubmissionUpdated(submission_completed_);
 
-  // FH1 (#1085): the timestamps of the submissions whose fence has passed (no wait).
-  if (deferred_command_list_.fh1_gpu_profiling()) {
+  // FH1 (#1085): only a previously submitted value proves the timestamps are ready.
+  // Device removal returns UINT64_MAX, past even the next submission.
+  if (deferred_command_list_.fh1_gpu_profiling() && submission_completed_ < submission_current_) {
     fh1_d3d12_gpu_profile.Completed(submission_completed_);
   }
 }
