@@ -438,6 +438,49 @@ std::vector<bool> DepthArithmeticNoContraction(const std::vector<uint32_t>& spir
   return result;
 }
 
+// Interlock runs guest 2x at host 4x without attachments. The golden configurations use
+// native 2x, so translate the fallback too and evaluate its mask for every host coverage.
+void CheckInterlock2xAs4x(const Program& program) {
+  auto features = BaseFeatures();
+  features.fragment_shader_sample_interlock = true;
+  SpirvShaderTranslator translator(features, false, false, true);
+  const auto instructions =
+      Instructions(Translate(translator, program, DefaultModification(translator, program.type)));
+  std::map<uint32_t, uint32_t> constants;
+  std::map<uint32_t, const Instruction*> fields;
+  uint32_t block_2x = 0;
+  for (const Instruction& instruction : instructions) {
+    const auto& w = instruction.words;
+    if (instruction.opcode == spv::OpConstant && w.size() == 4)
+      constants[w[2]] = w[3];
+    if (instruction.opcode == spv::OpBitFieldInsert ||
+        instruction.opcode == spv::OpBitFieldUExtract)
+      fields[w[2]] = &instruction;
+    if (instruction.opcode == spv::OpSwitch && w.size() == 7 &&
+        w[3] == uint32_t(xenos::MsaaSamples::k2X) && w[5] == uint32_t(xenos::MsaaSamples::k4X))
+      block_2x = w[4];
+    // The merge takes the unchanged input for 1x, then the 2x and 4x masks.
+    if (instruction.opcode != spv::OpPhi || w.size() != 9 || w[6] != block_2x)
+      continue;
+    const Instruction& insert = *fields.at(w[5]);
+    CHECK(insert.opcode == spv::OpBitFieldInsert && insert.words[3] == w[3]);
+    const Instruction& extract = *fields.at(insert.words[4]);
+    CHECK(extract.opcode == spv::OpBitFieldUExtract && extract.words[3] == w[3]);
+    CHECK(constants.at(extract.words[5]) == 1);
+    CHECK(constants.at(insert.words[5]) == 1 && constants.at(insert.words[6]) == 31);
+    const uint32_t offset = constants.at(extract.words[4]);
+    CHECK(offset < 4);
+    // Only the top-left and bottom-right host samples (0 and 3) count.
+    constexpr uint32_t expected[] = {0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3};
+    for (uint32_t mask = 0; mask < std::size(expected); ++mask) {
+      const uint32_t second = (mask >> offset) & 1;
+      CHECK(((mask & 1) | (second << 1)) == expected[mask]);
+    }
+    return;
+  }
+  CHECK(false);  // No coverage merge.
+}
+
 // ---- Evaluating a product --------------------------------------------------------------------
 
 // A float or bool vector (1 to 4 lanes).
@@ -785,6 +828,7 @@ int main(int argc, char** argv) {
   if (print_golden) {
     return 0;
   }
+  CheckInterlock2xAs4x(programs[index_of("ps mul r0, r1, r2")]);
   for (const std::vector<uint32_t>& spirv : off) {
     CHECK(SpecConstants(spirv).empty());
     CHECK(CountOpcode(spirv, spv::OpIsNan) == 0);
