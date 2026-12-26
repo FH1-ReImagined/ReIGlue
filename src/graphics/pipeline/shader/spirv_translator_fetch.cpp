@@ -1071,6 +1071,9 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           spv::OpLogicalAnd, type_bool_, fractional_texture,
           builder_->createUnaryOp(spv::OpLogicalNot, type_bool_, full_raster));
       for (unsigned i = 0; i < 2; ++i) {
+        // Only scaled axes have a reciprocal for texel offsets. On the other axis
+        // spv::NoResult would put ID zero in OpSelect, even if its result is unused.
+        if (!(revert_resolution_scale_axes & (UINT32_C(1) << i))) continue;
         const float backing = float(i ? draw_resolution_scale_y_ : draw_resolution_scale_x_);
         const_texture_resolution_scale_reciprocal[i] = builder_->createTriOp(spv::OpSelect,
             type_float_, fractional_texture, const_texture_resolution_scale_reciprocal[i],
