@@ -537,13 +537,19 @@ void SpirvShaderTranslator::StartTranslation() {
       {"fh1_scene_resolve_textures", offsetof(SystemConstants, fh1_scene_resolve_textures), type_uint_},
       {"fh1_hud_resolve_textures", offsetof(SystemConstants, fh1_hud_resolve_textures), type_uint_},
   };
+  // Emit the resolve producer fields only for their shader pack configuration.
+  // Otherwise even an unused member would change the default SPIR-V.
+  static_assert(rex::countof(system_constants) == kSystemConstantFh1HudResolveTextures + 1);
+  constexpr size_t kLegacyMemberCount = kSystemConstantFh1ResolveRaster;
+  const size_t system_constant_count =
+      fh1_resolve_producers_ ? rex::countof(system_constants) : kLegacyMemberCount;
   id_vector_temp_.clear();
-  id_vector_temp_.reserve(rex::countof(system_constants));
-  for (size_t i = 0; i < rex::countof(system_constants); ++i) {
+  id_vector_temp_.reserve(system_constant_count);
+  for (size_t i = 0; i < system_constant_count; ++i) {
     id_vector_temp_.push_back(system_constants[i].type);
   }
   spv::Id type_system_constants = builder_->makeStructType(id_vector_temp_, "XeSystemConstants");
-  for (size_t i = 0; i < rex::countof(system_constants); ++i) {
+  for (size_t i = 0; i < system_constant_count; ++i) {
     const SystemConstant& system_constant = system_constants[i];
     builder_->addMemberName(type_system_constants, static_cast<unsigned int>(i),
                             system_constant.name);
