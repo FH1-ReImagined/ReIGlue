@@ -56,6 +56,7 @@ class TestProfile : public Fh1GpuProfileCore {
   using Fh1GpuProfileCore::NotMeasured;
   using Fh1GpuProfileCore::not_measured;
   using Fh1GpuProfileCore::not_measured_frames;
+  using Fh1GpuProfileCore::overflowed_;
   using Fh1GpuProfileCore::StartReports;
   using Fh1GpuProfileCore::StopReports;
 
@@ -229,6 +230,107 @@ void NotMeasuredFrames() {
   std::filesystem::remove(path);
 }
 
+// Frame 1 was counted at 1 s. Its tail is alone at the next deadline, followed by failed
+// readings. Each deadline must account for its own losses and close open tags, while keeping
+// the measured time until the next measured frame supplies a denominator.
+void LateSubmissions() {
+  const std::string path = CsvPath("late");
+  TestProfile p;
+  uint32_t ended = 1;
+  p.NameSegmentsUpTo(&ended);
+  p.StartReports(1.0, path, kStart);
+  p.BeginReading();
+  p.Submission(1, {0, 2000}, {Fh1GpuProfileCore::kResolve, 0}, {Tag(1, 0), 0});
+  p.EndReading(kStart + std::chrono::seconds(1));
+  p.BeginReading();
+  p.Submission(1, {0, 3000, 4000}, {Fh1GpuProfileCore::kReadback, Fh1GpuProfileCore::kUpload, 0},
+               {Tag(1, 0), Tag(2, 3), 0});
+  p.EndReading(kStart + std::chrono::seconds(2));
+  ended = 2;  // Too late for the upload: unlabelled at 2 s, with its class kept.
+  for (int second = 3; second <= 5; ++second) {
+    p.BeginReading();
+    p.NotMeasured(second);
+    p.NotMeasured(second);
+    ++p.overflowed_;
+    p.EndReading(kStart + std::chrono::seconds(second));
+    CHECK(!p.not_measured() && !p.not_measured_frames() && !p.overflowed_);
+  }
+  p.BeginReading();
+  p.Submission(6, {0, 2000}, {Fh1GpuProfileCore::kResolve, 0}, {Tag(2, 0), 0});
+  p.EndReading(kStart + std::chrono::milliseconds(5100));
+  p.StopReports();
+  const std::string expected = std::string(kHeader) +
+                               "0,1.0,1,2.000,resolve copy,2.0000,1.00\n"
+                               "0,1.0,1,2.000,pass|L1|cls|0|resolve copy,2.0000,1.00\n"
+                               "1,5.1,1,6.000,readback,3.0000,1.00\n"
+                               "1,5.1,1,6.000,resolve copy,2.0000,1.00\n"
+                               "1,5.1,1,6.000,upload,1.0000,1.00\n"
+                               "1,5.1,1,6.000,pass|L4278190080|cls|3|upload,1.0000,1.00\n"
+                               "1,5.1,1,6.000,pass|L2|cls|0|resolve copy,2.0000,1.00\n"
+                               "1,5.1,1,6.000,pass|L1|cls|0|readback,3.0000,1.00\n";
+  CHECK(ReadText(path) == expected);
+  std::filesystem::remove(path);
+}
+
+// Even a first frame of zero is distinguishable from no frame. Its late submissions span
+// another period and more distinct keys than the pass ledger ring. Retain known labels and
+// account for excess ones in the matching unlabelled class.
+void LatePassLimit() {
+  const std::string path = CsvPath("limit");
+  TestProfile p;
+  const uint32_t ended = 8194;
+  p.NameSegmentsUpTo(&ended);
+  p.StartReports(1.0, path, kStart);
+  for (int second = 1; second <= 2; ++second) {
+    p.BeginReading();
+    p.Submission(0, {0, 1000}, {Fh1GpuProfileCore::kUpload, 0}, {Tag(1, 3), 0});
+    p.EndReading(kStart + std::chrono::seconds(second));
+  }
+  p.BeginReading();
+  for (uint32_t tag = 2; tag <= ended; ++tag) {
+    p.Submission(0, {0, 1}, {Fh1GpuProfileCore::kUpload, 0}, {Tag(tag, 3), 0});
+  }
+  p.Submission(0, {0, 1000}, {Fh1GpuProfileCore::kUpload, 0}, {Tag(1, 3), 0});
+  p.EndReading(kStart + std::chrono::seconds(3));
+  p.BeginReading();
+  p.Submission(1, {0, 1000}, {Fh1GpuProfileCore::kSwap, 0}, {Tag(1, 3), 0});
+  p.EndReading(kStart + std::chrono::milliseconds(3100));
+  p.StopReports();
+  const std::string csv = ReadText(path);
+  CHECK(csv.find("0,1.0,1,1.000,upload,1.0000,1.00\n") != std::string::npos);
+  CHECK(csv.find("1,3.1,1,11.193,pass|L1|cls|3|upload,2.0000,2.00\n") != std::string::npos);
+  CHECK(csv.find("pass|L4278190080|cls|3|upload,0.0020,2.00\n") != std::string::npos);
+  std::filesystem::remove(path);
+}
+
+// Both backends start at 1 and reuse their profile object. Its previous partial report and
+// pass ledger must not follow it into the next context. Keep window numbers distinct on append.
+void RestartReports() {
+  const std::string path = CsvPath("restart");
+  TestProfile p;
+  const uint32_t ended = 1;
+  p.NameSegmentsUpTo(&ended);
+  p.StartReports(1.0, path, kStart);
+  p.BeginReading();
+  p.Submission(1, {0, 1000}, {Fh1GpuProfileCore::kUpload, 0}, {Tag(1, 0), 0});
+  p.EndReading(kStart + std::chrono::seconds(1));
+  p.BeginReading();
+  p.Submission(1, {0, 3000}, {Fh1GpuProfileCore::kReadback, 0}, {Tag(2, 0), 0});
+  p.EndReading(kStart + std::chrono::seconds(2));
+  p.StopReports();
+  p.StartReports(1.0, path, kStart);
+  p.BeginReading();
+  p.Submission(1, {0, 2000}, {Fh1GpuProfileCore::kSwap, 0}, {Tag(1, 0), 0});
+  p.EndReading(kStart + std::chrono::seconds(1));
+  p.StopReports();
+  const std::string expected = std::string(kHeader) +
+                               "0,1.0,1,1.000,upload,1.0000,1.00\n"
+                               "0,1.0,1,1.000,pass|L1|cls|0|upload,1.0000,1.00\n" +
+                               kHeader + "1,1.0,1,2.000,swap,2.0000,1.00\n";
+  CHECK(ReadText(path) == expected);
+  std::filesystem::remove(path);
+}
+
 // The slot: the last query kept for the end; full counted once, no end timestamp then.
 void SlotRule() {
   Fh1GpuProfileSlot slot;
@@ -315,6 +417,9 @@ int main() {
   ExactCsv();
   SumsFramesTagsAndMask();
   NotMeasuredFrames();
+  LateSubmissions();
+  LatePassLimit();
+  RestartReports();
   SlotRule();
   ZoneTracker();
   ZoneIdsStopBelowNoZone();
