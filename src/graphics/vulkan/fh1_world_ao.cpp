@@ -59,6 +59,9 @@ layout(push_constant) uniform Params {
   ivec4 size;  // AO width, height, full width, height
   ivec4 misc;  // downsample, stencil available
 } pc;
+// The cache may bind an unscaled resolve or a 1x1 fallback. Check each view
+// against the full scene once per invocation, before the sampling loops.
+bool coversScene(ivec2 extent) { return all(greaterThanEqual(extent, pc.size.zw)); }
 float depthAt(ivec2 p) { return texelFetch(depthTex, ivec3(p, 0), 0).r; }
 float viewZ(float d) {
   float den = 1.0 - pc.proj.x - d;
@@ -68,7 +71,6 @@ float viewZ(float d) {
 // The pre-pass stencil (low byte of the depth word): 0 the static world, 3 x an object id for
 // the cars, 128 the ground around the player's car, 129 the alpha-tested trees.
 bool keepsItsShading(ivec2 p) {
-  if (pc.misc.y == 0) return false;
   uint s = uint(round(texelFetch(packedTex, ivec3(p, 0), 0).x * 255.0));
   return (s >= 1u && s < 128u) || s == 129u;
 }
@@ -79,6 +81,10 @@ constexpr char kPrepare[] = R"glsl(
 void main() {
   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(p, pc.size.xy))) return;
+  if (!coversScene(textureSize(depthTex, 0).xy)) {
+    imageStore(zImage, p, vec4(0.0));
+    return;
+  }
   int d = pc.misc.x;
   float best = 0.0;
   for (int j = 0; j < d; ++j)
@@ -177,12 +183,17 @@ constexpr char kCompose[] = R"glsl(
 void main() {
   ivec2 t = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(t, imageSize(factorImage)))) return;
+  if (!coversScene(textureSize(depthTex, 0).xy)) {
+    imageStore(factorImage, t, vec4(1.0));
+    return;
+  }
+  bool hasStencil = pc.misc.y != 0 && coversScene(textureSize(packedTex, 0).xy);
   vec4 result = vec4(1.0);
   for (int k = 0; k < 4; ++k) {
     ivec2 q = ivec2(t.x * 4 + k, t.y);
     if (q.x >= pc.size.z) break;
     float z = viewZ(depthAt(q));
-    if (z <= 0.0 || z >= pc.ao.w || keepsItsShading(q)) continue;
+    if (z <= 0.0 || z >= pc.ao.w || (hasStencil && keepsItsShading(q))) continue;
     vec2 h = (vec2(q) + 0.5) / float(pc.misc.x) - 0.5;
     ivec2 h0 = ivec2(floor(h));
     vec2 f = h - vec2(h0);
