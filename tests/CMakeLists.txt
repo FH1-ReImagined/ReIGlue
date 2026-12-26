@@ -11,6 +11,11 @@ add_executable(fh1_screen_raster_test fh1_screen_raster_test.cpp)
 target_include_directories(fh1_screen_raster_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.screen_raster COMMAND fh1_screen_raster_test)
 
+# FH1 (1620, #1137): the world AO allocation across split scene and HUD frames, no Vulkan.
+add_executable(fh1_world_ao_resize_test fh1_world_ao_resize_test.cpp)
+target_include_directories(fh1_world_ao_resize_test PRIVATE ${PROJECT_SOURCE_DIR}/src/graphics/vulkan)
+add_test(NAME fh1.world_ao_resize COMMAND fh1_world_ao_resize_test)
+
 # FH1 (0650): the model list registry and its shadow compare, header only, on a fixture of FH1's
 # converter (tests/fh1_native_list_fixture.h).
 add_executable(fh1_native_list_test fh1_native_list_test.cpp)

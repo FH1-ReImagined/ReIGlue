@@ -879,7 +879,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void Fh1WorldAoShutdown();
   bool Fh1WorldAoBeforeDraw(const Shader* pixel_shader, uint32_t used_texture_mask);
   void Fh1WorldAoAfterDraw(const Shader* pixel_shader);
-  bool Fh1WorldAoResources(uint32_t width, uint32_t height);
+  bool Fh1WorldAoResources(uint32_t guest_width, uint32_t guest_height);
   void Fh1WorldAoCompute(VkImageView depth_view, VkImageView packed_view);
   VkPipeline Fh1WorldAoApplyPipeline(VulkanRenderTargetCache::RenderPassKey key);
   bool Fh1WorldAoProjection(float* params);
