@@ -2,6 +2,56 @@
 # The GLSL passes and their headers are fetched once, verified by SHA-256 and embedded
 # into the GPU library; the renderer compiles the one permutation it needs at startup
 # with its built-in glslang. No AMD binaries or prebuilt shader permutations are used.
+
+function(_fh1_fsr3_fetch relative source expected_hash)
+    # EXPECTED_HASH makes file(DOWNLOAD) fail during a transfer error, before
+    # STATUS can be handled. Verify completed transfers before publishing them.
+    string(RANDOM LENGTH 12 nonce)
+    set(part "${source}.download-${nonce}")
+    foreach(attempt RANGE 1 3)
+        file(DOWNLOAD "${_fh1_fsr3_base}/${relative}" "${part}"
+             TLS_VERIFY ON TIMEOUT 180 STATUS status LOG log)
+        list(GET status 0 code)
+        if(code EQUAL 0)
+            file(SHA256 "${part}" actual_hash)
+            if(NOT actual_hash STREQUAL expected_hash)
+                file(REMOVE "${part}")
+                message(FATAL_ERROR "FidelityFX FSR 3 SHA-256 mismatch for ${relative}: expected ${expected_hash}, got ${actual_hash}")
+            endif()
+            file(RENAME "${part}" "${source}" RESULT result)
+            if(NOT result STREQUAL "0")
+                file(REMOVE "${part}")
+                message(FATAL_ERROR "Cannot install FidelityFX FSR 3 ${relative}: ${result}")
+            endif()
+            return()
+        endif()
+        file(REMOVE "${part}")
+
+        # libcurl 22 also covers permanent errors. Check the last HTTP response
+        # after any redirects, without printing the potentially sensitive log.
+        if(code EQUAL 22)
+            string(REGEX MATCHALL "(^|\n)HTTP/[0-9.]+ [0-9][0-9][0-9]" responses "${log}")
+            if(NOT responses)
+                break()
+            endif()
+            list(GET responses -1 response)
+            string(STRIP "${response}" response)
+            string(APPEND status " (${response})")
+            if(NOT response MATCHES " (408|429|500|502|503|504)$")
+                break()
+            endif()
+        elseif(NOT code MATCHES "^(5|6|7|18|28|52|55|56|92)$")
+            # Retry only DNS, connection, incomplete transfer, timeout and stream errors.
+            break()
+        endif()
+        if(attempt LESS 3)
+            message(STATUS "Retrying FidelityFX FSR 3 ${relative} in ${attempt}s: ${status}")
+            execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep "${attempt}")
+        endif()
+    endforeach()
+    message(FATAL_ERROR "FidelityFX FSR 3 download failed for ${relative}: ${status}. Retry with network access, set REXGLUE_FSR3_SDK to a FidelityFX SDK v1.1.4 checkout, or disable REXGLUE_USE_FSR3.")
+endfunction()
+
 set(_fh1_fsr3_revision "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55")
 set(_fh1_fsr3_base "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/${_fh1_fsr3_revision}")
 if(NOT REXGLUE_FSR3_SDK)
@@ -70,14 +120,7 @@ if(NOT EXISTS "${_fh1_fsr3_inc}" OR NOT _fh1_fsr3_old STREQUAL "${_fh1_fsr3_stam
             get_filename_component(parent "${source}" DIRECTORY)
             file(MAKE_DIRECTORY "${parent}")
             message(STATUS "Fetching pinned AMD FidelityFX FSR 3 source: ${relative}")
-            file(DOWNLOAD "${_fh1_fsr3_base}/${relative}" "${source}.download"
-                 EXPECTED_HASH "SHA256=${expected_hash}" TLS_VERIFY ON
-                 TIMEOUT 180 STATUS download_status)
-            list(GET download_status 0 download_code)
-            if(NOT download_code EQUAL 0)
-                message(FATAL_ERROR "FidelityFX FSR 3 download failed: ${download_status}. Retry with network access, set REXGLUE_FSR3_SDK to a FidelityFX SDK v1.1.4 checkout, or disable REXGLUE_USE_FSR3.")
-            endif()
-            file(RENAME "${source}.download" "${source}")
+            _fh1_fsr3_fetch("${relative}" "${source}" "${expected_hash}")
         endif()
         # Shader-relative names: headers below sdk/include/FidelityFX/gpu, passes by file name.
         string(REGEX REPLACE "^sdk/include/FidelityFX/gpu/" "" name "${relative}")
