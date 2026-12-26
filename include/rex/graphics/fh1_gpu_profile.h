@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -148,9 +149,9 @@ class Fh1GpuProfileCore {
 
   // One reading of the submissions completed since the last one: BeginReading, AddSubmission for
   // each in submission order (so that a frame's submissions count one frame), EndReading (which
-  // reports when the period has passed). `ticks[i]` is timestamp i, `zones[i]` and `tags[i]` the
-  // zone and tag of the interval it starts; the last one only ends an interval. Intervals over a
-  // second (a wrapped or reordered pair) are left out.
+  // reports losses each period and holds a previously counted frame's tail until a new frame).
+  // `ticks[i]` is timestamp i, `zones[i]` and `tags[i]` the zone and tag of the interval it starts.
+  // The last timestamp only ends an interval. Intervals over a second are left out.
   void BeginReading();
   void AddSubmission(uint64_t frame, const uint64_t* ticks, const uint16_t* zones,
                      const uint32_t* tags, uint32_t count, uint64_t tick_mask,
@@ -176,6 +177,7 @@ class Fh1GpuProfileCore {
   };
 
   void Report(Clock::time_point now);
+  void ResetWindow(bool keep_measurements);
   const char* LookupZoneName(uint16_t zone) const;
   void AddTagged(uint32_t tag, uint16_t kind, double ms);
 
@@ -185,7 +187,9 @@ class Fh1GpuProfileCore {
   std::chrono::steady_clock::time_point start_{};
   std::vector<ZoneSum> sums_;
   double busy_ms_ = 0.0;
-  uint64_t submissions_ = 0, frames_ = 0, last_frame_ = 0;
+  uint64_t submissions_ = 0, frames_ = 0;
+  std::optional<uint64_t> last_frame_;
+  bool deferred_report_ = false;
   uint64_t skipped_ = 0;
   std::unordered_set<uint64_t> skipped_frames_;  // the window's frames with a submission skipped
   uint32_t window_ = 0;

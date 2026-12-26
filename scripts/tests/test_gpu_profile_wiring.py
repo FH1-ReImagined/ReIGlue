@@ -143,7 +143,8 @@ def test_both_profiles_are_the_shared_part_and_hand_it_their_ticks():
         text = read(path)
         initialize = function_body(text, "bool Fh1GpuProfile::Initialize")
         assert "StartReports(period_s, path);" in initialize, path
-        assert "StopReports();" in function_body(text, "void Fh1GpuProfile::Shutdown()"), path
+        shutdown = without_comments(function_body(text, "void Fh1GpuProfile::Shutdown()"))
+        assert "StopReports();" in shutdown and "slot.pending = false;" in shutdown, path
         completed = function_body(text, "void Fh1GpuProfile::Completed(uint64_t completed)")
         in_order(completed, "BeginReading();", "s.submission <= completed", "slot.pending = false;",
                  "AddSubmission(slot.frame,", "EndReading();")
