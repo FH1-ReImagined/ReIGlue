@@ -53,6 +53,7 @@
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
 #if REX_PLATFORM_MAC
 #include <mach/mach.h>
+#include <rex/graphics/pipeline/texture/util.h>
 #endif
 #if REX_PLATFORM_LINUX
 #include <unistd.h>
@@ -7292,9 +7293,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           color.color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10 &&
           pixel_shader->ucode_data_hash() == 0x6E57A6E305D5D69Bull) {
         const auto input = regs.GetTextureFetch(0);
-        screen_filter = input.dimension == xenos::DataDimension::k2DOrStacked &&
+        // The slot may contain vertex data or an unbound descriptor. Match the texture
+        // cache's invalid-fetch policy and address normalization before changing layers.
+        const bool texture = input.type == xenos::FetchConstantType::kTexture ||
+                             (input.type == xenos::FetchConstantType::kInvalidTexture &&
+                              REXCVAR_GET(gpu_allow_invalid_fetch_constants));
+        if (texture && input.dimension == xenos::DataDimension::k2DOrStacked &&
             input.format == xenos::TextureFormat::k_2_10_10_10_AS_16_16_16_16 &&
-            input.size_2d.width == 1279 && input.size_2d.height == 719;
+            input.size_2d.width == 1279 && input.size_2d.height == 719) {
+          uint32_t base_page, mip_page;
+          texture_util::GetSubresourcesFromFetchConstant(input, nullptr, nullptr, nullptr,
+                                                         &base_page, &mip_page, nullptr, nullptr);
+          screen_filter = base_page != 0 || mip_page != 0;
+        }
       }
 #endif
       if (screen_filter) {

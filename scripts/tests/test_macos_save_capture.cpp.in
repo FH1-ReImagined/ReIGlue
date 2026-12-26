@@ -1,0 +1,118 @@
+// Use the real bit fields and texture subresource decoding, with no GPU objects.
+#include <rex/graphics/pipeline/texture/util.h>
+#include <rex/graphics/registers.h>
+
+#include <cstdio>
+
+using namespace rex::graphics;
+
+struct Draw {
+  reg::RB_SURFACE_INFO surface{};
+  reg::RB_COLOR_INFO color{};
+  xenos::xe_gpu_texture_fetch_t input{};
+  uint64_t shader = 0x6E57A6E305D5D69Bull;
+  bool fh1_hold_scene_layer = false, gpu_allow_invalid_fetch_constants = true;
+  bool fh1_scene_composited_ = false, fh1_native_hud_active_ = false, fh1_seed_pending_ = false;
+  unsigned fh1_scene_base_ = 0, reads = 0;
+
+  Draw() {
+    surface.surface_pitch = 1280;
+    surface.msaa_samples = xenos::MsaaSamples::k1X;
+    color.color_format = xenos::ColorRenderTargetFormat::k_2_10_10_10;
+    color.color_base = 64;
+    input.type = xenos::FetchConstantType::kTexture;
+    input.dimension = xenos::DataDimension::k2DOrStacked;
+    input.format = xenos::TextureFormat::k_2_10_10_10_AS_16_16_16_16;
+    input.base_address = 1;
+    input.size_2d.width = 1279;
+    input.size_2d.height = 719;
+  }
+
+  uint64_t ucode_data_hash() const { return shader; }
+  auto GetTextureFetch(unsigned index) {
+    ++reads;
+    return index ? xenos::xe_gpu_texture_fetch_t{} : input;
+  }
+  void Fh1SelectNativeHud(bool active) { fh1_native_hud_active_ = active; }
+
+  void run(bool mac) {
+    auto& regs = *this;
+    auto* pixel_shader = this;
+#define REXCVAR_GET(name) name
+#undef REX_PLATFORM_MAC
+#define REX_PLATFORM_MAC 1
+    if (mac) {
+#include "draw.inc"
+    } else {
+#undef REX_PLATFORM_MAC
+#define REX_PLATFORM_MAC 0
+#include "draw.inc"
+    }
+  }
+};
+
+int main() {
+  int failures = 0;
+  auto check = [&](Draw draw, const char* name, bool hud, bool scene, bool mac = true) {
+    draw.run(mac);
+    if (draw.fh1_native_hud_active_ != hud || draw.fh1_scene_composited_ != scene ||
+        draw.fh1_seed_pending_ || (!mac && draw.reads)) {
+      std::fprintf(stderr, "Unexpected layer selection: %s\n", name);
+      ++failures;
+    }
+  };
+
+  check({}, "Mac save", true, false);
+  check({}, "non-Mac save", false, true, false);
+  Draw d;
+  d.input.type = xenos::FetchConstantType::kInvalidTexture;
+  check(d, "permitted invalid texture", true, false);
+  d.gpu_allow_invalid_fetch_constants = false;
+  check(d, "disabled invalid texture", false, true);
+  d = {};
+  d.input.type = xenos::FetchConstantType::kVertex;
+  check(d, "vertex", false, true);
+  d.input.type = xenos::FetchConstantType::kInvalidVertex;
+  check(d, "invalid vertex", false, true);
+  d = {};
+  d.input.base_address = 0;
+  check(d, "unbound texture", false, true);
+  d.input.base_address = 0x20000;
+  check(d, "address wraps to zero", false, true);
+  d.input.mip_address = 1;
+  check(d, "no accessible mip level", false, true);
+  d.input.mip_max_level = 1;
+  check(d, "bound mip texture", true, false);
+  d = {};
+  d.input.size_2d.width = 1280;
+  check(d, "width is stored minus one", false, true);
+  d = {};
+  d.input.size_2d.height = 720;
+  check(d, "height is stored minus one", false, true);
+  d = {};
+  d.input.format = xenos::TextureFormat::k_2_10_10_10;
+  check(d, "different texture format", false, true);
+  d = {};
+  d.input.dimension = xenos::DataDimension::kCube;
+  check(d, "cube", false, true);
+  d = {};
+  d.shader ^= 1;
+  check(d, "other shader", false, true);
+  d = {};
+  d.surface.surface_pitch = 640;
+  check(d, "small target", false, false);
+  d = {};
+  d.surface.msaa_samples = xenos::MsaaSamples::k2X;
+  check(d, "multisampled target", false, false);
+  d = {};
+  d.fh1_hold_scene_layer = true;
+  check(d, "Big Shot", false, true);
+  d = {};
+  d.fh1_scene_composited_ = true;
+  check(d, "scene already composited", false, true);
+  d = {};
+  d.color.color_format = xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10;
+  check(d, "ordinary HUD", true, false);
+  check(d, "non-Mac HUD", true, false, false);
+  return failures != 0;
+}
