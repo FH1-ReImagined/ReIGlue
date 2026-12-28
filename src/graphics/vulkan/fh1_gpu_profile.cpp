@@ -68,6 +68,7 @@ void Fh1GpuProfile::Shutdown() {
       if (slot.pool != VK_NULL_HANDLE) {
         dfn.vkDestroyQueryPool(device_->device(), slot.pool, nullptr);
         slot.pool = VK_NULL_HANDLE;
+        slot.pending = false;  // An unread submission cannot belong to the next device's pool.
       }
     }
   }

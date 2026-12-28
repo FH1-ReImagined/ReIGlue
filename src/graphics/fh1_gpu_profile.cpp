@@ -51,6 +51,10 @@ void WarnUnavailable(const char* renderer, const char* reason) {
 }  // namespace fh1_gpu_profile
 
 namespace {
+constexpr uint64_t UnlabelledKey(uint32_t tag) {
+  return uint64_t(0xFF000000u) << 8 | (tag & 31);
+}
+
 const char* const kFixedNames[Fh1GpuProfileCore::kFixedCount] = {
     "other", "upload", "texture load", "rt transfer", "resolve copy", "resolve dump",
     "resolve direct", "resolve clear", "readback", "swap", "fh1 effects",
@@ -75,19 +79,36 @@ void Fh1GpuProfileCore::StartReports(double period_s, const std::string& path,
 }
 
 void Fh1GpuProfileCore::StopReports() {
+  if (deferred_report_) {
+    REXGPU_INFO("FH1 GPU profile: {:.3f} ms held at shutdown, no new frame to report", busy_ms_);
+  }
   if (file_) {
     std::fclose(file_);
     file_ = nullptr;
   }
+  // Both renderers reuse the profile object. Leave incomplete windows out of the CSV and
+  // drop the old command processor's pass callbacks, but keep window numbers unique on append.
+  ResetWindow(false);
+  last_frame_.reset();
+  tag_ = 0;
+  key_of_tag_ = {};
+  name_of_key_ = {};
 }
 
 void Fh1GpuProfileCore::AddTagged(uint32_t tag, uint16_t kind, double ms) {
-  const uint64_t key = key_of_tag_(tag);
+  uint64_t key = key_of_tag_(tag);
   if (key == ~uint64_t(0)) {
     pending_tags_.push_back({tag, kind, ms});
     return;
   }
-  ZoneSum& sum = tag_sums_[kind][key];
+  // A single frame can span arbitrarily many periods. Beyond one ledger ring of keys per
+  // kind, keep accumulating new late labels by class until the next measured frame.
+  constexpr size_t kMaxLateKeysPerKind = 8192;  // kLabelRing in fh1_pass_ledger.cpp.
+  auto& sums = tag_sums_[kind];
+  if (deferred_report_ && !frames_ && sums.size() >= kMaxLateKeysPerKind && !sums.contains(key)) {
+    key = UnlabelledKey(tag);
+  }
+  ZoneSum& sum = sums[key];
   sum.ms += ms;
   ++sum.intervals;
 }
@@ -119,13 +140,14 @@ void Fh1GpuProfileCore::AddSubmission(uint64_t frame, const uint64_t* ticks,
     sums_[zone].ms += ms;
     ++sums_[zone].intervals;
     busy_ms_ += ms;
-    if (key_of_tag_)
+    if (file_ && key_of_tag_)
       AddTagged(tags[i - 1], std::min<uint16_t>(zone, kFirstDrawZone), ms);
   }
 }
 
 void Fh1GpuProfileCore::EndReading(Clock::time_point now) {
-  if (std::chrono::duration<double>(now - window_start_).count() >= period_s_) {
+  if ((deferred_report_ && frames_) ||
+      std::chrono::duration<double>(now - window_start_).count() >= period_s_) {
     Report(now);
     window_start_ = now;
   }
@@ -145,6 +167,25 @@ const char* Fh1GpuProfileCore::LookupZoneName(uint16_t zone) const {
 }
 
 void Fh1GpuProfileCore::Report(Clock::time_point now) {
+  // Close unnamed segments at each deadline even when the CSV rows have to wait.
+  for (const PendingTag& p : pending_tags_) {
+    ZoneSum& sum = tag_sums_[p.kind][UnlabelledKey(p.tag)];
+    sum.ms += p.ms;
+    ++sum.intervals;
+  }
+  if (!frames_ && submissions_) {
+    // All measurements belong to the last frame of the previous report. Keep its time
+    // without counting that frame twice. Loss counts still belong to this period alone.
+    if (skipped_ || overflowed_) {
+      REXGPU_INFO(
+          "FH1 GPU profile: holding {:.3f} ms for the next measured frame "
+          "(last {:.0f} s, {} not measured in {} frames, {} full)",
+          busy_ms_, std::chrono::duration<double>(now - window_start_).count(), skipped_,
+          skipped_frames_.size(), overflowed_);
+    }
+    ResetWindow(true);
+    return;
+  }
   if (!frames_ && (skipped_ || overflowed_)) {
     // 1440: a window without a measured submission still says what it lost.
     REXGPU_INFO(
@@ -193,13 +234,6 @@ void Fh1GpuProfileCore::Report(Clock::time_point now) {
                      busy_ms_ / frames, name.c_str(), sums_[z].ms / frames,
                      double(sums_[z].intervals) / frames);
       }
-      // FH1 (0670): by pass ledger key and kind of work; what is still not named, unlabelled.
-      for (const PendingTag& p : pending_tags_) {
-        ZoneSum& sum = tag_sums_[p.kind][uint64_t(0xFF000000u) << 8 | (p.tag & 31)];
-        sum.ms += p.ms;
-        ++sum.intervals;
-      }
-      pending_tags_.clear();
       if (name_of_key_) {
         for (uint16_t kind = 0; kind <= kFirstDrawZone; ++kind) {
           const char* kind_name = kind < kFixedCount ? kFixedNames[kind] : "draws";
@@ -217,14 +251,23 @@ void Fh1GpuProfileCore::Report(Clock::time_point now) {
       std::fflush(file_);
     }
   }
+  ++window_;
+  ResetWindow(false);
+}
+
+void Fh1GpuProfileCore::ResetWindow(bool keep_measurements) {
+  skipped_ = overflowed_ = 0;
+  skipped_frames_.clear();
+  pending_tags_.clear();
+  deferred_report_ = keep_measurements;
+  if (keep_measurements)
+    return;
   for (auto& sums : tag_sums_)
     sums.clear();
-  pending_tags_.clear();
-  ++window_;
-  for (ZoneSum& sum : sums_) sum = ZoneSum();
+  for (ZoneSum& sum : sums_)
+    sum = ZoneSum();
   busy_ms_ = 0.0;
-  submissions_ = skipped_ = overflowed_ = frames_ = 0;
-  skipped_frames_.clear();
+  submissions_ = frames_ = 0;
 }
 
 uint16_t Fh1GpuProfileCore::AddZone(uint64_t key, std::string name) {

@@ -7,11 +7,14 @@ as Vulkan wrote before), Direct3D 12 issues its timestamps through the deferred 
 the submission's start and end and at each new zone, reads them only after the fence, drops the
 rest of a full submission, warns once when it cannot measure, and costs a flag's test when off.
 
+The fence test compiles a CPU fixture with CXX. It needs a C++20 compiler and no Direct3D SDK.
 Run with: python -m pytest scripts/tests/test_gpu_profile_wiring.py
 """
 
+import os
 from pathlib import Path
 import re
+import subprocess
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED_HEADER = REPO_ROOT / "include/rex/graphics/fh1_gpu_profile.h"
@@ -143,7 +146,8 @@ def test_both_profiles_are_the_shared_part_and_hand_it_their_ticks():
         text = read(path)
         initialize = function_body(text, "bool Fh1GpuProfile::Initialize")
         assert "StartReports(period_s, path);" in initialize, path
-        assert "StopReports();" in function_body(text, "void Fh1GpuProfile::Shutdown()"), path
+        shutdown = without_comments(function_body(text, "void Fh1GpuProfile::Shutdown()"))
+        assert "StopReports();" in shutdown and "slot.pending = false;" in shutdown, path
         completed = function_body(text, "void Fh1GpuProfile::Completed(uint64_t completed)")
         in_order(completed, "BeginReading();", "s.submission <= completed", "slot.pending = false;",
                  "AddSubmission(slot.frame,", "EndReading();")
@@ -237,6 +241,26 @@ def test_d3d12_profile_queries_resolve_and_read_without_waiting():
     vulkan_header = read(VULKAN_HEADER)
     # The same mark limit as Vulkan on Windows and Linux.
     in_order(vulkan_header, "#else", "static constexpr uint32_t kQueriesPerSlot = 8192;")
+
+
+def test_d3d12_profile_fence_values(tmp_path):
+    """Exercise the real dispatch, including the device removal value, on a CPU."""
+    fence = function_body(read(D3D12), "void D3D12CommandProcessor::CheckSubmissionFence")
+    anchor = "texture_cache_->CompletedSubmissionUpdated(submission_completed_);"
+    dispatch = fence.split(anchor, 1)[1]
+    assert "fh1_d3d12_gpu_profile.Completed(" in dispatch
+
+    harness = Path(__file__).with_suffix(".cpp.in").read_text(encoding="utf-8")
+    cpp = tmp_path / "profile_fence.cpp"
+    cpp.write_text(harness.replace("// PROFILE_DISPATCH", dispatch), encoding="utf-8")
+    binary = tmp_path / ("profile_fence.exe" if os.name == "nt" else "profile_fence")
+    cxx = os.environ.get("CXX", "clang-cl" if os.name == "nt" else "c++")
+    if Path(cxx).stem.lower() in ("cl", "clang-cl"):
+        flags = ["/nologo", "/std:c++20", "/EHsc", "/W4", f"/Fe:{binary}"]
+    else:
+        flags = ["-std=c++20", "-Wall", "-Wextra", "-o", str(binary)]
+    subprocess.run([cxx, *flags, str(cpp)], cwd=tmp_path, check=True, timeout=60)
+    subprocess.run([str(binary)], cwd=tmp_path, check=True, timeout=10)
 
 
 def test_d3d12_command_processor_wiring():
