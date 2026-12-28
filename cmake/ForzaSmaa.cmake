@@ -1,4 +1,6 @@
 # SMAA 1x, official MIT sources and lookup tables. No NVIDIA runtime required.
+include("${CMAKE_CURRENT_LIST_DIR}/ForzaPinnedDownload.cmake")
+
 set(_smaa_revision "71c806a838bdd7d517df19192a20f0c61b3ca29d")
 set(_smaa_root "${CMAKE_BINARY_DIR}/_deps/smaa-${_smaa_revision}")
 set(_smaa_files
@@ -21,13 +23,8 @@ while(_smaa_index LESS _smaa_count)
   if(NOT actual STREQUAL expected)
     get_filename_component(parent "${path}" DIRECTORY)
     file(MAKE_DIRECTORY "${parent}")
-    file(DOWNLOAD "https://raw.githubusercontent.com/iryoku/smaa/${_smaa_revision}/${relative}"
-      "${path}.download" EXPECTED_HASH "SHA256=${expected}" TLS_VERIFY ON TIMEOUT 180 STATUS status)
-    list(GET status 0 code)
-    if(NOT code EQUAL 0)
-      message(FATAL_ERROR "Pinned SMAA source download failed: ${status}")
-    endif()
-    file(RENAME "${path}.download" "${path}")
+    _fh1_fetch_pinned("SMAA" "https://raw.githubusercontent.com/iryoku/smaa/${_smaa_revision}"
+      "${relative}" "${path}" "${expected}" "Check network access and retry.")
   endif()
 endwhile()
 set(FH1_SMAA_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/fh1-smaa")
