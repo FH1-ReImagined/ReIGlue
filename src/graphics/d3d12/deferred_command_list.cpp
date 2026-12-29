@@ -10,12 +10,15 @@
  */
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
 #include <rex/graphics/d3d12/fh1_gpu_profile.h>
 #include <rex/graphics/flags.h>
 #include <rex/math.h>
+
+#include <cstring>
 
 namespace rex::graphics::d3d12 {
 
@@ -27,6 +30,8 @@ DeferredCommandList::DeferredCommandList(const D3D12CommandProcessor& command_pr
 
 void DeferredCommandList::Reset() {
   command_stream_.clear();
+  fh1_draws_ = 0;
+  fh1_fill_byte_ = DeferredStreamFillByte(REXCVAR_GET(fh1_deferred_stream_fill));
 }
 
 void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
@@ -292,7 +297,13 @@ void* DeferredCommandList::WriteCommand(Command command, size_t arguments_size_b
   size_t arguments_size_elements =
       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);
   size_t offset = command_stream_.size();
+  // FH1 (#607, patch 1470): the new words are not zeroed; fh1_deferred_stream_fill (a test
+  // setting) zeroes them as before, to measure that, or fills them with 0xCD bytes.
   command_stream_.resize(offset + kCommandHeaderSizeElements + arguments_size_elements);
+  if (fh1_fill_byte_ >= 0) [[unlikely]] {
+    std::memset(command_stream_.data() + offset, fh1_fill_byte_,
+                sizeof(uintmax_t) * (kCommandHeaderSizeElements + arguments_size_elements));
+  }
   CommandHeader& header = *reinterpret_cast<CommandHeader*>(command_stream_.data() + offset);
   header.command = command;
   header.arguments_size_elements = uint32_t(arguments_size_elements);

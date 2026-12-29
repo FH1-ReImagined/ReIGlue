@@ -267,6 +267,23 @@ bool InputSystem::IsWheel(DeviceId id) const {
   return false;
 }
 
+uint32_t InputSystem::WheelUsers() const {
+  auto lock = LockInputSystem(this);
+  uint32_t users = 0;
+  if (!assignment_) {
+    return users;
+  }
+  std::vector<DeviceId> ids;
+  for (uint32_t user = 0; user < kMaxGuestUsers; ++user) {
+    ids.clear();
+    assignment_->DevicesForUser(user, ids);
+    if (std::any_of(ids.begin(), ids.end(), [this](DeviceId id) { return IsWheel(id); })) {
+      users |= 1u << user;
+    }
+  }
+  return users;
+}
+
 DeviceId InputSystem::ChooseDeviceForUser(uint32_t user_index) const {
   auto lock = LockInputSystem(this);
   if (!assignment_) {
@@ -731,6 +748,17 @@ extern "C" FORZA_TRIGGER_EXPORT int ForzaInputTriggerRumble(
 // runtime without it.
 extern "C" FORZA_TRIGGER_EXPORT void rexinput_SetPadsWithoutFocus(int on) {
   rex::input::SetPadsWithoutFocus(on != 0);
+}
+
+// 1370: the guest users that have a racing wheel, one bit each (FH1 #878). Optional and read-only
+// like ForzaInputDisconnectSequence below; 0 before the input system exists.
+extern "C" FORZA_TRIGGER_EXPORT uint32_t ForzaInputWheelUsers() {
+  auto* kernel = rex::system::kernel_state();
+  if (!kernel || !kernel->emulator()) {
+    return 0;
+  }
+  auto* input = dynamic_cast<rex::input::InputSystem*>(kernel->emulator()->input_system());
+  return input ? input->WheelUsers() : 0;
 }
 
 // Optional, read-only bridge: no class layout/vtable change and no enumeration on its caller.

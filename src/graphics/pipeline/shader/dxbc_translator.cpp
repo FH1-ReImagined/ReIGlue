@@ -10,6 +10,7 @@
  */
 
 #include "thirdparty/dxbc/DXBCChecksum.h"
+#include "../../fh1_test_dxbc_switch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +22,7 @@
 #include <rex/graphics/pipeline/shader/dxbc.h>
 #include <rex/graphics/pipeline/shader/dxbc_translator.h>
 #include <rex/graphics/xenos.h>
+#include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/graphics_provider.h>
 
@@ -174,8 +176,13 @@ uint32_t DxbcShaderTranslator::GetModificationRegisterCount() const {
 }
 
 bool DxbcShaderTranslator::UseSwitchForControlFlow() const {
+  bool use_switch = REXCVAR_GET(dxbc_switch);
+  // 1600 (test only): FORZA_TEST_DXBC_SWITCH picks the form for the shaders it lists.
+  if (const fh1_test_dxbc_switch::Choice* const test = fh1_test_dxbc_switch::active) [[unlikely]] {
+    use_switch = test->Decide(use_switch, current_shader().ucode_data_hash());
+  }
   // Xenia crashes on Intel HD Graphics 4000 with switch.
-  return REXCVAR_GET(dxbc_switch) && vendor_id_ != ui::GraphicsProvider::GpuVendorID::kIntel;
+  return use_switch && vendor_id_ != ui::GraphicsProvider::GpuVendorID::kIntel;
 }
 
 uint32_t DxbcShaderTranslator::PushSystemTemp(uint32_t zero_mask, uint32_t count) {
@@ -901,6 +908,15 @@ void DxbcShaderTranslator::StartTranslation() {
   // If not translating anything, don't start the main loop.
   if (is_depth_only_pixel_shader_) {
     return;
+  }
+
+  // 1600 (test only): a line for each translation of a shader FORZA_TEST_DXBC_SWITCH lists.
+  if (const fh1_test_dxbc_switch::Choice* const test = fh1_test_dxbc_switch::active) [[unlikely]] {
+    if (test->Lists(current_shader().ucode_data_hash())) {
+      REXGPU_WARN("{}", fh1_test_dxbc_switch::TranslationLine(
+                            current_shader().ucode_data_hash(), is_pixel_shader(),
+                            current_translation().modification(), UseSwitchForControlFlow()));
+    }
   }
 
   // Start the main loop (for jumping to labels by setting pc and continuing).

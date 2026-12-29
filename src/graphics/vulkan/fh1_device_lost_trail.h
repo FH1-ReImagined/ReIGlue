@@ -204,7 +204,10 @@ struct Range {
 class Trail {
  public:
   static constexpr uint32_t kEntries = 1u << 14;  // 4 frames of a busy race
-  static constexpr uint32_t kRanges = 64;
+  // FH1 (1560, #1131): the submissions' ranges, indexed by submission. At 100 draws a submission
+  // (Windows integrated GPUs) a frame is 36-65 submissions, and after a hang the recorder goes on
+  // for up to about two frames before the loss is seen: 512 keep the hung one.
+  static constexpr uint32_t kRanges = 512;
 
   // A new sequence number (never 0) for work about to be recorded. facts: FH1 (#1131), how a
   // draw was drawn (none for a resolve).

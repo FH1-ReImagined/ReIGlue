@@ -117,7 +117,6 @@ GraphicsUploadBufferPool::Page* D3D12UploadBufferPool::CreatePageImplementation(
   void* mapping;
   if (FAILED(buffer->Map(0, &read_range, &mapping))) {
     REXLOG_ERROR("Failed to map a D3D upload buffer with {} bytes", buffer_size);
-    buffer->Release();
     return nullptr;
   }
   // Unmapping will be done implicitly when the resource is destroyed.

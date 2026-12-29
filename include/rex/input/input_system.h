@@ -66,6 +66,10 @@ class InputSystem : public system::IInputSystem {
   void ToggleVibration();
 
   std::bitset<kMaxGuestUsers> GetConnectedUsers() const { return connected_users_; }
+  /// Bit N set when a racing wheel is one of guest user N's devices, whichever device of that user
+  /// was used last (GetCapabilities answers for that one). The devices as of the last read
+  /// that refreshed them, which GetState does not while an SDK dialog is open.
+  uint32_t WheelUsers() const;
   /// Guest user whose device most recently produced a button press.
   uint32_t GetLastUsedUser() const { return last_used_user_; }
 

@@ -27,6 +27,7 @@
 #include <rex/graphics/occlusion_query_ends.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
+#include <rex/graphics/uninitialized_allocator.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
 #include <rex/memory/ring_buffer.h>
@@ -549,25 +550,9 @@ class CommandProcessor {
     kRecordCall,
   };
   // FH1 (#607, patch 0451): a vector that grows without zeroing the new words (RecordWords
-  // writes every one of them right after).
+  // writes every one of them right after). Shared with the deferred command streams (1470).
   template <typename T>
-  struct UninitializedAllocator : std::allocator<T> {
-    template <typename U>
-    struct rebind {
-      using other = UninitializedAllocator<U>;
-    };
-    UninitializedAllocator() = default;
-    template <typename U>
-    UninitializedAllocator(const UninitializedAllocator<U>&) noexcept {}
-    template <typename U>
-    void construct(U* p) noexcept {
-      ::new (static_cast<void*>(p)) U;
-    }
-    template <typename U, typename... Args>
-    void construct(U* p, Args&&... args) {
-      ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
-    }
-  };
+  using UninitializedAllocator = rex::graphics::UninitializedAllocator<T>;
   struct RecordBatch {
     std::vector<uint32_t, UninitializedAllocator<uint32_t>> words;
     std::vector<std::function<void()>> fns;
