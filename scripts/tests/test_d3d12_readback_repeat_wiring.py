@@ -7,6 +7,9 @@ IssueCopy_ReadbackResolvePath; the mode (with readback_resolve_wait_range) is wo
 before anything of the readback is recorded; a skip returns before a buffer is made or a copy
 recorded and after last_used_frame is set (the key keeps its 60-frame lifetime); a recorded copy
 clears the skip, a fresh read forces the miss path, and the copy into guest memory marks the key.
+Above 1x a skip leaves the scaled resolve buffer in the UAV state with its writes not yet ordered
+(the copy's barriers are skipped with it), so the next UAV use of that buffer orders them with a
+UAV barrier (the texture cache's TransitionCurrentScaledResolveRange).
 The rule itself is tests/d3d12_readback_repeat_test.cpp.
 
 Run with: python -m pytest scripts/tests/test_d3d12_readback_repeat_wiring.py
@@ -20,6 +23,9 @@ SRC = REPO_ROOT / "src"
 D3D12 = SRC / "graphics/d3d12/command_processor.cpp"
 HEADER = REPO_ROOT / "include/rex/graphics/d3d12/command_processor.h"
 RULE = REPO_ROOT / "include/rex/graphics/d3d12/fh1_readback_repeat.h"
+TEXTURES = SRC / "graphics/d3d12/texture_cache.cpp"
+TEXTURES_HEADER = REPO_ROOT / "include/rex/graphics/d3d12/texture_cache.h"
+RENDER_TARGETS = SRC / "graphics/d3d12/render_target_cache.cpp"
 
 
 def read(path):
@@ -126,6 +132,50 @@ def test_skip_returns_before_any_gpu_work():
     first_copy = flat.index("D3DCopyBufferRegion")
     assert end < first_copy
     assert end < flat.index("uint32_twrite_index=rb.current_index;")
+
+
+def test_scaled_resolve_writes_are_ordered_after_a_skip():
+    """Above 1x the copy's path ordered a resolve's writes into the scaled resolve buffer (a UAV
+    barrier and its transitions); a skip records none of that, so the buffer stays in the UAV state
+    and the next resolve into it needs no transition. The pending mark the resolve sets is read
+    there: a UAV use of a buffer whose writes are not ordered yet gets a UAV barrier first."""
+    flat = resolve_body()
+    skip = at(flat, "if(repeat_step==fh1_readback_repeat::Step::kSkip){")
+    block = flat[skip : flat.index("returntrue;}", skip)]
+    assert "TransitionCurrentScaledResolveRange" not in block
+    assert "PushUAVBarrier" not in block
+    textures = squash(read(TEXTURES))
+    start = textures.index(
+        "voidD3D12TextureCache::TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATESnew_state){"
+    )
+    transition = textures[start : textures.index("}voidD3D12TextureCache::", start) + 1]
+    pending = (
+        "constbooluav_barrier=new_state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&"
+        "buffer.uav_barrier_pending();"
+    )
+    set_state = "buffer.SetResourceState(new_state)"
+    barrier = "if(uav_barrier){command_processor_.PushUAVBarrier(buffer.resource());}"
+    # Read before SetResourceState, which clears the mark when the old state is UAV.
+    assert transition.index(pending) < transition.index(set_state) < transition.index(barrier)
+    header = squash(read(TEXTURES_HEADER))
+    assert "booluav_barrier_pending()const{returnuav_barrier_pending_;}" in header
+    assert (
+        "if(old_state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS){uav_barrier_pending_=false;}"
+        in header
+    )
+    assert (
+        "voidMarkCurrentScaledResolveRangeUAVWritesCommitNeeded(){assert_true(IsDrawResolutionScaled());"
+        "GetCurrentScaledResolveBuffer().SetUAVBarrierPending();}"
+    ) in header
+    # The resolve: the UAV use (with the barrier) before its dispatch, the mark after it.
+    resolve = squash(read(RENDER_TARGETS))
+    use = resolve.index(
+        "texture_cache.TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);"
+    )
+    dispatch = resolve.index("command_list.D3DDispatch(copy_group_count_x,copy_group_count_y,1);", use)
+    submit = resolve.index("command_processor_.SubmitBarriers();", use)
+    mark = resolve.index("texture_cache.MarkCurrentScaledResolveRangeUAVWritesCommitNeeded();", use)
+    assert use < submit < dispatch < mark
 
 
 def test_recorded_copy_fresh_read_and_guest_mark():
