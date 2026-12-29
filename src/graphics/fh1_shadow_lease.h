@@ -60,12 +60,14 @@
 //     pages: one counted hit and a retire. That order is left as it is: it needs the write-back
 //     to fail first (its GPU objects, a busy descriptor set, more than 16 runs of pages). Only
 //     when the copy cannot be made either is the change refused (the old caches and the texture
-//     stay; the graphics screen says so in plain words, the log says why). A lease that did not
-//     write all of the texture (the atlas, a quadrant at a time) and a retired range are left as
-//     they are: neither can be written back, a copy of them would never be served, so the change
-//     goes ahead and the new cache's first load over their stale pages is a counted hit (a retire),
-//     as it was when they were copied; and so is a range whose stale memory the CPU has written
-//     all of since (that load ends its staleness, no hit);
+//     stay; the graphics screen says so in plain words, the log says why). Nothing is done for a
+//     lease that did not write all of the texture (the atlas, a quadrant at a time): it cannot be
+//     written back and a copy of it would never be served, so it is not copied any more and never
+//     refuses the change; the new cache's first load over its stale pages is a counted hit (a
+//     retire), as it was when it was copied. Nor for a retired range (skipped before too): its
+//     next load over the stale pages is not counted again (Hit counts it as after_retire; the
+//     retire was the verdict). Nor for a range whose stale memory the CPU has written all of
+//     since (that load ends its staleness, no hit);
 //   - a CPU write into part of the range (the map screen) makes the texture out of date: before
 //     its reload, its texels are written back into the pages that still hold the lease's stale
 //     bytes (the depth in bits 8...31 as the copy lays it out, the stencil byte, which the load
