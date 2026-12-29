@@ -1,0 +1,44 @@
+// Run the end of CheckSubmissionFence without a device. A call to Completed lets the
+// profile map timestamp slots, so check both the call count and the value passed.
+#include <cstdint>
+#include <cstdio>
+#include <initializer_list>
+
+struct Commands {
+  bool enabled;
+  bool fh1_gpu_profiling() const { return enabled; }
+};
+
+struct Profile {
+  unsigned calls = 0;
+  uint64_t read = 0;
+  void Completed(uint64_t completed) {
+    ++calls;
+    read = completed;
+  }
+};
+
+int main() {
+  constexpr uint64_t submission_current_ = 32;  // The next value to signal.
+  constexpr uint64_t values[] = {30, 31, 32, 33, UINT64_MAX};
+  int failures = 0;
+  for (bool enabled : {false, true}) {
+    for (uint64_t submission_completed_ : values) {
+      Commands deferred_command_list_{enabled};
+      Profile fh1_d3d12_gpu_profile;
+
+      // PROFILE_DISPATCH
+
+      // Only values through 31 were signalled. UINT64_MAX means device removal.
+      const bool ready = enabled && submission_completed_ <= 31;
+      if (fh1_d3d12_gpu_profile.calls != unsigned(ready) ||
+          (ready && fh1_d3d12_gpu_profile.read != submission_completed_)) {
+        std::fprintf(stderr, "profile enabled=%d completed=%llu calls=%u\n", int(enabled),
+                     static_cast<unsigned long long>(submission_completed_),
+                     fh1_d3d12_gpu_profile.calls);
+        ++failures;
+      }
+    }
+  }
+  return failures ? 1 : 0;
+}
