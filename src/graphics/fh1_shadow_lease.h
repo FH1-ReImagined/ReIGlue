@@ -44,19 +44,28 @@
 //     keeps it (Pinned), until the range's next stock write or write-back, a reload of it, a
 //     cache teardown or a device loss; also after a retire, until the range's next (stock)
 //     resolve: until then the texture is still the only place with the right texels;
-//   - the live graphics change, which replaces the caches, copies it first, and the new cache's
-//     first load of the same texture is written from that copy (ServeCheck, ServeLoad): once, only
-//     if no page of the range was written by the CPU since, only while the range is not retired
-//     and nothing has written it since (a lease, a stock write or a write-back ends the copy), and
-//     counted only once that texture is up to date. A retired range is not copied (its copy would
-//     never be served). Nor is a whole lease whose memory the CPU wrote in part since, with nothing
-//     loaded from it yet: that copy would never be served either, so the texels are written back
-//     (TeardownWritesBack, as the reload after a CPU write below). When the copy cannot be made,
-//     the texture's texels are written back into guest memory instead (WriteBackHolder, below; a
-//     whole lease of a range that is not retired), the range is then not stale, and the change
-//     goes ahead: the new cache loads the texture from that memory. Only when that fails too is the
-//     change refused (the old caches and the texture stay; the graphics screen says so in plain
-//     words, the log says why);
+//   - the live graphics change, which replaces the caches, first writes the texture's texels back
+//     into the pages of the range that still hold the lease's stale bytes (WriteBackHolder, as the
+//     reload after a CPU write below: all of them, or all but those the CPU wrote since), so the
+//     range is not stale and the new cache loads the texture from that memory, which holds what
+//     stock's would (the CPU's bytes where it wrote, the resolve's elsewhere), and a CPU write
+//     after the change lands on that memory as it would in stock (State::Teardown). Only for a
+//     whole lease of a range that is not retired. When the write-back cannot be made, the texture
+//     is copied instead, and the new cache's first load of the same texture is written from that
+//     copy (ServeCheck, ServeLoad): once, only if no page of the range was written by the CPU
+//     since, only while the range is not retired and nothing has written it since (a lease, a
+//     stock write or a write-back ends the copy), and counted only once that texture is up to
+//     date. So after a CPU write into part of the range, before the change or after it and before
+//     the new cache's first load, a copy is not served, and that load reads the lease's stale
+//     pages: one counted hit and a retire. That order is left as it is: it needs the write-back
+//     to fail first (its GPU objects, a busy descriptor set, more than 16 runs of pages). Only
+//     when the copy cannot be made either is the change refused (the old caches and the texture
+//     stay; the graphics screen says so in plain words, the log says why). A lease that did not
+//     write all of the texture (the atlas, a quadrant at a time) and a retired range are left as
+//     they are: neither can be written back, a copy of them would never be served, so the change
+//     goes ahead and the new cache's first load over their stale pages is a counted hit (a retire),
+//     as it was when they were copied; and so is a range whose stale memory the CPU has written
+//     all of since (that load ends its staleness, no hit);
 //   - a CPU write into part of the range (the map screen) makes the texture out of date: before
 //     its reload, its texels are written back into the pages that still hold the lease's stale
 //     bytes (the depth in bits 8...31 as the copy lays it out, the stencil byte, which the load
@@ -445,15 +454,15 @@ class State {
     // last lease wrote, so its image holds every byte of that memory as the lease would have
     // written it (what the saved copy and the write-back after a CPU write rely on).
     bool whole = false;
-    // `lease`: a copy of the holder saved before a cache teardown (SaveHolders), which the new
-    // cache's first load of the same texture may be written from: once, and only while the range
-    // is stale, not retired, and nothing has written it since (its next lease, a stock write or a
-    // write-back ends it). `saved_texture` is what the copy was made of.
+    // `lease`: a copy of the holder saved before a cache teardown whose write-back failed
+    // (Teardown), which the new cache's first load of the same texture may be written from: once,
+    // and only while the range is stale, not retired, and nothing has written it since (its next
+    // lease, a stock write or a write-back ends it). `saved_texture` is what the copy was made of.
     bool saved = false;
     TextureFacts saved_texture;
     // `lease`: the holder's texels were written back into guest memory (WriteBackHolder: after a
-    // CPU write into part of the range, or at a live graphics change whose copy failed), until the
-    // range's next stock write or lease. That memory reloads the holder's texture exactly, but it
+    // CPU write into part of the range, or at a live graphics change), until the range's next
+    // stock write or lease. That memory reloads the holder's texture exactly, but it
     // is not stock's memory: the low byte of each word is 0 where stock has the stencil. So while
     // this is set, a texture load over those pages by another key than `written_back_texture`'s
     // (another format or size) is a tripwire hit, as a load over stale memory is; a reload of the
@@ -676,7 +685,7 @@ class State {
   // and a device loss. A RETIRED range's holder is kept too, on purpose: between the retire and
   // the range's next resolve (which is the stock one) its memory is still stale, and the holder
   // is the only place with the right texels; evicted, the next load would read the stale memory.
-  // (HasStaleHolders skips retired ranges: their copy would never be served.)
+  // (HasStaleHolders skips retired ranges: they cannot be written back, nor their copy served.)
   bool Pinned(const void* texture) const {
     if (!texture)
       return false;
@@ -687,12 +696,14 @@ class State {
     return false;
   }
   void EvictionKept() { ++eviction_keeps_; }
-  // Whether a texture holds a stale range that is still leased (a cache teardown must copy it
-  // first, or write it back). Not a retired range, as ServableRange: its copy would never be
-  // served, so a copy that fails must not refuse the change for it.
+  // Whether a cache teardown (the live graphics change) has anything to do before the old caches
+  // go: a texture holds a stale, whole lease of a range that is not retired (Teardown). Not a
+  // retired range or a lease that did not write all of the texture: neither can be written
+  // back, a copy of them would never be served (ServeRange), so nothing is done for them and
+  // nothing refuses the change on their account.
   bool HasStaleHolders() const {
     for (const Range& r : ranges_) {
-      if (r.stale && r.holder && !r.retired)
+      if (r.stale && r.holder && !r.retired && r.whole)
         return true;
     }
     return false;
@@ -703,23 +714,43 @@ class State {
     const Range& r = ranges_[size_t(range)];
     return r.stale && r.whole && r.holder && !r.retired;
   }
-  // At a live graphics change, before the holder of `range` is copied (SaveHolders): whether it
-  // must be written back into guest memory instead. After a whole lease, a CPU write into part of
-  // the stale memory that nothing has loaded since leaves a copy that would never be served
-  // (ServeRange wants every page as the GPU wrote it), so the new cache's first load would read
-  // the pages still holding the lease's stale bytes (a hit, a retire). Written back, as the
-  // reload after a CPU write is (WriteBackHolder: only those pages), the memory holds what stock
-  // would: the CPU's bytes and the resolve's. Not when no page was written by the CPU (the copy
-  // is served) or every page was (nothing of the lease is left: the load ends the staleness).
-  bool TeardownWritesBack(int range, GpuWritten gpu_written, void* context) const {
+  // What a cache teardown did for a range (Teardown).
+  enum class TeardownStep : uint8_t {
+    kNone,         // nothing to do
+    kWrittenBack,  // the holder's texels written back into guest memory: not stale any more
+    kCopied,       // the write-back failed; the holder copied (SavedCopy), the copy may be served
+    kFailed,       // the copy failed too: the change must be refused (the old caches stay)
+  };
+  // At a live graphics change, before the old caches go, for each range (Vulkan's SaveHolders
+  // runs it with the GPU steps WriteBackHolder and CopyHolder; the unit test with models of
+  // them). `t` is the holder's facts. Nothing unless the write-back is allowed (a stale, whole
+  // lease of a range that is not retired) and some page of the stale extent still holds what the
+  // GPU wrote (if the CPU wrote all of it, the next load ends the staleness). Then the holder's
+  // texels are written back into those pages (all of them, or all but the ones the CPU wrote
+  // since the lease), so the memory holds what stock's would and the new cache loads the
+  // texture from it, whatever the CPU writes there later. Only if that cannot be done is the
+  // holder copied (the order before the write-back came first; that copy is served only if no
+  // page was written by the CPU, so after a CPU write the new cache's first load is one counted
+  // hit and a retire). Only if the copy fails too is the result kFailed.
+  TeardownStep Teardown(int range, const TextureFacts& t, GpuWritten gpu_written, void* context) {
     const Range& r = ranges_[size_t(range)];
-    return WriteBackAllowed(range) && gpu_written &&
-           gpu_written(context, r.extent_start, r.extent_length, false) &&
-           !gpu_written(context, r.extent_start, r.extent_length, true);
+    if (!WriteBackAllowed(range))
+      return TeardownStep::kNone;
+    if (gpu_written && !gpu_written(context, r.extent_start, r.extent_length, false))
+      return TeardownStep::kNone;
+    if (WriteBackHolder(range, r.holder)) {
+      WrittenBackForTeardown(range, t);
+      return TeardownStep::kWrittenBack;
+    }
+    if (CopyHolder(range)) {
+      SavedCopy(range, t);
+      return TeardownStep::kCopied;
+    }
+    return TeardownStep::kFailed;
   }
-  // The live graphics change's fallback when the copy failed: the holder `t` of `range` was
-  // written back into guest memory (WriteBackHolder), so the memory reloads its texels (the new
-  // cache's first load of it reads them): not stale, and the holder goes with the old caches.
+  // A cache teardown wrote the holder `t` of `range` back into guest memory (WriteBackHolder), so
+  // the memory reloads its texels (the new cache's first load of it reads them): not stale, and
+  // the holder goes with the old caches.
   void WrittenBackForTeardown(int range, const TextureFacts& t) {
     Range& r = ranges_[size_t(range)];
     EndStale(r);
@@ -802,9 +833,13 @@ class State {
   }
   virtual void ServeLoad(void* /*texture*/, int /*range*/) {}
   // `lease`, Vulkan's: the holder of `range` is about to be loaded again after a CPU write into
-  // part of its memory: its texels written back into the pages of the stale extent that still
-  // hold what the GPU wrote, before the load reads them. False when that cannot be done.
+  // part of its memory, or to go with a cache teardown (Teardown): its texels written back into
+  // the pages of the stale extent that still hold what the GPU wrote, before anything reads them.
+  // False when that cannot be done.
   virtual bool WriteBackHolder(int /*range*/, const void* /*texture*/) { return false; }
+  // `lease`, Vulkan's: a copy of the holder of `range` made before a cache teardown (Teardown,
+  // when the write-back failed). False when it cannot be made.
+  virtual bool CopyHolder(int /*range*/) { return false; }
   uint64_t eviction_keeps() const { return eviction_keeps_; }
   uint64_t saves() const { return saves_; }
   uint64_t serves() const { return serves_; }

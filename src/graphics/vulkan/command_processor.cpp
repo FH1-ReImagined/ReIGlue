@@ -7150,27 +7150,21 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
     result("error: live graphics currently requires standard 16:9 host rendering");
     return;
   }
-  // FH1 (1580): a texture holding a shadow lease's stale memory goes with the old caches: copied
-  // first (this wait covers the copy), and the new cache's first load of it comes from the copy.
-  // When it cannot be copied, its texels are written back into guest memory from the texture
-  // instead (a whole lease; the range is then not stale, and the new cache loads it from memory).
-  // Only when that fails too is the change refused (the texture is then the only copy of that
-  // shadow map, and the old caches stay).
+  // FH1 (1580): a texture holding a shadow lease's stale memory goes with the old caches: its
+  // texels are written back into guest memory first (the new cache loads the texture from there),
+  // or, when that cannot be done, it is copied and the new cache's first load of it comes from the
+  // copy (this wait covers both). Only when both fail is the change refused (the texture is then
+  // the only copy of that shadow map, and the old caches stay).
   if (fh1_shadow_lease_ && fh1_shadow_lease_->HasStaleHolders()) [[unlikely]] {
     const bool begun = BeginSubmission(false);
     if (!begun || !fh1_shadow_lease_->SaveHolders()) {
       fh1_shadow_lease_->DiscardSaved();
-      if (!begun || !fh1_shadow_lease_->WriteBackHolders()) {
-        REXGPU_ERROR(
-            "Shadow lease: a leased shadow map could not be copied or written back before the "
-            "live graphics change ({}), so the change is refused (the previous settings stay)",
-            begun ? "the copy and the write-back failed" : "no submission could be opened");
-        result("Could not apply the change right now. The previous settings are kept. Try again.");
-        return;
-      }
-      REXGPU_WARN(
-          "Shadow lease: a leased shadow map could not be copied before the live graphics "
-          "change: written back into guest memory instead, the change goes ahead");
+      REXGPU_ERROR(
+          "Shadow lease: a leased shadow map could not be written back or copied before the live "
+          "graphics change ({}), so the change is refused (the previous settings stay)",
+          begun ? "the write-back and the copy failed" : "no submission could be opened");
+      result("Could not apply the change right now. The previous settings are kept. Try again.");
+      return;
     }
   }
   if (!AwaitAllQueueOperationsCompletion()) {
@@ -7272,6 +7266,10 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
     InitializeShaderStorage(fh1_storage_root_, fh1_storage_title_, false);
   REXGPU_INFO("FH1 live graphics applied: {}x{}, mode={}, native scene scale={}",
               width, height, mode, scene_scale);
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_APPLY_CPU_WRITE=after): its CPU write.
+  if (fh1_shadow_lease_) [[unlikely]] {
+    fh1_shadow_lease_->LiveChangeApplied();
+  }
   result("ok");
 }
 

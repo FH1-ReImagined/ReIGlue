@@ -594,14 +594,21 @@ void ServeChecks() {
 class WriteBackModel : public sl::State {
  public:
   using sl::State::State;
-  bool ok = true;
-  int calls = 0, range = -1;
+  bool ok = true, copy_ok = true;
+  int calls = 0, copies = 0, range = -1;
   const void* texture = nullptr;
+  std::string order;  // "w" a write-back, "c" a copy, in the order they were asked for
   bool WriteBackHolder(int r, const void* t) override {
     ++calls;
     range = r;
     texture = t;
+    order += "w";
     return ok;
+  }
+  bool CopyHolder(int /*r*/) override {
+    ++copies;
+    order += "c";
+    return copy_ok;
   }
 };
 
@@ -844,9 +851,9 @@ void EvictionWalk() {
   }
 }
 
-// The live graphics change whose copy failed: the holder written back instead (a whole lease of a
-// range that is not retired); the new cache's load of the same key is no hit, another key's is.
-// The gate of the copy skips a retired range, and the eviction keep does not.
+// The live graphics change's write-back (a whole lease of a range that is not retired); the new
+// cache's load of the same key is no hit, another key's is. The teardown's gate skips a retired
+// range, and the eviction keep does not.
 void TeardownWriteBack() {
   const uint32_t start = 0x1D295000u, length = 0x400000u;
   int holder = 0, fresh = 0, other = 0;
@@ -871,13 +878,14 @@ void TeardownWriteBack() {
           std::string::npos);
   }
   {
-    // A lease that did not write all of the texture cannot be written back.
+    // A lease that did not write all of the texture cannot be written back, and its copy would
+    // never be served: the teardown has nothing to do for it (TeardownOrder).
     sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
     s.Leased(0, &holder, start, length, true, false);
-    CHECK(s.HasStaleHolders() && !s.WriteBackAllowed(0));
+    CHECK(!s.HasStaleHolders() && !s.WriteBackAllowed(0));
   }
   {
-    // Retired (another resolve wrote part of it): the copy's gate skips it (a copy that fails
+    // Retired (another resolve wrote part of it): the teardown's gate skips it (a copy that fails
     // must not refuse the change for it, and it would never be served), but between the retire
     // and the next resolve the holder is the only place with the right texels: still pinned.
     sl::State s(sl::Mode::kLease, {0x1D295000u}, sl::Perturb::kNone, false, 0);
@@ -930,15 +938,14 @@ void WriteBackOfOneQuadrant() {
 // A live graphics change after a whole lease and a CPU write into part of its memory that nothing
 // has loaded yet: a copy saved then would never be served (ServeRange wants every page as the GPU
 // wrote it), so the new cache would load the lease's stale pages. The teardown writes the holder
-// back instead (TeardownWritesBack), as the reload after a CPU write does.
+// back (Teardown), as the reload after a CPU write does.
 void TeardownAfterCpuWrite() {
   const uint32_t start = 0x1D295000u, length = 0x400000u;
   int holder = 0, fresh = 0;
   const sl::TextureFacts car = CarTexture();
   Pages cpu{start + 0x10000u, start + 0x11000u};  // one page written by the CPU
-  Pages none{0, 0}, all{start, start + length};
   {
-    // What the copy led to: refused at the load, which reads the stale pages (a hit, a retire).
+    // What a copy leads to: refused at the load, which reads the stale pages (a hit, a retire).
     sl::State s(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
     s.Leased(0, &holder, start, length, true, true);
     s.SavedCopy(0, car);
@@ -948,29 +955,135 @@ void TeardownAfterCpuWrite() {
     CHECK(s.trip_loads() == 1 && !s.Leasable(0));
   }
   {
-    sl::State s(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
+    WriteBackModel s(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
     s.Leased(0, &holder, start, length, true, true);
-    CHECK(s.HasStaleHolders() && s.TeardownWritesBack(0, PagesGpuWritten, &cpu));
-    s.WrittenBackForTeardown(0, car);
+    CHECK(s.HasStaleHolders());
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &cpu) == sl::State::TeardownStep::kWrittenBack);
+    CHECK(s.order == "w" && s.texture == &holder && s.saves() == 0);
     s.TextureGone(&holder);  // the old caches go
     CHECK(!s.ranges()[0].stale && s.ranges()[0].written_back && s.ServableRange(start) == -1);
     s.TextureLoading(&fresh, start, length, 0, 0, PagesGpuWritten, &cpu, &car);
     CHECK(s.tripwire() == 0 && s.Leasable(0) && s.teardown_write_backs() == 1);
   }
+}
+
+// The order of a teardown's steps for a range (State::Teardown, which SaveHolders runs): the
+// write-back first, the copy only when it fails, a refusal only when both fail, and nothing at
+// all for a range that can be neither written back nor served (the atlas, a retired range) or
+// whose memory the CPU wrote all of. With the CPU write after the change (before the new cache's
+// first load), the write-back leaves memory that load reads right.
+void TeardownOrder() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, fresh = 0;
+  const sl::TextureFacts car = CarTexture();
+  Pages none{0, 0}, cpu{start + 0x10000u, start + 0x11000u}, all{start, start + length};
+  using Step = sl::State::TeardownStep;
+  auto leased = [&](bool whole = true) {
+    auto* s = new WriteBackModel(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
+    s->Leased(0, &holder, start, length, true, whole);
+    return s;
+  };
   {
-    // No CPU write: the copy, which the new cache's load is served from. Every page written by
-    // the CPU: nothing of the lease is left (the load ends the staleness, CpuRewrites). A lease
-    // that did not write all of the texture, or a retired range: never written back.
-    sl::State s(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
-    s.Leased(0, &holder, start, length, true, true);
-    CHECK(!s.TeardownWritesBack(0, PagesGpuWritten, &none));
-    CHECK(!s.TeardownWritesBack(0, PagesGpuWritten, &all));
-    CHECK(!s.TeardownWritesBack(0, nullptr, nullptr));
-    sl::State p(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
-    p.Leased(0, &holder, start, length, true, false);
-    CHECK(!p.TeardownWritesBack(0, PagesGpuWritten, &cpu));
+    // No CPU write before the change, one after it: written back, no copy; the new cache's first
+    // load reads the CPU's page and the written-back texels, no hit (the copy it replaces would
+    // not have been served after that CPU write: a hit and a retire).
+    WriteBackModel& s = *leased();
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &none) == Step::kWrittenBack && s.order == "w");
+    s.TextureGone(&holder);
+    s.TextureLoading(&fresh, start, length, 0, 0, PagesGpuWritten, &cpu, &car);
+    CHECK(s.tripwire() == 0 && s.Leasable(0) && s.serves() == 0 && s.saves() == 0);
+    // The next lease leases again.
+    s.Leased(0, &fresh, start, length, true, true);
+    CHECK(s.ranges()[0].stale && s.Pinned(&fresh));
+    delete &s;
+  }
+  {
+    // A CPU write before the change and a write-back that fails (for good: its pipeline, more
+    // than 16 runs, a null view): the copy, which is not served after that write; the change goes
+    // ahead and the new cache's first load is one counted hit and a retire, as before the
+    // write-back came first. Never a refusal: a retry would fail the same way.
+    WriteBackModel& s = *leased();
+    s.ok = false;
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &cpu) == Step::kCopied && s.order == "wc");
+    CHECK(s.ranges()[0].stale && s.ranges()[0].saved && s.saves() == 1);
+    s.TextureGone(&holder);
+    CHECK(s.ServeRange(car, length, PagesGpuWritten, &cpu) == -1);
+    s.TextureLoading(&fresh, start, length, 0, 0, PagesGpuWritten, &cpu, &car);
+    CHECK(s.tripwire() == 1 && s.trip_loads() == 1 && !s.Leasable(0));
+    delete &s;
+  }
+  {
+    // No CPU write and a write-back that fails: the copy, served at the new cache's first load.
+    WriteBackModel& s = *leased();
+    s.ok = false;
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &none) == Step::kCopied && s.order == "wc");
+    s.TextureGone(&holder);
+    CHECK(s.ServeRange(car, length, PagesGpuWritten, &none) == 0);
+    s.Served(0, &fresh);
+    CHECK(s.tripwire() == 0 && s.serves() == 1 && s.Pinned(&fresh));
+    delete &s;
+  }
+  {
+    // The same with a CPU write after the change: the order left as it is (a hit, a retire).
+    WriteBackModel& s = *leased();
+    s.ok = false;
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &none) == Step::kCopied);
+    s.TextureGone(&holder);
+    CHECK(s.ServeRange(car, length, PagesGpuWritten, &cpu) == -1);
+    s.TextureLoading(&fresh, start, length, 0, 0, PagesGpuWritten, &cpu, &car);
+    CHECK(s.tripwire() == 1 && !s.Leasable(0));
+    delete &s;
+  }
+  {
+    // Both fail: the change is refused; the range is as it was (stale, its holder, no copy).
+    WriteBackModel& s = *leased();
+    s.ok = false;
+    s.copy_ok = false;
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &cpu) == Step::kFailed && s.order == "wc");
+    CHECK(s.ranges()[0].stale && s.ranges()[0].holder == &holder && !s.ranges()[0].saved &&
+          s.Pinned(&holder) && s.tripwire() == 0);
+    delete &s;
+  }
+  {
+    // Without the shared memory's answer: written back (some page taken as the GPU's).
+    WriteBackModel& s = *leased();
+    CHECK(s.Teardown(0, car, nullptr, nullptr) == Step::kWrittenBack && s.order == "w");
+    delete &s;
+  }
+  {
+    // The CPU wrote all of it: nothing to do; the new cache's first load ends the staleness.
+    WriteBackModel& s = *leased();
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &all) == Step::kNone && s.order.empty());
+    s.TextureGone(&holder);
+    s.TextureLoading(&fresh, start, length, 0, 0, PagesGpuWritten, &all, &car);
+    CHECK(s.tripwire() == 0 && s.cpu_rewrites() == 1 && !s.ranges()[0].stale);
+    delete &s;
+  }
+  {
+    // A lease that did not write all of the texture (the atlas): no write-back, no copy (it
+    // would never be served), nothing that could refuse the change; its next load over the
+    // stale pages is the counted hit it was when it was copied.
+    WriteBackModel& s = *leased(false);
+    CHECK(!s.HasStaleHolders());
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &none) == Step::kNone && s.order.empty());
+    s.TextureGone(&holder);
+    s.TextureLoading(&fresh, start, length, 0, 0, PagesGpuWritten, &none, &car);
+    CHECK(s.tripwire() == 1 && s.trip_loads() == 1 && !s.Leasable(0));
+    delete &s;
+  }
+  {
+    // A retired range: nothing either.
+    WriteBackModel& s = *leased();
     s.OtherResolve(start, 0x1000u);
-    CHECK(!s.Leasable(0) && !s.TeardownWritesBack(0, PagesGpuWritten, &cpu));
+    CHECK(!s.HasStaleHolders());
+    CHECK(s.Teardown(0, car, PagesGpuWritten, &cpu) == Step::kNone && s.order.empty());
+    delete &s;
+  }
+  {
+    // keep: nothing is stale, nothing to do.
+    WriteBackModel s(sl::Mode::kKeep, {start}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, false, true);
+    CHECK(!s.HasStaleHolders() && s.Teardown(0, car, PagesGpuWritten, &cpu) == Step::kNone);
   }
 }
 
@@ -1044,6 +1157,7 @@ int main() {
   TeardownWriteBack();
   WriteBackOfOneQuadrant();
   TeardownAfterCpuWrite();
+  TeardownOrder();
   HostPageSteps();
   ManyTextures();
   std::printf("shadow lease: all checks passed\n");

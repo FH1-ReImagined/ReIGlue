@@ -54,29 +54,30 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   // And whether it gets the copy source usage (`lease`: SaveHolders copies it).
   bool WantsCopySource(const VulkanTextureCache::TextureKey& key, VkFormat format) const;
   // Before a cache teardown (the live graphics change; State::HasStaleHolders says whether one
-  // is needed): the copies of the textures holding a stale range (the command processor opens a
-  // submission and waits for it before the teardown). The new cache's first load of the range is
-  // written from the copy (ServeCheck, ServeLoad). False when a copy could not be made (the image
-  // allocation failed, the texture's layout is not known, FORZA_TEST_SHADOW_LEASE_SAVE_FAIL): then
-  // the command processor writes the textures back instead (WriteBackHolders). Retired ranges are
-  // skipped (State::HasStaleHolders).
-  bool SaveHolders();
-  // The fallback when SaveHolders failed: each stale holder's texels written back into guest
-  // memory from the texture (WriteBackHolder; a whole lease of a range that is not retired), so
-  // the range is not stale and the new cache loads the texture from memory. False when one of
-  // them could not be (the last lease did not write all of it, the GPU objects,
+  // is needed; the command processor opens a submission and waits for it before the teardown):
+  // State::Teardown for each stale, whole lease of a range that is not retired: the texture's
+  // texels written back into guest memory (WriteBackHolder), or, when that cannot be done, a copy
+  // of the texture (CopyHolder), which the new cache's first load of the range may be written
+  // from (ServeCheck, ServeLoad). False when a texture could neither be written back nor copied
+  // (the GPU objects, an image allocation, the texture's layout not known,
   // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2): then the command processor refuses the change (the old
-  // caches stay, so the texture stays too). This is not the readback path's write-back, which
-  // runs the resolve again from its registers and render target, which later draws have changed
-  // by a closed frame.
-  bool WriteBackHolders();
+  // caches stay, so the texture stays too). The write-back is not the readback path's, which runs
+  // the resolve again from its registers and render target, which later draws have changed by a
+  // closed frame.
+  bool SaveHolders();
+  // The copy SaveHolders falls back to (State::Teardown).
+  bool CopyHolder(int range) override;
   int ServeCheck(void* texture, GpuWritten gpu_written, void* context) override;
   void ServeLoad(void* texture, int range) override;
   // The holder's texels into the pages of its stale extent that still hold what the GPU wrote
   // (State::TextureLoading: before the holder's reload after a CPU write into part of the range).
   bool WriteBackHolder(int range, const void* texture) override;
-  // FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: the live graphics request it makes, or empty.
+  // FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: the live graphics request it makes, or empty (with
+  // _APPLY_CPU_WRITE=before, the CPU write made right before it).
   std::string TakeApplyRequest();
+  // The live graphics change was applied (the new caches are in use): _APPLY_CPU_WRITE=after's
+  // CPU write.
+  void LiveChangeApplied();
 
  private:
   friend class VulkanRenderTargetCache;
@@ -162,10 +163,15 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   };
   std::vector<Saved> saved_;
   bool served_logged_ = false, kept_logged_ = false;
-  bool save_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=1 or 2
-  bool write_back_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2
+  bool save_fail_ = false;        // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2: the copies fail
+  bool write_back_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=1 or 2: the write-backs
   bool for_teardown_ = false;     // WriteBackHolder called for a cache teardown (its line)
-  bool teardown_cpu_wrote_ = false;  // and why: a CPU write since the lease (SaveHolders)
+  bool teardown_cpu_wrote_ = false;  // and the CPU wrote part of the range since the lease
+  // FORZA_TEST_SHADOW_LEASE_APPLY_CPU_WRITE: 1 before, 2 after the change; the write after the
+  // change that was just requested is still to be made.
+  uint32_t apply_cpu_write_ = 0;
+  bool apply_cpu_write_after_ = false;
+  void CpuWriteAtChangeForTest(const char* when);
   // FORZA_TEST_SHADOW_LEASE_CPU_WRITE: every n-th resolve of a listed range is followed by a CPU
   // write (as the shared memory sees one) of one page in the middle of its memory.
   uint32_t cpu_write_ = 0;

@@ -120,10 +120,10 @@ def test_off_each_place_tests_the_pointer_once():
     # made (1), the device-lost report (2), deleted and nulled (2), the swap (2), a vertex buffer
     # that is not in sync (2), a draw's memory export (3), IssueCopy's readback mode (2), the UI
     # mirror (3: the leased resolve's skip, the count), the readback path's write-back (1), the
-    # closed frame's test eviction (2), the live graphics change's copy (5: the test, the copy, its
-    # failure's discard, the write-back instead), the discards when the change does not happen
-    # (2 + 2) and its test request (2).
-    assert cp.count("fh1_shadow_lease_") == 31, cp.count("fh1_shadow_lease_")
+    # closed frame's test eviction (2), the live graphics change's write-back or copy (4: the
+    # test, the write-back or copy, its failure's discard), the discards when the change does not
+    # happen (2 + 2), its test request (2) and the test's CPU write after it (2).
+    assert cp.count("fh1_shadow_lease_") == 32, cp.count("fh1_shadow_lease_")
     assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
     assert ("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->SharedRead(vfetch_constant.address"
             "<<2,vfetch_constant.size<<2);}") in cp
@@ -179,6 +179,15 @@ def test_what_makes_a_retire_and_a_stock_write_work():
     assert before.index(keep) < before.index("plan.mode=mode;")
     assert before.index(keep) < before.index("if(mode!=sl::Mode::kLease){")
     after = body(flat, "voidFh1ShadowLease::After(")
+    # Every stock write of a listed range, the readback path's bypass resolve included (it comes
+    # back as plan.stock), is a StockWrote of what it wrote, before the stock return: that is what
+    # ends the staleness after the CPU's copy (WrittenBack no longer does), so below the return
+    # the car cascade would stay stale after every readback and its next load would be a hit.
+    stock_wrote = "lease.StockWrote(plan.range,start,length);"
+    assert after.count(stock_wrote) == 1
+    assert after.index("if(plan.range<0){lease.OtherResolve(start,length);return;}") < after.index(stock_wrote)
+    assert after.index(stock_wrote) < after.index("if(plan.stock){")
+    assert "EndStale(" not in body(code(HEADER), "voidWrittenBack(intrange,boolwritten)")
     # A stock write of the range drops the lease waiting for its load (verify).
     stock = after[after.index("if(plan.stock){"):]
     stock = stock[: stock.index("return;}") + 8]
@@ -216,7 +225,7 @@ def test_a_leased_texture_is_not_evicted():
                         "evict(texture);++evicted;texture=next;}returnevicted;}")
 
 
-def test_a_cache_teardown_copies_and_the_next_load_is_served():
+def test_a_cache_teardown_writes_back_or_copies_and_the_next_load_is_served():
     cp = code(VULKAN)
     apply = body(cp, "voidVulkanCommandProcessor::Fh1ApplyGraphicsRequest()")
     save = ("if(fh1_shadow_lease_&&fh1_shadow_lease_->HasStaleHolders())[[unlikely]]{"
@@ -224,16 +233,16 @@ def test_a_cache_teardown_copies_and_the_next_load_is_served():
             "if(!begun||!fh1_shadow_lease_->SaveHolders()){"
             "fh1_shadow_lease_->DiscardSaved();")
     assert save in apply
-    # A copy that could not be made: the write-back from the texture instead; only when that
-    # fails too is the change refused, before anything is torn down, in plain words.
+    # A texture that could be neither written back nor copied: the change is refused, before
+    # anything is torn down, in plain words (no second try of the same write-back).
     refused = apply[apply.index(save):]
-    fallback = "if(!begun||!fh1_shadow_lease_->WriteBackHolders()){"
-    assert refused.startswith(save + fallback)
     refused = refused[: refused.index("return;}") + 8]
     assert ('result("Couldnotapplythechangerightnow.Theprevioussettingsarekept.Tryagain.");'
             in refused)
     assert "REXGPU_ERROR(" in refused
-    # The copy is recorded before the wait, and the wait comes before the old caches go.
+    assert "WriteBackHolders" not in cp
+    # The write-back or copy is recorded before the wait, and the wait comes before the old
+    # caches go.
     assert apply.index(save) < apply.index("if(!AwaitAllQueueOperationsCompletion()){")
     assert apply.index(save) < apply.index("autoold_textures=std::move(texture_cache_);")
     assert apply.index("if(!AwaitAllQueueOperationsCompletion()){") < apply.index(
@@ -245,6 +254,10 @@ def test_a_cache_teardown_copies_and_the_next_load_is_served():
     failed = apply[apply.index("if(!ready){"):]
     failed = failed[: failed.index('result("error:initializationfailed;previoussettingsrestored");')]
     assert "fh1_shadow_lease_->DiscardSaved();" in failed
+    # The test's CPU write after the change, only once the new caches are in use.
+    applied = "if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->LiveChangeApplied();}result(\"ok\");}"
+    assert apply.endswith(applied)
+    assert apply.index("old_textures.reset();") < apply.index(applied)
     prepare = body(code(TEXTURES), "boolTextureCache::PrepareTextureLoad(")
     # A serve only after the texture is made up to date: a load that goes ahead is never a serve.
     serve = ("if(base_outdated&&!mips_outdated){constintserved=lease->ServeCheck(&texture,gpu_written,"
@@ -269,41 +282,47 @@ def test_a_cache_teardown_copies_and_the_next_load_is_served():
     assert "r.saved=false;" in body(header, "voidStockWrote(")
     assert "r.saved=false;" in body(header, "staticvoidEndStale(Range&r)")
     assert "r.saved=false;" in body(header, "voidHit(Range&r,uint64_t&kind)")
-    # SaveHolders' failures say so and make it false; it skips retired ranges.
+    # SaveHolders: for each stale, whole lease of a range that is not retired (HasStaleHolders),
+    # the header's Teardown, whose failure says so and makes it false.
     save_holders = body(lease, "boolFh1ShadowLease::SaveHolders()")
-    assert save_holders.count("all=false;") == 4
-    assert save_holders.count("REXGPU_ERROR(") == 5
-    assert "if(!r.stale||!r.holder||r.retired)continue;" in save_holders
-    # After a CPU write into part of a whole lease's memory the copy would never be served: the
-    # texels are written back instead, before any copy is made (the header's TeardownWritesBack).
-    cpu = "if(TeardownWritesBack(int(i),SharedMemoryGpuWritten,&cache.shared_memory())){"
-    assert save_holders.count(cpu) == 1
-    assert save_holders.index(cpu) < save_holders.index("commands.CmdVkCopyImage(")
-    assert save_holders.index(cpu) < save_holders.index("if(save_fail_){")
-    written = save_holders[save_holders.index(cpu):]
-    written = written[: written.index("WrittenBackForTeardown(int(i),facts);continue;}") + 1]
-    assert "written=WriteBackHolder(int(i),r.holder);" in written
-    assert "if(!written){" in written and "all=false;continue;}" in written
+    assert "if(!r.stale||!r.holder||r.retired||!r.whole)continue;" in save_holders
+    step = "constTeardownStepstep=Teardown(int(i),Facts(cache,vt),SharedMemoryGpuWritten,&shared);"
+    assert save_holders.count(step) == 1
+    assert save_holders.index("for_teardown_=true;") < save_holders.index(step) < save_holders.index(
+        "for_teardown_=false;")
+    failed = save_holders[save_holders.index("if(step==TeardownStep::kFailed){"):]
+    assert failed.index("REXGPU_ERROR(") < failed.index("all=false;")
+    assert save_holders.count("all=false;") == 1
+    # No GPU work in SaveHolders itself: the write-back and the copy are the Teardown's steps.
+    assert "CmdVkCopyImage(" not in save_holders and "WriteBackHolder(" not in save_holders
     assert ("returnall?shared.IsRangeAllGpuWritten(start,length):shared.IsRangeGpuWritten(start,length);"
             in body(lease, "staticboolSharedMemoryGpuWritten("))
-    teardown_cpu = body(header, "boolTeardownWritesBack(intrange,GpuWrittengpu_written,void*context)const")
-    assert ("returnWriteBackAllowed(range)&&gpu_written&&gpu_written(context,r.extent_start,r.extent_length,false)"
-            "&&!gpu_written(context,r.extent_start,r.extent_length,true);") in teardown_cpu
+    # The order: nothing unless the write-back is allowed and some page still holds the GPU's
+    # bytes; the write-back first; the copy only when it failed; kFailed only when both did.
+    teardown = body(header, "TeardownStepTeardown(intrange,constTextureFacts&t,GpuWrittengpu_written,void*context)")
+    assert teardown == (
+        "{constRange&r=ranges_[size_t(range)];if(!WriteBackAllowed(range))returnTeardownStep::kNone;"
+        "if(gpu_written&&!gpu_written(context,r.extent_start,r.extent_length,false))"
+        "returnTeardownStep::kNone;if(WriteBackHolder(range,r.holder)){WrittenBackForTeardown(range,t);"
+        "returnTeardownStep::kWrittenBack;}if(CopyHolder(range)){SavedCopy(range,t);"
+        "returnTeardownStep::kCopied;}returnTeardownStep::kFailed;}")
+    # The copy is CopyHolder's (a copy that fails says so and is false), the write-back's test
+    # failure is WriteBackHolder's.
+    copy = body(lease, "boolFh1ShadowLease::CopyHolder(intrange)")
+    assert copy.count("commands.CmdVkCopyImage(") == 1 and copy.count("returnfalse;") == 3
+    assert copy.index("if(save_fail_){") < copy.index("CreateDedicatedAllocationImage(")
+    assert "SavedCopy(" not in copy  # Teardown records it
+    holder = body(lease, "boolFh1ShadowLease::WriteBackHolder(")
+    assert holder.index("if(for_teardown_&&write_back_fail_){") < holder.index("WriteBackPipeline()")
     # The CPU's write-back resolve ends the staleness only through its StockWrote (its own extent).
     assert "EndStale(" not in body(header, "voidWrittenBack(intrange,boolwritten)")
-    # The write-back instead: for each stale holder that is not retired, a whole lease only; the
-    # range then not stale, with the written-back mark; every failure says so and makes it false.
-    holders = body(lease, "boolFh1ShadowLease::WriteBackHolders()")
-    assert "if(!r.stale||!r.holder||r.retired)continue;" in holders
-    assert "WriteBackAllowed(int(i))&&WriteBackHolder(int(i),r.holder);" in holders
-    assert "WrittenBackForTeardown(int(i),facts);" in holders
-    assert holders.count("all=false;") == 2 and holders.count("REXGPU_ERROR(") == 2
     assert "returnr.stale&&r.whole&&r.holder&&!r.retired;" in body(header, "boolWriteBackAllowed(intrange)const")
-    teardown = body(header, "voidWrittenBackForTeardown(intrange,constTextureFacts&t)")
-    assert "EndStale(r);MarkWrittenBack(r,&t);r.holder=nullptr;" in teardown
-    # The gate of the copy skips retired ranges (their copy is never served); the eviction keep
-    # does not (between a retire and the next resolve the holder has the only right texels).
-    assert "if(r.stale&&r.holder&&!r.retired)returntrue;" in body(header, "boolHasStaleHolders()const")
+    written = body(header, "voidWrittenBackForTeardown(intrange,constTextureFacts&t)")
+    assert "EndStale(r);MarkWrittenBack(r,&t);r.holder=nullptr;" in written
+    # The teardown's gate skips retired ranges and leases that did not write all of the texture
+    # (neither can be written back, their copy is never served); the eviction keep does not
+    # (between a retire and the next resolve the holder has the only right texels).
+    assert "if(r.stale&&r.holder&&!r.retired&&r.whole)returntrue;" in body(header, "boolHasStaleHolders()const")
     assert "if(r.stale&&r.holder==texture)returntrue;" in body(header, "boolPinned(constvoid*texture)const")
 
 
