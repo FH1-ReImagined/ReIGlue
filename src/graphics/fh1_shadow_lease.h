@@ -49,11 +49,14 @@
 //     if no page of the range was written by the CPU since, only while the range is not retired
 //     and nothing has written it since (a lease, a stock write or a write-back ends the copy), and
 //     counted only once that texture is up to date. A retired range is not copied (its copy would
-//     never be served). When the copy cannot be made, the texture's texels are written back into
-//     guest memory instead (WriteBackHolder, below; a whole lease of a range that is not retired),
-//     the range is then not stale, and the change goes ahead: the new cache loads the texture from
-//     that memory. Only when that fails too is the change refused (the old caches and the texture
-//     stay; the graphics screen says so in plain words, the log says why);
+//     never be served). Nor is a whole lease whose memory the CPU wrote in part since, with nothing
+//     loaded from it yet: that copy would never be served either, so the texels are written back
+//     (TeardownWritesBack, as the reload after a CPU write below). When the copy cannot be made,
+//     the texture's texels are written back into guest memory instead (WriteBackHolder, below; a
+//     whole lease of a range that is not retired), the range is then not stale, and the change
+//     goes ahead: the new cache loads the texture from that memory. Only when that fails too is the
+//     change refused (the old caches and the texture stay; the graphics screen says so in plain
+//     words, the log says why);
 //   - a CPU write into part of the range (the map screen) makes the texture out of date: before
 //     its reload, its texels are written back into the pages that still hold the lease's stale
 //     bytes (the depth in bits 8...31 as the copy lays it out, the stencil byte, which the load
@@ -82,7 +85,8 @@
 //     copies the memory the lease left, so in `lease` it dumps stale bytes (dump in `verify`);
 //   - the CPU, which only gets guest memory through the readback copy: when the readback path
 //     copies a leased range back (the "some" mode's first copy of a key), the stock resolve runs
-//     again first, so the CPU gets the real bytes.
+//     again first, so the CPU gets the real bytes (and memory over the rest of a stale extent,
+//     another quadrant of the atlas, stays stale: StockWrote decides, not WrittenBack).
 //   The frame trace (FORZA_GPU_FRAME_TRACE) writes packets and registers, not memory; VR's replay
 //   of a frame is refused (the second eye). With the scene/UI split the leased resolve is not
 //   mirrored into the UI's scaled resolve buffer (there is nothing new to mirror); that copy stays
@@ -699,6 +703,20 @@ class State {
     const Range& r = ranges_[size_t(range)];
     return r.stale && r.whole && r.holder && !r.retired;
   }
+  // At a live graphics change, before the holder of `range` is copied (SaveHolders): whether it
+  // must be written back into guest memory instead. After a whole lease, a CPU write into part of
+  // the stale memory that nothing has loaded since leaves a copy that would never be served
+  // (ServeRange wants every page as the GPU wrote it), so the new cache's first load would read
+  // the pages still holding the lease's stale bytes (a hit, a retire). Written back, as the
+  // reload after a CPU write is (WriteBackHolder: only those pages), the memory holds what stock
+  // would: the CPU's bytes and the resolve's. Not when no page was written by the CPU (the copy
+  // is served) or every page was (nothing of the lease is left: the load ends the staleness).
+  bool TeardownWritesBack(int range, GpuWritten gpu_written, void* context) const {
+    const Range& r = ranges_[size_t(range)];
+    return WriteBackAllowed(range) && gpu_written &&
+           gpu_written(context, r.extent_start, r.extent_length, false) &&
+           !gpu_written(context, r.extent_start, r.extent_length, true);
+  }
   // The live graphics change's fallback when the copy failed: the holder `t` of `range` was
   // written back into guest memory (WriteBackHolder), so the memory reloads its texels (the new
   // cache's first load of it reads them): not stale, and the holder goes with the old caches.
@@ -815,6 +833,9 @@ class State {
   }
   // `lease`: the CPU asked for a copy of a leased range, so the stock resolve ran again. When it
   // did not (`written` false), the CPU's copy is made from the memory the lease left: a hit.
+  // When it did, its After already called StockWrote with what it wrote, which ends the
+  // staleness only if that covers the whole stale extent: the resolve writes its own extent,
+  // and with the atlas listed another quadrant leased before it still holds stale memory.
   void WrittenBack(int range, bool written) {
     Range& r = ranges_[size_t(range)];
     if (!written) {
@@ -822,7 +843,6 @@ class State {
       return;
     }
     ++write_backs_;
-    EndStale(r);
     r.written_back = false;  // the stock resolve's own bytes
     r.holder = nullptr;
   }

@@ -164,7 +164,8 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   bool served_logged_ = false, kept_logged_ = false;
   bool save_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=1 or 2
   bool write_back_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2
-  bool for_teardown_ = false;     // WriteBackHolder called by WriteBackHolders (its line)
+  bool for_teardown_ = false;     // WriteBackHolder called for a cache teardown (its line)
+  bool teardown_cpu_wrote_ = false;  // and why: a CPU write since the lease (SaveHolders)
   // FORZA_TEST_SHADOW_LEASE_CPU_WRITE: every n-th resolve of a listed range is followed by a CPU
   // write (as the shared memory sees one) of one page in the middle of its memory.
   uint32_t cpu_write_ = 0;

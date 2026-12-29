@@ -271,9 +271,26 @@ def test_a_cache_teardown_copies_and_the_next_load_is_served():
     assert "r.saved=false;" in body(header, "voidHit(Range&r,uint64_t&kind)")
     # SaveHolders' failures say so and make it false; it skips retired ranges.
     save_holders = body(lease, "boolFh1ShadowLease::SaveHolders()")
-    assert save_holders.count("all=false;") == 3
-    assert save_holders.count("REXGPU_ERROR(") == 3
+    assert save_holders.count("all=false;") == 4
+    assert save_holders.count("REXGPU_ERROR(") == 5
     assert "if(!r.stale||!r.holder||r.retired)continue;" in save_holders
+    # After a CPU write into part of a whole lease's memory the copy would never be served: the
+    # texels are written back instead, before any copy is made (the header's TeardownWritesBack).
+    cpu = "if(TeardownWritesBack(int(i),SharedMemoryGpuWritten,&cache.shared_memory())){"
+    assert save_holders.count(cpu) == 1
+    assert save_holders.index(cpu) < save_holders.index("commands.CmdVkCopyImage(")
+    assert save_holders.index(cpu) < save_holders.index("if(save_fail_){")
+    written = save_holders[save_holders.index(cpu):]
+    written = written[: written.index("WrittenBackForTeardown(int(i),facts);continue;}") + 1]
+    assert "written=WriteBackHolder(int(i),r.holder);" in written
+    assert "if(!written){" in written and "all=false;continue;}" in written
+    assert ("returnall?shared.IsRangeAllGpuWritten(start,length):shared.IsRangeGpuWritten(start,length);"
+            in body(lease, "staticboolSharedMemoryGpuWritten("))
+    teardown_cpu = body(header, "boolTeardownWritesBack(intrange,GpuWrittengpu_written,void*context)const")
+    assert ("returnWriteBackAllowed(range)&&gpu_written&&gpu_written(context,r.extent_start,r.extent_length,false)"
+            "&&!gpu_written(context,r.extent_start,r.extent_length,true);") in teardown_cpu
+    # The CPU's write-back resolve ends the staleness only through its StockWrote (its own extent).
+    assert "EndStale(" not in body(header, "voidWrittenBack(intrange,boolwritten)")
     # The write-back instead: for each stale holder that is not retired, a whole lease only; the
     # range then not stale, with the written-back mark; every failure says so and makes it false.
     holders = body(lease, "boolFh1ShadowLease::WriteBackHolders()")

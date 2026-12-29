@@ -308,6 +308,8 @@ void StateCounts() {
   s.WrittenBack(2, false);
   CHECK(s.write_backs() == 0 && s.failed_write_backs() == 1 && s.ranges()[2].stale &&
         !s.Leasable(2) && s.tripwire() == 2);
+  // (Fh1ShadowLeaseWriteBack: its stock resolve's After is the StockWrote, then WrittenBack.)
+  s.StockWrote(2, 0x1CE95000u, 0x211000u);
   s.WrittenBack(2, true);
   CHECK(s.write_backs() == 1 && !s.ranges()[2].stale);
   // The atlas's quadrants: the stale extent is their union, cleared only by a write over all.
@@ -897,6 +899,81 @@ void TeardownWriteBack() {
   }
 }
 
+// The CPU's copy of one quadrant of a listed atlas (Fh1ShadowLeaseWriteBack): the stock resolve
+// it runs writes that quadrant only (its After is a StockWrote of that extent), so the memory of
+// a quadrant leased before it stays stale, and a load of it is still a hit. Only a write over the
+// whole stale extent ends it.
+void WriteBackOfOneQuadrant() {
+  const uint32_t q0 = 0x1D6C5000u, q1 = 0x1D8C5000u, quadrant = 0x200000u;
+  int holder = 0, other = 0;
+  sl::State s(sl::Mode::kLease, {q0}, sl::Perturb::kNone, false, 0);
+  s.Leased(0, &holder, q0, quadrant, true);
+  s.Leased(0, &holder, q1, quadrant, true);
+  CHECK(s.ranges()[0].stale && s.ranges()[0].extent_length == 2 * quadrant);
+  s.StockWrote(0, q1, quadrant);
+  s.WrittenBack(0, true);
+  CHECK(s.write_backs() == 1 && s.ranges()[0].stale && !s.ranges()[0].holder && s.tripwire() == 0 &&
+        s.Leasable(0));
+  s.TextureLoading(&other, q0, quadrant, 0, 0);
+  CHECK(s.trip_loads() == 1 && s.tripwire() == 1 && !s.Leasable(0));
+  // The write-back's resolve covered both quadrants: not stale, and a load is no hit.
+  sl::State t(sl::Mode::kLease, {q0}, sl::Perturb::kNone, false, 0);
+  t.Leased(0, &holder, q0, quadrant, true);
+  t.Leased(0, &holder, q1, quadrant, true);
+  t.StockWrote(0, q0, 2 * quadrant);
+  t.WrittenBack(0, true);
+  CHECK(t.write_backs() == 1 && !t.ranges()[0].stale);
+  t.TextureLoading(&other, q0, quadrant, 0, 0);
+  CHECK(t.tripwire() == 0 && t.Leasable(0));
+}
+
+// A live graphics change after a whole lease and a CPU write into part of its memory that nothing
+// has loaded yet: a copy saved then would never be served (ServeRange wants every page as the GPU
+// wrote it), so the new cache would load the lease's stale pages. The teardown writes the holder
+// back instead (TeardownWritesBack), as the reload after a CPU write does.
+void TeardownAfterCpuWrite() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, fresh = 0;
+  const sl::TextureFacts car = CarTexture();
+  Pages cpu{start + 0x10000u, start + 0x11000u};  // one page written by the CPU
+  Pages none{0, 0}, all{start, start + length};
+  {
+    // What the copy led to: refused at the load, which reads the stale pages (a hit, a retire).
+    sl::State s(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    s.SavedCopy(0, car);
+    s.TextureGone(&holder);
+    CHECK(s.ServeRange(car, length, PagesGpuWritten, &cpu) == -1);
+    s.TextureLoading(&fresh, start, length, 0, 0, PagesGpuWritten, &cpu, &car);
+    CHECK(s.trip_loads() == 1 && !s.Leasable(0));
+  }
+  {
+    sl::State s(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    CHECK(s.HasStaleHolders() && s.TeardownWritesBack(0, PagesGpuWritten, &cpu));
+    s.WrittenBackForTeardown(0, car);
+    s.TextureGone(&holder);  // the old caches go
+    CHECK(!s.ranges()[0].stale && s.ranges()[0].written_back && s.ServableRange(start) == -1);
+    s.TextureLoading(&fresh, start, length, 0, 0, PagesGpuWritten, &cpu, &car);
+    CHECK(s.tripwire() == 0 && s.Leasable(0) && s.teardown_write_backs() == 1);
+  }
+  {
+    // No CPU write: the copy, which the new cache's load is served from. Every page written by
+    // the CPU: nothing of the lease is left (the load ends the staleness, CpuRewrites). A lease
+    // that did not write all of the texture, or a retired range: never written back.
+    sl::State s(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
+    s.Leased(0, &holder, start, length, true, true);
+    CHECK(!s.TeardownWritesBack(0, PagesGpuWritten, &none));
+    CHECK(!s.TeardownWritesBack(0, PagesGpuWritten, &all));
+    CHECK(!s.TeardownWritesBack(0, nullptr, nullptr));
+    sl::State p(sl::Mode::kLease, {start}, sl::Perturb::kNone, false, 0);
+    p.Leased(0, &holder, start, length, true, false);
+    CHECK(!p.TeardownWritesBack(0, PagesGpuWritten, &cpu));
+    s.OtherResolve(start, 0x1000u);
+    CHECK(!s.Leasable(0) && !s.TeardownWritesBack(0, PagesGpuWritten, &cpu));
+  }
+}
+
 // The write-back's walk in host pages: with 16 KB pages and a base that is only 4 KB aligned (the
 // car cascade's 1D295000), the first step is the 12 KB to the next 16 KB boundary, then 16 KB
 // steps, and the last is what is left; no step covers parts of two host pages.
@@ -965,6 +1042,8 @@ int main() {
   HolderWriteBack();
   EvictionWalk();
   TeardownWriteBack();
+  WriteBackOfOneQuadrant();
+  TeardownAfterCpuWrite();
   HostPageSteps();
   ManyTextures();
   std::printf("shadow lease: all checks passed\n");

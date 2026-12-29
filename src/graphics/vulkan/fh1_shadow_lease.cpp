@@ -700,6 +700,13 @@ PFN_vkCmdCopyImage Fh1ShadowLease::CopyImageFunction() {
   return copy_image_;
 }
 
+// The shared memory's answer whether the pages of [start, + length) still hold what the GPU wrote
+// (State::GpuWritten), as the texture cache passes it to the lease.
+static bool SharedMemoryGpuWritten(void* memory, uint32_t start, uint32_t length, bool all) {
+  SharedMemory& shared = *static_cast<SharedMemory*>(memory);
+  return all ? shared.IsRangeAllGpuWritten(start, length) : shared.IsRangeGpuWritten(start, length);
+}
+
 bool Fh1ShadowLease::SaveHolders() {
   const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
   DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
@@ -711,6 +718,34 @@ bool Fh1ShadowLease::SaveHolders() {
     auto& vt = *static_cast<VulkanTextureCache::VulkanTexture*>(
         static_cast<VulkanTextureCache::Texture*>(const_cast<void*>(r.holder)));
     auto& cache = static_cast<VulkanTextureCache&>(vt.texture_cache());
+    // The CPU wrote part of the stale memory since the whole lease and nothing has loaded it yet:
+    // a copy would never be served, so the texels are written back now (State::TeardownWritesBack).
+    if (TeardownWritesBack(int(i), SharedMemoryGpuWritten, &cache.shared_memory())) {
+      const sl::TextureFacts facts = Facts(cache, vt);
+      bool written = false;
+      if (write_back_fail_) {
+        REXGPU_ERROR(
+            "Shadow lease: TEST: FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2: the write-back of {:08X}'s "
+            "texture before a cache teardown not made",
+            r.base);
+      } else {
+        for_teardown_ = true;
+        teardown_cpu_wrote_ = true;
+        written = WriteBackHolder(int(i), r.holder);
+        teardown_cpu_wrote_ = false;
+        for_teardown_ = false;
+      }
+      if (!written) {
+        REXGPU_ERROR(
+            "Shadow lease: {:08X}'s texture, part of whose memory the CPU wrote since its lease, "
+            "could not be written back before a cache teardown",
+            r.base);
+        all = false;
+        continue;
+      }
+      WrittenBackForTeardown(int(i), facts);
+      continue;
+    }
     const VulkanTextureCache::TextureKey key = vt.key();
     const uint32_t width = key.GetWidth(), height = key.GetHeight();
     Saved& s = saved_[i];
@@ -1026,9 +1061,12 @@ bool Fh1ShadowLease::WriteBackHolder(int range, const void* texture_pointer) {
   if (for_teardown_) {
     REXGPU_WARN(
         "Shadow lease: {:08X}'s texels written back from its texture into the {} of {} pages "
-        "that still held the lease ({} runs) in frame {}, before a cache teardown (its copy could "
-        "not be made): not stale any more, the new cache loads it from that memory",
-        r.base, pages, steps, runs.size(), command_processor_.GetCurrentFrame());
+        "that still held the lease ({} runs) in frame {}, before a cache teardown ({}): not "
+        "stale any more, the new cache loads it from that memory",
+        r.base, pages, steps, runs.size(), command_processor_.GetCurrentFrame(),
+        teardown_cpu_wrote_ ? "the CPU wrote part of its memory since the lease, so a copy "
+                              "would not be used"
+                            : "its copy could not be made");
   } else if (write_back_lines_ < 10) {
     ++write_back_lines_;
     REXGPU_WARN(
