@@ -281,6 +281,18 @@ void TestFiles(const fs::path& root) {
                              OPEN_EXISTING, 0, nullptr);
       std::fprintf(stderr, "status %08X exists %d ec %d reopen %p err %lu held %p\n", unsigned(st),
                    int(ex), e1.value(), h, GetLastError(), held);
+      for (DWORD acc : {DWORD(GENERIC_READ), DWORD(GENERIC_READ | FILE_READ_DATA), DWORD(FILE_READ_DATA)})
+        for (DWORD share : {1, 3, 7})
+          for (DWORD flags : {DWORD(0), DWORD(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS)}) {
+            SetLastError(0);
+            HANDLE q = CreateFileW((folder / names[0]).c_str(), acc, share, nullptr, OPEN_EXISTING,
+                                   flags, nullptr);
+            std::fprintf(stderr, "Q acc %08lX share %lu flags %08lX -> %p err %lu\n", acc, share, flags,
+                         q, GetLastError());
+            if (q != INVALID_HANDLE_VALUE) CloseHandle(q);
+          }
+      auto direct = rfs::FileHandle::OpenExisting(folder / names[0], rfs::FileAccess::kGenericRead);
+      std::fprintf(stderr, "Q direct %p f %p\n", (void*)direct.get(), (void*)f);
       for (auto& l : lines->lines) std::fprintf(stderr, "LOG %s\n", l.c_str());
     }
     CHECK(GuestOpen(vfs, guest_folder + names[0], rfs::FileDisposition::kOpen,
