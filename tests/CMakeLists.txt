@@ -230,6 +230,33 @@ set_target_properties(resolve_into_textures_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME gpu.resolve_into_textures COMMAND resolve_into_textures_test)
 
+# 1820: a texture destroyed while another thread's write fires its watch, and a watch cancelled
+# twice, on the real TextureCache and SharedMemory (no GPU). Its own process: Memory maps 4.5GB.
+add_executable(texture_watch_lock_test texture_watch_lock_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack_format.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/util.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/info_formats.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/shared_memory.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp)
+target_include_directories(texture_watch_lock_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+target_compile_definitions(texture_watch_lock_test PRIVATE
+    $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS>)
+target_link_libraries(texture_watch_lock_test PRIVATE rexruntime xxHash::xxhash Threads::Threads)
+target_compile_options(texture_watch_lock_test PRIVATE
+    -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+    -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS)
+set_target_properties(texture_watch_lock_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME gpu.texture_watch_lock COMMAND texture_watch_lock_test)
+# Without the lock and the guard the free list becomes a loop and the test never ends:
+# fail fast instead of holding the job.
+set_tests_properties(gpu.texture_watch_lock PROPERTIES TIMEOUT 60)
+
 # PPC instruction tests (requires PPC toolchain)
 add_subdirectory(ppc)
 
