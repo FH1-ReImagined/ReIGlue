@@ -253,6 +253,9 @@ target_compile_options(texture_watch_lock_test PRIVATE
 set_target_properties(texture_watch_lock_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME gpu.texture_watch_lock COMMAND texture_watch_lock_test)
+# Without the lock and the guard the free list becomes a loop and the test never ends:
+# fail fast instead of holding the job.
+set_tests_properties(gpu.texture_watch_lock PROPERTIES TIMEOUT 60)
 
 # PPC instruction tests (requires PPC toolchain)
 add_subdirectory(ppc)
