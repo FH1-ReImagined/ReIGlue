@@ -265,19 +265,15 @@ void TestFiles(const fs::path& root) {
   CHECK(lines->lines.back().find(names.back()) != std::string::npos);
   CHECK(lines->lines.back().find("(330 characters): system error 2") != std::string::npos);
   CHECK(lines->lines.back().find("\\\\?\\") == std::string::npos);
-#if defined(_WIN32)
-  // One that another program holds: Windows' sharing violation (32), reported once for two tries.
-  HANDLE held = CreateFileW(rfs::HostApiPath(folder / names[0]).c_str(), GENERIC_READ, 0, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  CHECK(held != INVALID_HANDLE_VALUE);
+  // The same from the open itself, once for two tries.
+  CHECK(fs::remove(rfs::HostApiPath(folder / names[0]), ec));
+  entry = vfs.ResolvePath(guest_folder + names[0]);
+  CHECK(entry);
   for (int i = 0; i < 2; ++i) {
-    CHECK(GuestOpen(vfs, guest_folder + names[0], rfs::FileDisposition::kOpen,
-                    rfs::FileAccess::kGenericRead, &file) == X_STATUS_NO_SUCH_FILE);
+    CHECK(entry->Open(rfs::FileAccess::kGenericRead, &file) == X_STATUS_NO_SUCH_FILE);
   }
-  CloseHandle(held);
   CHECK(reported() == 2);
-  CHECK(lines->lines.back().find(": system error 32") != std::string::npos);
-#endif
+  CHECK(lines->lines.back().find("(239 characters): system error 2") != std::string::npos);
   rex::RemoveSink(lines);
 
   // Deleting a folder with a short path takes the long ones below it along.
