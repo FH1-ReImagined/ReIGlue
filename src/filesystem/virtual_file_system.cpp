@@ -240,7 +240,11 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
       if (host_path_entry) {
         const auto file_path = host_path_entry->host_path() / rex::to_path(entry->name());
         std::error_code ec;  // a failed check keeps the entry rather than throwing
-        if (!std::filesystem::exists(file_path, ec) && !ec) {
+        if (!std::filesystem::exists(HostApiPath(file_path), ec) && !ec) {
+          FileInfo file_info;
+          if (!GetInfo(file_path, &file_info)) {
+            HostPathEntry::LogOpenFailure(file_path, LastHostError());
+          }
           entry->Delete();
           entry = nullptr;
         }
