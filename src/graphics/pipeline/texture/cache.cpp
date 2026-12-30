@@ -950,11 +950,22 @@ TextureCache::Texture::~Texture() {
   }
   // FH1 (#677): the replacement can be freed (the base cache's destructor calls its own no-op).
   if (pack_state_.held) texture_cache_.OnTexturePackRelease(pack_state_.held);
-  if (mips_watch_handle_) {
-    texture_cache().shared_memory().UnwatchMemoryRange(mips_watch_handle_);
-  }
-  if (base_watch_handle_) {
-    texture_cache().shared_memory().UnwatchMemoryRange(base_watch_handle_);
+  {
+    // ReIGlue 1820: the handles are read under the lock the watches fire under. A guest write on
+    // another thread fires the watch, which clears the handle and frees its range; a handle read
+    // before the lock could be of such a range, and freeing it twice corrupts the free list. The
+    // lock also waits for a watch callback that is still using this texture. It is recursive
+    // (UnwatchMemoryRange takes it again).
+    auto global_lock = texture_cache_.global_critical_region_.Acquire();
+    SharedMemory& shared_memory = texture_cache_.shared_memory();
+    if (mips_watch_handle_) {
+      shared_memory.UnwatchMemoryRange(mips_watch_handle_);
+      mips_watch_handle_ = nullptr;
+    }
+    if (base_watch_handle_) {
+      shared_memory.UnwatchMemoryRange(base_watch_handle_);
+      base_watch_handle_ = nullptr;
+    }
   }
 
   if (in_usage_list_) {
