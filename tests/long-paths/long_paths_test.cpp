@@ -13,6 +13,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <spdlog/sinks/base_sink.h>
@@ -98,6 +100,51 @@ void TestText() {
   // A name with a character outside ASCII.
   CheckText(u"C:\\Jos\u00e9\\\u8eca", u"\\\\?\\C:\\Jos\u00e9\\\u8eca");
 }
+
+#if defined(_WIN32)
+// The drive paths against Windows' own normalization, which the prefix switches off. A separator at
+// the end is the one intended difference: it is dropped here.
+void TestAgainstWindows() {
+  for (const std::wstring path : {L"C:\\dir\\file.xml",
+                                  L"d:\\",
+                                  L"C:\\dir\\",
+                                  L"C:/dir/sub\\file",
+                                  L"C:\\dir\\\\sub//file",
+                                  L"C:\\a\\.\\b\\..\\c",
+                                  L"C:\\a\\..\\..\\..\\b",
+                                  L"C:\\a\\..",
+                                  L"C:\\..",
+                                  L"C:\\..\\..\\a",
+                                  L"C:\\.",
+                                  L"C:\\a.b\\..c\\d..e",
+                                  L"C:\\dir.\\file. .",
+                                  L"C:\\...",
+                                  L"C:\\a..\\b",
+                                  L"C:\\a...\\b",
+                                  L"C:\\a \\b",
+                                  L"C:\\a .\\b",
+                                  L"C:\\a. \\b",
+                                  L"C:\\...\\b",
+                                  L"C:\\ \\b",
+                                  L"C:\\a\\b..",
+                                  L"C:\\a\\b ",
+                                  L"C:\\a\\ b",
+                                  L"C:\\a.\\",
+                                  L"C:\\a\\b\\.",
+                                  L"C:\\a\\b\\..\\",
+                                  L"C:\\a\\. \\b",
+                                  L"C:\\a\\.. \\b"}) {
+    wchar_t full[MAX_PATH];
+    const DWORD length = GetFullPathNameW(path.c_str(), MAX_PATH, full, nullptr);
+    CHECK(length > 0 && length < MAX_PATH);
+    std::wstring expected = L"\\\\?\\" + std::wstring(full, length);
+    if (expected.size() > 7 && expected.back() == L'\\') {
+      expected.pop_back();
+    }
+    CheckText(fs::path(path).u16string(), fs::path(expected).u16string());
+  }
+}
+#endif
 
 void TestHostForms() {
   // Short paths go to Windows exactly as they are, and every path does elsewhere.
@@ -274,6 +321,41 @@ void TestFiles(const fs::path& root) {
   }
   CHECK(reported() == 2);
   CHECK(lines->lines.back().find("(239 characters): system error 2") != std::string::npos);
+  // A file that is there but cannot be opened: the entry and the file stay, the error is the real
+  // one. On Windows another handle holds it for writing without sharing. A handle held for reading
+  // would not do: with SeBackupPrivilege enabled, which Git Bash does for the programs it starts,
+  // the FILE_FLAG_BACKUP_SEMANTICS of our open reads past its share mode.
+  const auto& kept = names[names.size() - 2];
+#if defined(_WIN32)
+  HANDLE held = CreateFileW(rfs::HostApiPath(folder / kept).c_str(), GENERIC_READ | GENERIC_WRITE,
+                            0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  CHECK(held != INVALID_HANDLE_VALUE);
+  const std::string refused = "(278 characters): system error 32";
+#else
+  fs::permissions(folder / kept, fs::perms::none);
+  const std::string refused = "(278 characters): system error 13";
+#endif
+  bool can_refuse = true;
+#if !defined(_WIN32)
+  can_refuse = geteuid() != 0;  // nothing is refused to root
+#endif
+  if (can_refuse) {
+    const auto status = GuestOpen(vfs, guest_folder + kept, rfs::FileDisposition::kOpen,
+                                  rfs::FileAccess::kGenericRead, &file);
+    std::printf("a file that cannot be opened: status %08X\n", static_cast<unsigned>(status));
+    CHECK(status == X_STATUS_NO_SUCH_FILE);
+    CHECK(reported() == 3);
+    CHECK(lines->lines.back().find(refused) != std::string::npos);
+  }
+#if defined(_WIN32)
+  CloseHandle(held);
+#else
+  fs::permissions(folder / kept, fs::perms::owner_all);
+#endif
+  CHECK(GuestOpen(vfs, guest_folder + kept, rfs::FileDisposition::kOpen,
+                  rfs::FileAccess::kGenericRead, &file) == X_STATUS_SUCCESS);
+  file->Destroy();
+  CHECK(ReadHandle(folder / kept) == kPayload);
   rex::RemoveSink(lines);
 
   // Deleting a folder with a short path takes the long ones below it along.
@@ -283,18 +365,66 @@ void TestFiles(const fs::path& root) {
   CHECK(rfs::ListFiles(root).empty());
 }
 
+// A device whose own root is past the limit, and a long folder made through the virtual file
+// system.
+void TestDeepRoot(const fs::path& root) {
+  const fs::path mounted =
+      root / std::string(200 - root.native().size() - 1, 'r') / std::string(60, 's');
+  CHECK(mounted.native().size() == 261);
+  rfs::VirtualFileSystem vfs;
+  auto device = std::make_unique<rfs::HostPathDevice>("\\Deep", mounted, false, true);
+  CHECK(device->Initialize());
+  CHECK(vfs.RegisterDevice(std::move(device)));
+  CHECK(vfs.RegisterSymbolicLink("deep:", "\\Deep"));
+  rfs::FileInfo info;
+  CHECK(rfs::GetInfo(mounted, &info) && info.type == rfs::FileInfo::Type::kDirectory);
+
+  const std::string made(100, 'm');
+  rfs::File* file = nullptr;
+  rfs::FileAction action;
+  CHECK(vfs.OpenFile(nullptr, "deep:\\" + made, rfs::FileDisposition::kCreate,
+                     rfs::FileAccess::kGenericRead, true, false, &file,
+                     &action) == X_STATUS_SUCCESS);
+  CHECK(action == rfs::FileAction::kCreated);
+  file->Destroy();
+  CHECK(rfs::GetInfo(mounted / made, &info) && info.type == rfs::FileInfo::Type::kDirectory);
+  CHECK(GuestOpen(vfs, "deep:\\" + made + "\\zone.xml", rfs::FileDisposition::kCreate,
+                  rfs::FileAccess::kGenericWrite, &file) == X_STATUS_SUCCESS);
+  size_t written = 0;
+  CHECK(
+      file->WriteSync(std::span(reinterpret_cast<const uint8_t*>(kPayload.data()), kPayload.size()),
+                      0, &written) == X_STATUS_SUCCESS);
+  file->Destroy();
+  CHECK(ReadHandle(mounted / made / "zone.xml") == kPayload);
+
+  // A second mount finds it all in its listing.
+  rfs::HostPathDevice again("\\Again", mounted, true);
+  CHECK(again.Initialize());
+  CHECK(again.ResolvePath(made + "\\zone.xml"));
+}
+
 }  // namespace
 
 int main() {
   TestText();
+#if defined(_WIN32)
+  TestAgainstWindows();
+#endif
   TestHostForms();
 
   rex::InitLogging();
   std::error_code ec;
-  const fs::path root = fs::canonical(fs::temp_directory_path()) / "rex_long_paths_test";
+#if defined(_WIN32)
+  const auto process = GetCurrentProcessId();
+#else
+  const auto process = getpid();
+#endif
+  const fs::path root =
+      fs::canonical(fs::temp_directory_path()) / ("rex_long_paths_test_" + std::to_string(process));
   fs::remove_all(rfs::HostTreePath(root), ec);
   CHECK(fs::create_directories(root));
   TestFiles(root);
+  TestDeepRoot(root);
   fs::remove_all(rfs::HostTreePath(root), ec);
   std::puts("long paths: all checks passed");
   return 0;

@@ -60,7 +60,7 @@ ContentPackage::~ContentPackage() {
 }
 
 void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path header_path) {
-  if (!std::filesystem::exists(header_path)) {
+  if (!std::filesystem::exists(rex::filesystem::HostApiPath(header_path))) {
     return;
   }
 
@@ -69,7 +69,7 @@ void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path header_p
     return;
   }
 
-  auto file_size = std::filesystem::file_size(header_path);
+  auto file_size = std::filesystem::file_size(rex::filesystem::HostApiPath(header_path));
   if (file_size < sizeof(XCONTENT_AGGREGATE_DATA) + sizeof(license_)) {
     fclose(file);
     return;
@@ -176,7 +176,7 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
 std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
     const std::string_view root_name, uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   auto package_path = ResolvePackagePath(xuid, data);
-  if (!std::filesystem::exists(package_path)) {
+  if (!std::filesystem::exists(rex::filesystem::HostApiPath(package_path))) {
     return nullptr;
   }
   auto package = std::make_unique<ContentPackage>(kernel_state_, root_name, data, package_path);
@@ -185,7 +185,7 @@ std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
 
 bool ContentManager::ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   auto path = ResolvePackagePath(xuid, data);
-  return std::filesystem::exists(path);
+  return std::filesystem::exists(rex::filesystem::HostApiPath(path));
 }
 
 X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGATE_DATA data,
@@ -228,7 +228,7 @@ X_RESULT ContentManager::ReadContentHeaderFile(const std::string_view file_name,
   auto header_file_path = ResolvePackageHeaderPath(file_name, xuid, title_id, content_type);
   constexpr uint32_t header_size = sizeof(XCONTENT_AGGREGATE_DATA);
 
-  if (!std::filesystem::exists(header_file_path)) {
+  if (!std::filesystem::exists(rex::filesystem::HostApiPath(header_file_path))) {
     return X_ERROR_FILE_NOT_FOUND;
   }
 
@@ -237,7 +237,7 @@ X_RESULT ContentManager::ReadContentHeaderFile(const std::string_view file_name,
     return X_ERROR_FILE_NOT_FOUND;
   }
 
-  auto file_size = std::filesystem::file_size(header_file_path);
+  auto file_size = std::filesystem::file_size(rex::filesystem::HostApiPath(header_file_path));
   if (file_size < header_size) {
     fclose(file);
     return X_ERROR_FILE_NOT_FOUND;
@@ -295,7 +295,7 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t 
   }
 
   auto package_path = ResolvePackagePath(xuid, data);
-  if (!std::filesystem::exists(package_path)) {
+  if (!std::filesystem::exists(rex::filesystem::HostApiPath(package_path))) {
     return X_ERROR_FILE_NOT_FOUND;
   }
   auto package = ResolvePackage(root_name, xuid, data);
@@ -374,9 +374,10 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
 
   auto package_path = ResolvePackagePath(xuid, data);
   std::error_code ec;
-  auto dir_removed = std::filesystem::remove_all(package_path, ec);
-  if (ec ||
-      std::filesystem::status(package_path, ec).type() != std::filesystem::file_type::not_found) {
+  // The package folder is short, the names below it need not be (1810).
+  auto dir_removed = std::filesystem::remove_all(rex::filesystem::HostTreePath(package_path), ec);
+  if (ec || std::filesystem::status(rex::filesystem::HostApiPath(package_path), ec).type() !=
+                std::filesystem::file_type::not_found) {
     return X_ERROR_ACCESS_DENIED;
   }
 
@@ -384,7 +385,7 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
   auto header_path =
       ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
   std::error_code ec2;
-  bool header_removed = std::filesystem::remove(header_path, ec2);
+  bool header_removed = std::filesystem::remove(rex::filesystem::HostApiPath(header_path), ec2);
 
   if (dir_removed > 0 || header_removed) {
     return X_ERROR_SUCCESS;
@@ -427,14 +428,15 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
       ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
 
   std::error_code ec;
-  auto dir_removed = std::filesystem::remove_all(package_path, ec);
-  if (ec ||
-      std::filesystem::status(package_path, ec).type() != std::filesystem::file_type::not_found) {
+  // The package folder is short, the names below it need not be (1810).
+  auto dir_removed = std::filesystem::remove_all(rex::filesystem::HostTreePath(package_path), ec);
+  if (ec || std::filesystem::status(rex::filesystem::HostApiPath(package_path), ec).type() !=
+                std::filesystem::file_type::not_found) {
     return X_ERROR_ACCESS_DENIED;
   }
 
   std::error_code ec2;
-  bool header_removed = std::filesystem::remove(header_path, ec2);
+  bool header_removed = std::filesystem::remove(rex::filesystem::HostApiPath(header_path), ec2);
 
   if (dir_removed > 0 || header_removed) {
     return X_ERROR_SUCCESS;
@@ -572,7 +574,7 @@ static X_RESULT ExtractEntry(rex::filesystem::Entry* entry,
 }
 
 X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_path) {
-  if (!std::filesystem::exists(package_path)) {
+  if (!std::filesystem::exists(rex::filesystem::HostApiPath(package_path))) {
     return X_ERROR_FILE_NOT_FOUND;
   }
 

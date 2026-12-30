@@ -23,7 +23,9 @@ constexpr bool IsSeparator(char16_t c) {
 }
 
 // What Windows' own normalization drops from a name: a single dot at the end of any name, and all
-// dots and spaces at the end of the last one.
+// dots and spaces at the end of the last one. One known difference: Windows is documented to keep
+// the spaces of a last name that a separator follows ("C:\dir \"), and here they go as well. No
+// path the SDK makes ends that way.
 std::u16string_view TrimName(std::u16string_view name, bool last) {
   if (last) {
     const size_t end = name.find_last_not_of(u". ");
