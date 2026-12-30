@@ -271,6 +271,18 @@ void TestFiles(const fs::path& root) {
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   CHECK(held != INVALID_HANDLE_VALUE);
   for (int i = 0; i < 2; ++i) {
+    {
+      rfs::File* f = nullptr;
+      const auto st = GuestOpen(vfs, guest_folder + names[0], rfs::FileDisposition::kOpen,
+                                rfs::FileAccess::kGenericRead, &f);
+      std::error_code e1, e2;
+      const bool ex = fs::exists(folder / names[0], e1);
+      HANDLE h = CreateFileW((folder / names[0]).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                             OPEN_EXISTING, 0, nullptr);
+      std::fprintf(stderr, "status %08X exists %d ec %d reopen %p err %lu held %p\n", unsigned(st),
+                   int(ex), e1.value(), h, GetLastError(), held);
+      for (auto& l : lines->lines) std::fprintf(stderr, "LOG %s\n", l.c_str());
+    }
     CHECK(GuestOpen(vfs, guest_folder + names[0], rfs::FileDisposition::kOpen,
                     rfs::FileAccess::kGenericRead, &file) == X_STATUS_NO_SUCH_FILE);
   }
