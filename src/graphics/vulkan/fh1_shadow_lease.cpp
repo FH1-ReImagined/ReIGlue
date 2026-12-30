@@ -322,8 +322,12 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
   // FORZA_TEST_SHADOW_LEASE_EVICT_ON=<file>: once the file appears (a test driver makes it when
   // it wants: in a menu), an eviction pass with the GPU idle at the end of each of the next
   // _EVICT_ON_FRAMES frames (90 by default); the file is deleted.
-  if (const char* p = std::getenv("FORZA_TEST_SHADOW_LEASE_EVICT_ON"); p && *p) {
-    lease->evict_on_ = p;
+  // FORZA_TEST_SHADOW_LEASE_EVICT_AT=<n>: the same passes once, from the n-th frame after the first
+  // lease on (no file, so a run can place them to the frame).
+  lease->evict_at_ = frames_of("FORZA_TEST_SHADOW_LEASE_EVICT_AT");
+  const char* evict_on = std::getenv("FORZA_TEST_SHADOW_LEASE_EVICT_ON");
+  if ((evict_on && *evict_on) || lease->evict_at_) {
+    lease->evict_on_ = evict_on ? evict_on : "";
     lease->evict_on_frames_ = evict_on_frames ? evict_on_frames : 90;
     lease->evict_on_skip_ =
         fh1_test_aids::ParseOn(std::getenv("FORZA_TEST_SHADOW_LEASE_EVICT_ON_SKIP"));
@@ -363,13 +367,17 @@ Fh1ShadowLease* Fh1ShadowLease::Create(VulkanCommandProcessor& command_processor
                                "listed ranges have had no resolve for {} frames)",
                                evict_idle, evict_idle)
                  : std::string(),
-      lease->evict_on_.empty()
+      lease->evict_on_.empty() && !lease->evict_at_
           ? std::string()
           : fmt::format(
-                "; TEST: FORZA_TEST_SHADOW_LEASE_EVICT_ON={} (once that file appears, "
+                "; TEST: FORZA_TEST_SHADOW_LEASE_EVICT_{} (once {}, "
                 "an eviction pass as under the hard memory limit with the GPU idle at the "
                 "end of each of the next {} frames{})",
-                lease->evict_on_, lease->evict_on_frames_,
+                lease->evict_at_ ? fmt::format("AT={}", lease->evict_at_)
+                                 : fmt::format("ON={}", lease->evict_on_),
+                lease->evict_at_ ? "that many frames have passed since the first lease"
+                                 : "that file appears",
+                lease->evict_on_frames_,
                 lease->evict_on_skip_ ? ", and the listed ranges' resolves dropped meanwhile" : ""),
       apply_idle ? fmt::format("; TEST: FORZA_TEST_SHADOW_LEASE_APPLY_IDLE={} (a live graphics "
                                "change once the listed ranges have had no resolve for {} frames; "
@@ -1391,6 +1399,8 @@ void Fh1ShadowLease::LogFirstLease(int range, VulkanRenderTargetCache& render_ta
   if (first_logged_[size_t(range)])
     return;
   first_logged_[size_t(range)] = true;
+  if (!first_lease_frame_)
+    first_lease_frame_ = command_processor_.GetCurrentFrame();
   const Plan& p = plan_;
   const auto key = p.render_target->key();
   const VkFormat format = render_target_cache.GetDepthVulkanFormat(key.GetDepthFormat());
@@ -1659,6 +1669,15 @@ void Fh1ShadowLease::FrameEnd() {
           "frames, from frame {}",
           evict_on_frames_, command_processor_.GetCurrentFrame() + 1);
     }
+  }
+  if (evict_at_ && !evict_on_left_ && first_lease_frame_ &&
+      command_processor_.GetCurrentFrame() + 1 >= first_lease_frame_ + evict_at_) {
+    REXGPU_WARN(
+        "FORZA_TEST_SHADOW_LEASE_EVICT_AT={}: an eviction pass at the end of each of the next {} "
+        "frames, from frame {} (the first lease was in frame {})",
+        evict_at_, evict_on_frames_, command_processor_.GetCurrentFrame() + 1, first_lease_frame_);
+    evict_on_left_ = evict_on_frames_;
+    evict_at_ = 0;
   }
   if (evict_why) {
     REXGPU_WARN(

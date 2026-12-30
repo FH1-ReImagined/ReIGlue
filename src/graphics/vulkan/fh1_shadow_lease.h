@@ -144,6 +144,9 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   std::string evict_on_;
   uint32_t evict_on_frames_ = 0, evict_on_left_ = 0;
   bool evict_on_skip_ = false;  // FORZA_TEST_SHADOW_LEASE_EVICT_ON_SKIP
+  // FORZA_TEST_SHADOW_LEASE_EVICT_AT: the same passes from the n-th frame after the first lease.
+  uint32_t evict_at_ = 0;
+  uint64_t first_lease_frame_ = 0;
   uint64_t skipped_resolves_ = 0;
   // FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: a live graphics change once the ranges have had no resolve
   // for n frames (the output size switched between 1920x1080 and 2560x1440).
