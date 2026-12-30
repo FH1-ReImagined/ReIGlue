@@ -1,6 +1,7 @@
 // FH1 (1600): FORZA_TEST_DXBC_SWITCH's parts without the GPU (src/graphics/fh1_test_dxbc_switch.h):
-// the values it takes (off:<list>, on:<list>; unset, empty and anything else leave it off), the
-// hashes, the form each shader gets, and the lines.
+// the values it takes (off:<list>, on:<list>, off:all, on:all; unset, empty and anything else leave
+// it off), the shaders it covers, and its texts. The form each shader gets is
+// fh1_dxbc_form_test.cpp.
 #include "../src/graphics/fh1_test_dxbc_switch.h"
 
 #include <cstdio>
@@ -43,6 +44,11 @@ void Parse() {
     CHECK(ts::Parse(junk, &c) == ts::Parsed::kJunk);
     CHECK(c.hashes.size() == 1 && c.hashes[0] == 7);
   }
+  for (const char* junk : {"all", "on:all,1", "on:1,all", "on:ALL", "on:all "}) {
+    c.hashes = {7};
+    CHECK(ts::Parse(junk, &c) == ts::Parsed::kJunk);
+    CHECK(c.hashes.size() == 1 && c.hashes[0] == 7 && !c.all);
+  }
   // At most kMaxHashes.
   std::string many = "off:";
   for (size_t i = 1; i <= ts::kMaxHashes; ++i)
@@ -52,33 +58,25 @@ void Parse() {
   CHECK(ts::Parse(many.c_str(), &c) == ts::Parsed::kJunk);
 }
 
-void Decide() {
-  ts::Choice off;
-  CHECK(ts::Parse("off:FCC1E477D4363AF8", &off) == ts::Parsed::kSet);
-  // Listed: if-chains whatever the setting; not listed: the setting.
-  CHECK(!off.Decide(true, 0xFCC1E477D4363AF8ull));
-  CHECK(!off.Decide(false, 0xFCC1E477D4363AF8ull));
-  CHECK(off.Decide(true, 0x64AEAE9314A0118Bull));
-  CHECK(!off.Decide(false, 0x64AEAE9314A0118Bull));
-  ts::Choice on;
-  CHECK(ts::Parse("on:FCC1E477D4363AF8", &on) == ts::Parsed::kSet);
-  CHECK(on.Decide(false, 0xFCC1E477D4363AF8ull));
-  CHECK(on.Decide(true, 0xFCC1E477D4363AF8ull));
-  CHECK(!on.Decide(false, 0x64AEAE9314A0118Bull));
-  CHECK(on.Decide(true, 0x64AEAE9314A0118Bull));
+void Lists() {
+  ts::Choice c;
+  CHECK(ts::Parse("off:FCC1E477D4363AF8", &c) == ts::Parsed::kSet);
+  CHECK(c.Lists(0xFCC1E477D4363AF8ull) && !c.Lists(0x64AEAE9314A0118Bull) && !c.Lists(0));
+  // The whole card: every shader, no hashes.
+  CHECK(ts::Parse("on:all", &c) == ts::Parsed::kSet);
+  CHECK(c.force_on && c.all && c.hashes.empty() && c.Lists(1) && c.Lists(0xFCC1E477D4363AF8ull));
+  CHECK(ts::Parse("off:all", &c) == ts::Parsed::kSet);
+  CHECK(!c.force_on && c.all && c.hashes.empty() && c.Lists(1));
+  // A list after it is a list again.
+  CHECK(ts::Parse("on:1", &c) == ts::Parsed::kSet && !c.all && !c.Lists(2));
 }
 
 void Lines() {
   ts::Choice c;
   CHECK(ts::Parse("off:fcc1e477d4363af8,1", &c) == ts::Parsed::kSet);
-  CHECK(Has(ts::StartLine(c, true),
-            "FORZA_TEST_DXBC_SWITCH=off:FCC1E477D4363AF8,0000000000000001: TEST SWITCH ON, never "
-            "for play: these guest shaders are translated to DXBC with if-chains, all others as "
-            "dxbc_switch says (on)"));
-  CHECK(ts::Parse("on:1", &c) == ts::Parsed::kSet);
-  CHECK(
-      Has(ts::StartLine(c, false), "=on:0000000000000001: TEST SWITCH ON") &&
-      Has(ts::StartLine(c, false), "with switch statements, all others as dxbc_switch says (off)"));
+  CHECK(ts::ValueText(c) == "FORZA_TEST_DXBC_SWITCH=off:FCC1E477D4363AF8,0000000000000001");
+  CHECK(ts::Parse("on:all", &c) == ts::Parsed::kSet);
+  CHECK(ts::ValueText(c) == "FORZA_TEST_DXBC_SWITCH=on:all");
   CHECK(ts::TranslationLine(0xFCC1E477D4363AF8ull, true, 0xFFFF, false) ==
         "FORZA_TEST_DXBC_SWITCH: pixel shader FCC1E477D4363AF8 (modification 000000000000FFFF) "
         "translated with if-chains");
@@ -90,7 +88,7 @@ void Lines() {
 
 int main() {
   Parse();
-  Decide();
+  Lists();
   Lines();
   // Off: nothing has set it.
   CHECK(ts::active == nullptr);

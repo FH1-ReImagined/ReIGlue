@@ -10,6 +10,7 @@
  */
 
 #include "thirdparty/dxbc/DXBCChecksum.h"
+#include "../../fh1_dxbc_form.h"
 #include "../../fh1_test_dxbc_switch.h"
 
 #include <algorithm>
@@ -26,12 +27,17 @@
 #include <rex/math.h>
 #include <rex/ui/graphics_provider.h>
 
-REXCVAR_DEFINE_BOOL(dxbc_switch, true, "GPU/Shader", "Use switch statements in DXBC");
+REXCVAR_DEFINE_BOOL(dxbc_switch, true, "GPU/Shader",
+                    "Use switch statements in DXBC (never on Intel and NVIDIA cards)");
 
 REXCVAR_DEFINE_BOOL(dxbc_source_map, false, "GPU/Shader", "Generate source maps for DXBC");
 
 namespace rex::graphics {
 using namespace ucode;
+
+// 1830: fh1_dxbc_form.h has its own copy of the two vendor IDs, so its test needs no UI headers.
+static_assert(fh1_dxbc_form::kVendorIntel == uint32_t(ui::GraphicsProvider::GpuVendorID::kIntel));
+static_assert(fh1_dxbc_form::kVendorNvidia == uint32_t(ui::GraphicsProvider::GpuVendorID::kNvidia));
 
 // Notes about operands:
 //
@@ -176,13 +182,12 @@ uint32_t DxbcShaderTranslator::GetModificationRegisterCount() const {
 }
 
 bool DxbcShaderTranslator::UseSwitchForControlFlow() const {
-  bool use_switch = REXCVAR_GET(dxbc_switch);
-  // 1600 (test only): FORZA_TEST_DXBC_SWITCH picks the form for the shaders it lists.
-  if (const fh1_test_dxbc_switch::Choice* const test = fh1_test_dxbc_switch::active) [[unlikely]] {
-    use_switch = test->Decide(use_switch, current_shader().ucode_data_hash());
-  }
-  // Xenia crashes on Intel HD Graphics 4000 with switch.
-  return use_switch && vendor_id_ != ui::GraphicsProvider::GpuVendorID::kIntel;
+  // 1830: the card's rule, 1600's test aid (null unless FORZA_TEST_DXBC_SWITCH is set) and the
+  // setting, in the order fh1_dxbc_form.h gives.
+  const fh1_test_dxbc_switch::Choice* const test = fh1_test_dxbc_switch::active;
+  return fh1_dxbc_form::Decide(uint32_t(vendor_id_), REXCVAR_GET(dxbc_switch), test,
+                               test ? current_shader().ucode_data_hash() : 0)
+      .with_switch;
 }
 
 uint32_t DxbcShaderTranslator::PushSystemTemp(uint32_t zero_mask, uint32_t count) {
@@ -910,9 +915,10 @@ void DxbcShaderTranslator::StartTranslation() {
     return;
   }
 
-  // 1600 (test only): a line for each translation of a shader FORZA_TEST_DXBC_SWITCH lists.
+  // 1600 (test only): a line for each translation of a shader FORZA_TEST_DXBC_SWITCH lists (not
+  // for off:all and on:all).
   if (const fh1_test_dxbc_switch::Choice* const test = fh1_test_dxbc_switch::active) [[unlikely]] {
-    if (test->Lists(current_shader().ucode_data_hash())) {
+    if (!test->all && test->Lists(current_shader().ucode_data_hash())) {
       REXGPU_WARN("{}", fh1_test_dxbc_switch::TranslationLine(
                             current_shader().ucode_data_hash(), is_pixel_shader(),
                             current_translation().modification(), UseSwitchForControlFlow()));
