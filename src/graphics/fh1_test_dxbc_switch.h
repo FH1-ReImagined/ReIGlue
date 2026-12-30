@@ -3,21 +3,22 @@
 //
 // The DXBC translator wraps every translated guest shader in a loop, and picks the label to run
 // with a `switch` on the program counter or with a chain of `if`s. fh1_dxbc_form.h (1830) decides
-// which: if-chains on Intel and NVIDIA, else as `dxbc_switch` says. This switch names the shaders
+// which: if-chains on Intel and NVIDIA, else as `dxbc_switch` says. The translator's other `switch`
+// blocks are the same in both forms. This switch names the shaders
 // that get another form, so a test can tell which one is at fault:
 // - `off:<hash>[,<hash>...]`: those guest shaders (ucode hashes, hex) are translated with
 //   if-chains, all others as without the switch;
 // - `on:<hash>[,<hash>...]`: those are translated with `switch`, also on an NVIDIA card, all others
 //   as without the switch;
 // - `off:all` and `on:all` (1830): every guest shader, for a control run on the same build.
-// Intel stays without `switch` either way. Anything else (and an empty value) leaves it off, with a
+// Intel keeps if-chains either way. Anything else (and an empty value) leaves it off, with a
 // warning for a value that is not empty. Off (unset, the default), `active` stays null: one test of
 // it each time the translator asks for the form, nothing else.
 //
 // The translations are not stored: the shader storage keeps the guest microcode and the pipeline
 // storage the pipeline descriptions, and both are translated again at every start with the forms
-// this switch gives; the driver's own cache is keyed by the bytecode, which differs between the
-// forms. So no translation or pipeline of another run is reused.
+// this switch gives, so no translation or pipeline of another run is reused. The driver has its own
+// cache; that it tells the two forms apart is inferred from their different bytecode.
 //
 // Read once when the Direct3D 12 command processor starts, before any guest shader is translated;
 // the state is never changed after that (the translation threads only read it). The parts without

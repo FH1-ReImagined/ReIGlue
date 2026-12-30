@@ -27,8 +27,10 @@
 #include <rex/math.h>
 #include <rex/ui/graphics_provider.h>
 
-REXCVAR_DEFINE_BOOL(dxbc_switch, true, "GPU/Shader",
-                    "Use switch statements in DXBC (never on Intel and NVIDIA cards)");
+REXCVAR_DEFINE_BOOL(
+    dxbc_switch, true, "GPU/Shader",
+    "Use a switch statement for the control flow of guest shaders in DXBC, not if-chains "
+    "(never on Intel and NVIDIA cards)");
 
 REXCVAR_DEFINE_BOOL(dxbc_source_map, false, "GPU/Shader", "Generate source maps for DXBC");
 
