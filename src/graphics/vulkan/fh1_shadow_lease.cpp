@@ -767,6 +767,36 @@ bool Fh1ShadowLease::SaveHolders() {
   return all;
 }
 
+void Fh1ShadowLease::SceneToUiLayer() {
+  for (size_t i = 0; i < ranges().size(); ++i) {
+    if (!WriteBackAllowed(int(i)))
+      continue;
+    auto& vt = *static_cast<VulkanTextureCache::VulkanTexture*>(
+        static_cast<VulkanTextureCache::Texture*>(const_cast<void*>(ranges()[i].holder)));
+    auto& cache = static_cast<VulkanTextureCache&>(vt.texture_cache());
+    for_layer_ = true;
+    const bool written =
+        LayerChange(int(i), Facts(cache, vt), SharedMemoryGpuWritten, &cache.shared_memory());
+    for_layer_ = false;
+    if (written && layer_lines_ < 10) {
+      ++layer_lines_;
+      REXGPU_WARN(
+          "Shadow lease: frame {} draws its scene in the UI's layer: {:08X}'s texels written back "
+          "from its texture into guest memory first{}; not stale any more",
+          command_processor_.GetCurrentFrame(), ranges()[i].base,
+          ranges()[i].mirrored ? " and mirrored to the UI's copy" : " (not mirrored)");
+    }
+  }
+}
+
+bool Fh1ShadowLease::MirrorWriteBack(int range) {
+  const Range& r = ranges()[size_t(range)];
+  reg::RB_COPY_DEST_INFO info{};
+  info.copy_dest_format = xenos::ColorFormat::k_8_8_8_8;  // any 32-bit format: whole words move
+  info.copy_dest_endian = xenos::Endian128(r.written_back_texture.endian);
+  return command_processor_.Fh1MirrorWrittenBack(r.extent_start, r.extent_length, info);
+}
+
 bool Fh1ShadowLease::CopyHolder(int range) {
   const ui::vulkan::VulkanDevice* device = command_processor_.GetVulkanDevice();
   DeferredCommandBuffer& commands = command_processor_.deferred_command_buffer();
@@ -1096,7 +1126,7 @@ bool Fh1ShadowLease::WriteBackHolder(int range, const void* texture_pointer) {
         "any more, the new cache loads it from that memory",
         r.base, pages, steps, runs.size(), command_processor_.GetCurrentFrame(),
         teardown_cpu_wrote_ ? " (the CPU wrote the others since the lease)" : "");
-  } else if (write_back_lines_ < 10) {
+  } else if (!for_layer_ && write_back_lines_ < 10) {
     ++write_back_lines_;
     REXGPU_WARN(
         "Shadow lease: {:08X}'s texture went out of date through a CPU write into part of its "

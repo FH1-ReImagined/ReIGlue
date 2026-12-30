@@ -122,8 +122,9 @@ def test_off_each_place_tests_the_pointer_once():
     # mirror (3: the leased resolve's skip, the count), the readback path's write-back (1), the
     # closed frame's test eviction (2), the live graphics change's write-back or copy (4: the
     # test, the write-back or copy, its failure's discard), the discards when the change does not
-    # happen (2 + 2), its test request (2) and the test's CPU write after it (2).
-    assert cp.count("fh1_shadow_lease_") == 32, cp.count("fh1_shadow_lease_")
+    # happen (2 + 2), its test request (2), the test's CPU write after it (2) and the split's
+    # change to the UI's layer before the scene is composited (2).
+    assert cp.count("fh1_shadow_lease_") == 34, cp.count("fh1_shadow_lease_")
     assert cp.count("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->FrameEnd();}") == 1
     assert ("if(fh1_shadow_lease_)[[unlikely]]{fh1_shadow_lease_->SharedRead(vfetch_constant.address"
             "<<2,vfetch_constant.size<<2);}") in cp
@@ -223,6 +224,34 @@ def test_a_leased_texture_is_not_evicted():
     assert template == ("{uint32_tevicted=0;T*texture=first;while(texture!=nullptr){if(stop(texture))break;"
                         "T*constnext=next_of(texture);if(keep(texture))[[unlikely]]{texture=next;continue;}"
                         "evict(texture);++evicted;texture=next;}returnevicted;}")
+
+
+def test_a_scene_drawn_in_the_ui_layer_finds_the_leased_map():
+    # A frame whose scene goes to the UI's layer samples the map with the UI's texture cache, from
+    # its scaled copy, which no lease writes: the lease is written back and mirrored before the
+    # caches change places, only when the frame has not composited its scene (the usual change to
+    # the HUD, once a frame, must stay free of it).
+    cp = code(VULKAN)
+    select = body(cp, "voidVulkanCommandProcessor::Fh1SelectNativeHud(")
+    hook = ("if(fh1_shadow_lease_&&native_hud&&submission_open_&&!fh1_scene_composited_&&"
+            "fh1_other_textures_)[[unlikely]]{fh1_shadow_lease_->SceneToUiLayer();}")
+    assert select.count(hook) == 1 and cp.count("SceneToUiLayer();") == 1
+    assert select.index(hook) < select.index("std::swap(texture_cache_,fh1_other_textures_);")
+    # A frame's flag: cleared at its start, so an earlier frame's composite does not hide the change.
+    assert "Fh1SelectNativeHud(false);" in cp and "fh1_scene_composited_=false;" in cp
+    lease = code(LEASE)
+    scene = body(lease, "voidFh1ShadowLease::SceneToUiLayer()")
+    assert "LayerChange(int(i),Facts(cache,vt),SharedMemoryGpuWritten,&cache.shared_memory());" in scene
+    mirror = body(lease, "boolFh1ShadowLease::MirrorWriteBack(")
+    assert "returncommand_processor_.Fh1MirrorWrittenBack(r.extent_start,r.extent_length,info);" in mirror
+    change = body(code(HEADER), "boolLayerChange(")
+    # The write-back, then the marks, then the mirror (whose tripwire count needs the range not
+    # stale any more).
+    assert (change.index("!WriteBackHolder(range,r.holder)") < change.index("EndStale(r);")
+            < change.index("MarkWrittenBack(r,&t);") < change.index("r.mirrored=all&&MirrorWriteBack(range);"))
+    # The leased resolve's skip of the mirror is not for the write-back's.
+    sync = body(code(VULKAN), "boolVulkanCommandProcessor::Fh1SynchronizeResolve(")
+    assert "if(!written_back&&fh1_shadow_lease_&&render_target_cache_->Fh1ShadowLeaseTaken(address))" in sync
 
 
 def test_a_cache_teardown_writes_back_or_copies_and_the_next_load_is_served():
@@ -392,7 +421,7 @@ def test_the_vertex_hook_is_not_per_draw():
 
 def test_a_leased_resolve_is_not_mirrored():
     sync = body(code(VULKAN), "boolVulkanCommandProcessor::Fh1SynchronizeResolve(")
-    skip = "if(fh1_shadow_lease_&&render_target_cache_->Fh1ShadowLeaseTaken(address))[[unlikely]]{returntrue;}"
+    skip = "if(!written_back&&fh1_shadow_lease_&&render_target_cache_->Fh1ShadowLeaseTaken(address))[[unlikely]]{returntrue;}"
     assert skip in sync
     # The count of other mirrors where the mirror really runs: after the last early return.
     mirrored = sync.index("fh1_shadow_lease_->Mirrored(address,length);")

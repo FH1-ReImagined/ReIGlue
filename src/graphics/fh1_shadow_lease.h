@@ -83,6 +83,17 @@
 //     next stock write or lease, a texture load over those pages by another key (another format
 //     or size) is a tripwire hit, as a load over stale memory is (Range::written_back); the
 //     texture's own key reloads its texels exactly;
+//   - the scene/UI split has a second texture cache for the UI's layer, whose textures over a
+//     resolved range load from its own scaled copy of the range. A frame that starts with a draw
+//     in the UI's format (the first seconds of an event) draws its whole scene there, so the
+//     shadow mask samples the map from that copy, which no lease writes. The frame's own resolve
+//     of the map writes it (stock: render scale above 1), but a frame that does not draw the map
+//     again would sample an older one: a real stale load, not only a count. The frame's resolves
+//     there do not write guest memory either, so the scene's cache would load the lease's stale
+//     bytes when the scene comes back to its own layer. So before such a change of layer the
+//     texture is written back into guest memory and mirrored to the UI's copy (LayerChange), once
+//     per change: the range is then not stale. Not for the atlas or a retired range (as at a
+//     teardown): their loads there stay as they were, the first one a counted hit;
 //   - nothing else destroys a texture while the game runs: ClearCaches has no caller on Vulkan
 //     (and it would drop the shared memory, stock's resolved bytes with it), the split's cache
 //     swap destroys nothing, shutdown and a device loss end the frames.
@@ -92,6 +103,10 @@
 //   - a vertex fetch slot whose address and size match its last request: the command processor
 //     skips those (vertex_buffer_states_, reset only by ClearCaches), so a slot that pointed at
 //     the range once and keeps the same address and size is never counted again, in any frame;
+//   - with the split, a resolve of the range in the UI's layer (render scale above 1) ends the
+//     staleness although it wrote only the UI's scaled copy: where LayerChange did not write the
+//     range back first (the atlas, a retired range, a write-back that failed), a later load by the
+//     scene's cache from guest memory is not counted;
 //   - the resolve dump test aid (FORZA_TEST_DUMP_RESOLVE): after a leased resolve to its address it
 //     copies the memory the lease left, so in `lease` it dumps stale bytes (dump in `verify`);
 //   - the CPU, which only gets guest memory through the readback copy: when the readback path
@@ -101,9 +116,10 @@
 //   The frame trace (FORZA_GPU_FRAME_TRACE) writes packets and registers, not memory; VR's replay
 //   of a frame is refused (the second eye). With the scene/UI split the leased resolve is not
 //   mirrored into the UI's scaled resolve buffer (there is nothing new to mirror); that copy stays
-//   stale until the range's next stock write or write-back mirrors it, and the UI's loads from it
-//   are counted. `lease` is a measuring setting for now: only the car cascade is known to be safe
-//   with it (the atlas showed stale loads).
+//   stale until the range's next stock write or write-back mirrors it, or the scene itself is about
+//   to be drawn in the UI's layer (above), and the UI's loads from it are counted. `lease` is a
+//   measuring setting for now: only the car cascade is known to be safe with it (the atlas showed
+//   stale loads).
 // A resolve is leased only to an address in `vulkan_shadow_lease_ranges` (default the car
 // cascade, 1D295000; any of the four maps may be listed), and only when every guard below holds;
 // a refusal is the stock resolve, counted by reason.
@@ -471,6 +487,9 @@ class State {
     // holder's own key is not.
     bool written_back = false;
     TextureFacts written_back_texture;
+    // With written_back, after LayerChange: the UI cache's scaled copy of the range holds those
+    // texels too, so the same key's scaled twin reloads them exactly as well.
+    bool mirrored = false;
     uint64_t leases = 0;  // keep/lease: textures written; verify: private writes
     uint64_t refusals[kRefusals] = {};
     uint64_t compares = 0, texels = 0, mismatches = 0;
@@ -650,6 +669,12 @@ class State {
         // pages the write-back wrote would read words whose stencil byte is not stock's.
         if (!gpu_pages || (facts && SameKey(*facts, r.written_back_texture)))
           continue;
+        if (facts && facts->scaled && r.mirrored) {
+          TextureFacts unscaled = *facts;
+          unscaled.scaled = false;
+          if (SameKey(unscaled, r.written_back_texture))
+            continue;
+        }
         if (!r.retired) {
           ++written_back_loads_;
           LoadHit(texture);
@@ -760,6 +785,31 @@ class State {
     r.holder = nullptr;
     ++teardown_write_backs_;
   }
+  // The scene/UI split is about to draw the rest of a frame in the UI's layer although the frame
+  // has not composited its scene, so the scene itself is drawn there, with the UI's texture cache:
+  // it samples the shadow map from the UI's scaled copy of the range, which no lease writes, and
+  // its own resolves of the range write only that copy. So before the change (Vulkan's
+  // SceneToUiLayer) the holder `t` is written back into guest memory, as at a teardown, and
+  // mirrored to the UI's copy, as a stock resolve is (only when every page is the GPU's: the
+  // mirror copies all of it). The range is then not stale; the holder stays the scene cache's
+  // texture. False, and nothing changed, when the write-back is not allowed (the atlas, a retired
+  // range), the CPU wrote all of the range since, or the write-back failed: a load over the stale
+  // memory is then a hit, as before.
+  bool LayerChange(int range, const TextureFacts& t, GpuWritten gpu_written, void* context) {
+    Range& r = ranges_[size_t(range)];
+    if (!WriteBackAllowed(range) ||
+        (gpu_written && !gpu_written(context, r.extent_start, r.extent_length, false)) ||
+        !WriteBackHolder(range, r.holder)) {
+      return false;
+    }
+    const bool all =
+        !gpu_written || gpu_written(context, r.extent_start, r.extent_length, true);
+    EndStale(r);
+    MarkWrittenBack(r, &t);
+    r.mirrored = all && MirrorWriteBack(range);
+    ++layer_write_backs_;
+    return true;
+  }
   // The range whose saved copy a new texture over `base` may be written from: stale, not retired,
   // without a holder (its texture went with a cache teardown after the copy was saved) and with a
   // copy saved since its last lease that has not been used yet, or -1.
@@ -842,11 +892,15 @@ class State {
   // `lease`, Vulkan's: a copy of the holder of `range` made before a cache teardown (Teardown,
   // when the write-back failed). False when it cannot be made.
   virtual bool CopyHolder(int /*range*/) { return false; }
+  // `lease`, Vulkan's: the range's memory, just written back (LayerChange), mirrored into the UI
+  // cache's scaled copy of it. False when it cannot be.
+  virtual bool MirrorWriteBack(int /*range*/) { return false; }
   uint64_t eviction_keeps() const { return eviction_keeps_; }
   uint64_t saves() const { return saves_; }
   uint64_t serves() const { return serves_; }
   uint64_t holder_write_backs() const { return holder_write_backs_; }
   uint64_t teardown_write_backs() const { return teardown_write_backs_; }
+  uint64_t layer_write_backs() const { return layer_write_backs_; }
   uint64_t written_back_loads() const { return written_back_loads_; }
 
   // A texture object is destroyed (evicted, or the cache cleared): a lease it held is dropped.
@@ -990,6 +1044,9 @@ class State {
                   u(cpu_rewrites_), u(eviction_keeps_), u(saves_), u(serves_),
                   u(holder_write_backs_), u(teardown_write_backs_), u(written_back_loads_));
     text += part;
+    std::snprintf(part, sizeof(part), ", written back before a scene drawn in the UI's layer %llu",
+                  u(layer_write_backs_));
+    text += part;
     if (poison_) {
       std::snprintf(part, sizeof(part), ", poison fills %llu", u(poison_fills_));
       text += part;
@@ -1016,6 +1073,7 @@ class State {
   // not known, so every later load over those pages counts as another key's).
   static void MarkWrittenBack(Range& r, const TextureFacts* t) {
     r.written_back = true;
+    r.mirrored = false;
     r.written_back_texture = t ? *t : TextureFacts{};
     if (!t)
       r.written_back_texture.format = ~0u;  // no key has this format
@@ -1054,7 +1112,7 @@ class State {
   uint64_t poison_fills_ = 0, compares_skipped_ = 0, compares_incomplete_ = 0;
   uint64_t cpu_rewrites_ = 0;
   uint64_t eviction_keeps_ = 0, saves_ = 0, serves_ = 0, holder_write_backs_ = 0;
-  uint64_t teardown_write_backs_ = 0, written_back_loads_ = 0;
+  uint64_t teardown_write_backs_ = 0, written_back_loads_ = 0, layer_write_backs_ = 0;
 };
 
 // The steps of a walk over the guest memory [start, + length) in host pages of `page` bytes (a

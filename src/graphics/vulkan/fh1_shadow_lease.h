@@ -72,6 +72,10 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   // The holder's texels into the pages of its stale extent that still hold what the GPU wrote
   // (State::TextureLoading: before the holder's reload after a CPU write into part of the range).
   bool WriteBackHolder(int range, const void* texture) override;
+  // The scene/UI split draws the rest of this frame, its scene included, in the UI's layer:
+  // State::LayerChange for each range, while the scene's caches are still the current ones.
+  void SceneToUiLayer();
+  bool MirrorWriteBack(int range) override;
   // FORZA_TEST_SHADOW_LEASE_APPLY_IDLE: the live graphics request it makes, or empty (with
   // _APPLY_CPU_WRITE=before, the CPU write made right before it).
   std::string TakeApplyRequest();
@@ -169,7 +173,9 @@ class Fh1ShadowLease final : public fh1_shadow_lease::State {
   bool save_fail_ = false;        // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=2: the copies fail
   bool write_back_fail_ = false;  // FORZA_TEST_SHADOW_LEASE_SAVE_FAIL=1 or 2: the write-backs
   bool for_teardown_ = false;     // WriteBackHolder called for a cache teardown (its line)
-  bool teardown_cpu_wrote_ = false;  // and the CPU wrote part of the range since the lease
+  bool for_layer_ = false;           // WriteBackHolder called by SceneToUiLayer (its line)
+  uint32_t layer_lines_ = 0;
+  bool teardown_cpu_wrote_ = false;  // for a teardown: the CPU wrote part of it since the lease
   // FORZA_TEST_SHADOW_LEASE_APPLY_CPU_WRITE: 1 before, 2 after the change; the write after the
   // change that was just requested is still to be made.
   uint32_t apply_cpu_write_ = 0;

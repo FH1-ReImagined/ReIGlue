@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -594,10 +595,10 @@ void ServeChecks() {
 class WriteBackModel : public sl::State {
  public:
   using sl::State::State;
-  bool ok = true, copy_ok = true;
+  bool ok = true, copy_ok = true, mirror_ok = true;
   int calls = 0, copies = 0, range = -1;
   const void* texture = nullptr;
-  std::string order;  // "w" a write-back, "c" a copy, in the order they were asked for
+  std::string order;  // "w" a write-back, "c" a copy, "m" a mirror, in the order asked for
   bool WriteBackHolder(int r, const void* t) override {
     ++calls;
     range = r;
@@ -609,6 +610,10 @@ class WriteBackModel : public sl::State {
     ++copies;
     order += "c";
     return copy_ok;
+  }
+  bool MirrorWriteBack(int /*r*/) override {
+    order += "m";
+    return mirror_ok;
   }
 };
 
@@ -1139,6 +1144,93 @@ void ManyTextures() {
   CHECK(s.TotalLine().find("stock: more than one texture 1;") != std::string::npos);
 }
 
+// The scene/UI split draws a frame's whole scene in the UI's layer (a frame that starts with a
+// draw in the UI's format), with the UI's texture cache: the shadow mask then loads the map there
+// under its scaled key, from the UI's scaled copy of the range, which no lease writes. When the
+// frame's own resolve of the map does not come first, that is a load of an older map: a real stale
+// load, which the tripwire must count, and which LayerChange (before the change of layer) avoids.
+void SceneInUiLayer() {
+  const uint32_t start = 0x1D295000u, length = 0x400000u;
+  int holder = 0, ui = 0, other = 0;
+  const sl::TextureFacts car = CarTexture();
+  sl::TextureFacts scaled = car;
+  scaled.scaled = true;
+  Pages none{0, 0}, cpu{start + 0x10000u, start + 0x11000u}, all{start, start + length};
+  auto leased = [&](bool whole = true) {
+    auto s = std::make_unique<WriteBackModel>(sl::Mode::kLease, std::vector<uint32_t>{start},
+                                              sl::Perturb::kNone, false, 0);
+    s->Leased(0, &holder, start, length, true, whole);
+    return s;
+  };
+  auto load = [&](sl::State& s, const void* t, const sl::TextureFacts& f, Pages& pages) {
+    s.TextureLoading(t, start, length, 0, 0, PagesGpuWritten, &pages, &f);
+    return s.tripwire();
+  };
+  {
+    // Without the step: a hit and a retire.
+    auto s = leased();
+    CHECK(load(*s, &ui, scaled, none) == 1 && !s->Leasable(0));
+  }
+  {
+    // Written back, then mirrored: neither cache's load of the map is a hit; the scene's texture
+    // is still the holder (its image is right), not pinned any more.
+    auto s = leased();
+    CHECK(s->LayerChange(0, car, PagesGpuWritten, &none));
+    CHECK(s->order == "wm" && s->texture == &holder && s->layer_write_backs() == 1);
+    CHECK(!s->ranges()[0].stale && s->ranges()[0].holder == &holder && !s->Pinned(&holder));
+    CHECK(load(*s, &ui, scaled, none) == 0 && load(*s, &holder, car, none) == 0);
+    CHECK(s->Leasable(0) && !s->LayerChange(0, car, PagesGpuWritten, &none));
+    // Another format over it, scaled or not, is still a hit (the stencil byte is not stock's).
+    sl::TextureFacts wrong = scaled;
+    wrong.format = 0x12;
+    CHECK(load(*s, &other, wrong, none) == 1 && !s->Leasable(0));
+  }
+  {
+    // The next lease makes both copies stale again: a load in the UI's layer is caught again.
+    auto s = leased();
+    CHECK(s->LayerChange(0, car, PagesGpuWritten, &none));
+    s->Leased(0, &holder, start, length, true, true);
+    CHECK(s->ranges()[0].stale && load(*s, &ui, scaled, none) == 1 && !s->Leasable(0));
+  }
+  {
+    // Not mirrored: guest memory is right, the UI's scaled copy is not.
+    auto s = leased();
+    s->mirror_ok = false;
+    CHECK(s->LayerChange(0, car, PagesGpuWritten, &none) && s->order == "wm");
+    CHECK(load(*s, &other, car, none) == 0 && load(*s, &ui, scaled, none) == 1);
+    // A CPU write into part of it: written back around the CPU's page, no mirror of the whole.
+    auto t = leased();
+    CHECK(t->LayerChange(0, car, PagesGpuWritten, &cpu) && t->order == "w");
+    CHECK(load(*t, &other, car, cpu) == 0 && load(*t, &ui, scaled, cpu) == 1);
+    // A mark of an older mirror does not outlive a later write-back without one.
+    auto u = leased();
+    CHECK(u->LayerChange(0, car, PagesGpuWritten, &none));
+    u->Leased(0, &holder, start, length, true, true);
+    CHECK(load(*u, &holder, car, cpu) == 0 && u->holder_write_backs() == 1);
+    CHECK(load(*u, &ui, scaled, cpu) == 1);
+  }
+  {
+    // Nothing done, the range as it was: the write-back fails, the CPU wrote all of the range,
+    // the atlas, a retired range.
+    auto s = leased();
+    s->ok = false;
+    CHECK(!s->LayerChange(0, car, PagesGpuWritten, &none) && s->order == "w");
+    CHECK(s->Pinned(&holder) && s->layer_write_backs() == 0 && load(*s, &ui, scaled, none) == 1);
+    CHECK(!s->LayerChange(0, car, PagesGpuWritten, &none) && s->order == "w");  // retired
+    auto t = leased();
+    CHECK(!t->LayerChange(0, car, PagesGpuWritten, &all) && t->order.empty());
+    auto u = leased(false);
+    CHECK(!u->LayerChange(0, car, PagesGpuWritten, &none) && u->order.empty());
+    CHECK(load(*u, &ui, scaled, none) == 1);
+  }
+  {
+    auto s = leased();
+    CHECK(s->LayerChange(0, car, PagesGpuWritten, &none));
+    CHECK(s->TotalLine().find("written back before a scene drawn in the UI's layer 1") !=
+          std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1158,6 +1250,7 @@ int main() {
   WriteBackOfOneQuadrant();
   TeardownAfterCpuWrite();
   TeardownOrder();
+  SceneInUiLayer();
   HostPageSteps();
   ManyTextures();
   std::printf("shadow lease: all checks passed\n");

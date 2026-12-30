@@ -7275,6 +7275,14 @@ void VulkanCommandProcessor::Fh1ApplyGraphicsRequest() {
 
 void VulkanCommandProcessor::Fh1SelectNativeHud(bool native_hud) {
   if (!fh1_other_render_targets_ || native_hud == fh1_native_hud_active_) return;
+  // FH1 (1580): inside a frame that has not composited its scene, the scene itself goes to the UI's
+  // layer, where a leased shadow map is not: written back and mirrored first, while the scene's
+  // caches are the current ones (fh1_shadow_lease.h). Not at a live graphics change (no open
+  // submission; that has its own step).
+  if (fh1_shadow_lease_ && native_hud && submission_open_ && !fh1_scene_composited_ &&
+      fh1_other_textures_) [[unlikely]] {
+    fh1_shadow_lease_->SceneToUiLayer();
+  }
   EndRenderPass();
   if (fh1_other_textures_) std::swap(texture_cache_, fh1_other_textures_);
   std::swap(render_target_cache_, fh1_other_render_targets_);
@@ -9224,13 +9232,15 @@ void VulkanCommandProcessor::Fh1NoteResolve(uint32_t address, uint32_t length) {
 // for each guest quad. Mirror these blocks on the GPU when the scene/UI caches
 // have different integer scales. This keeps minimap and other render-to-texture
 // HUD inputs coherent without a CPU readback or borrowing foreign image views.
-bool VulkanCommandProcessor::Fh1SynchronizeResolve(uint32_t address, uint32_t length) {
+bool VulkanCommandProcessor::Fh1SynchronizeResolve(uint32_t address, uint32_t length,
+                                                   const reg::RB_COPY_DEST_INFO* written_back) {
   if (!fh1_split_enabled_ || !fh1_other_textures_ ||
       !fh1_other_textures_->IsDrawResolutionScaled() || !length) return true;
   // FH1 (1580): a leased resolve wrote nothing to guest memory, so there is nothing to mirror; the
   // UI cache's copy of the range stays as it was (stale like the range, counted by the tripwire
   // when the UI loads from it) until a write-back or a stock write mirrors it again.
-  if (fh1_shadow_lease_ && render_target_cache_->Fh1ShadowLeaseTaken(address)) [[unlikely]] {
+  if (!written_back && fh1_shadow_lease_ && render_target_cache_->Fh1ShadowLeaseTaken(address))
+      [[unlikely]] {
     return true;
   }
   if (texture_cache_->IsDrawResolutionScaled() &&
@@ -9241,7 +9251,8 @@ bool VulkanCommandProcessor::Fh1SynchronizeResolve(uint32_t address, uint32_t le
   auto& destination = *fh1_other_textures_;
   const auto* vulkan_device = GetVulkanDevice();
   const auto& f = vulkan_device->functions(); const auto device = vulkan_device->device();
-  const auto dest_info = register_file_->Get<reg::RB_COPY_DEST_INFO>();
+  const auto dest_info =
+      written_back ? *written_back : register_file_->Get<reg::RB_COPY_DEST_INFO>();
   const auto bpp = FormatInfo::Get(uint32_t(dest_info.copy_dest_format))->bits_per_pixel;
   if (bpp != 8 && bpp != 16 && bpp != 32 && bpp != 64 && bpp != 128) return false;
   const uint32_t pixel_bytes = bpp / 8;
