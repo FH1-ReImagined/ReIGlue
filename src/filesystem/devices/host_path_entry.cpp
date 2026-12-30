@@ -12,6 +12,9 @@
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
 
+#include <mutex>
+#include <set>
+
 #include <rex/filesystem.h>
 #include <rex/filesystem/device.h>
 #include <rex/filesystem/devices/host_path_device.h>
@@ -21,6 +24,20 @@
 #include <rex/string.h>
 
 namespace rex::filesystem {
+
+void HostPathEntry::LogOpenFailure(const std::filesystem::path& host_path, std::error_code ec) {
+  static std::mutex mutex;
+  static std::set<std::filesystem::path> logged;
+  {
+    std::lock_guard lock(mutex);
+    if (logged.size() >= kMaxOpenFailuresLogged || !logged.insert(host_path).second) {
+      return;
+    }
+  }
+  // The number only: Windows gives the text in the PC's language and code page.
+  REXFS_WARN("Cannot open host file '{}' ({} characters): system error {}",
+             rex::path_to_utf8(host_path), host_path.native().size(), ec.value());
+}
 
 HostPathEntry::HostPathEntry(Device* device, Entry* parent, const std::string_view path,
                              const std::filesystem::path& host_path)
@@ -59,6 +76,7 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
   auto file_handle = rex::filesystem::FileHandle::OpenExisting(
       host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
   if (!file_handle) {
+    LogOpenFailure(host_path_, LastHostError());
     // TODO(benvanik): pick correct response.
     return X_STATUS_NO_SUCH_FILE;
   }
@@ -68,7 +86,11 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
 
 std::unique_ptr<memory::MappedMemory> HostPathEntry::OpenMapped(memory::MappedMemory::Mode mode,
                                                                 size_t offset, size_t length) {
-  return memory::MappedMemory::Open(host_path_, mode, offset, length);
+  auto mapped = memory::MappedMemory::Open(host_path_, mode, offset, length);
+  if (!mapped) {
+    LogOpenFailure(host_path_, LastHostError());
+  }
+  return mapped;
 }
 
 bool HostPathEntry::Truncate() {
@@ -98,10 +120,10 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
                                                           uint32_t attributes) {
   auto full_path = host_path_ / rex::to_path(name);
   if (attributes & kFileAttributeDirectory) {
-    // A name the host refuses (Windows: ':' in it, or a path past MAX_PATH) must fail the
-    // guest's call, not throw through NtCreateFile into guest code.
+    // A name the host refuses (Windows: ':' in it) must fail the guest's call, not throw through
+    // NtCreateFile into guest code.
     std::error_code ec;
-    if (!std::filesystem::create_directories(full_path, ec)) {
+    if (!CreateDirectories(full_path, ec)) {
       if (ec) {
         REXFS_WARN("CreateEntryInternal: cannot create directory '{}': {} ({})",
                    rex::path_to_utf8(full_path), ec.message(), ec.value());
@@ -127,17 +149,19 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
   std::error_code ec;  // avoid exception on remove/remove_all failure
   if (entry->attributes() & kFileAttributeDirectory) {
     // Delete entire directory and contents.
-    auto removed = std::filesystem::remove_all(full_path, ec);
+    auto removed = std::filesystem::remove_all(HostTreePath(full_path), ec);
     if (removed < 1 || removed == static_cast<std::uintmax_t>(-1)) {
       return false;
     }
   } else {
     // Delete file.
-    if (std::filesystem::is_directory(full_path, ec) || !std::filesystem::remove(full_path, ec)) {
+    const auto api_path = HostApiPath(full_path);
+    if (std::filesystem::is_directory(api_path, ec) || !std::filesystem::remove(api_path, ec)) {
       return false;
     }
   }
-  return std::filesystem::status(full_path, ec).type() == std::filesystem::file_type::not_found;
+  return std::filesystem::status(HostApiPath(full_path), ec).type() ==
+         std::filesystem::file_type::not_found;
 }
 
 X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>& path_parts) {
@@ -147,7 +171,7 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
   }
 
   std::error_code ec;
-  std::filesystem::rename(host_path_, new_host_path, ec);
+  std::filesystem::rename(HostApiPath(host_path_), HostApiPath(new_host_path), ec);
   if (ec) {
     REXFS_ERROR("RenameEntryInternal: failed to rename '{}' to '{}': {}",
                 rex::path_to_utf8(host_path_), rex::path_to_utf8(new_host_path), ec.message());

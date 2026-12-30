@@ -1,0 +1,69 @@
+name: Long path tests
+
+# Host paths past Windows' MAX_PATH (1810, FH1 #1283): the host file layer and the virtual file
+# system built on their own, so that they run on Windows without a build of the whole SDK. The test
+# program has no longPathAware manifest, so the limit holds in it whatever the runner's
+# LongPathsEnabled setting is; the test checks that too.
+on:
+  pull_request:
+    paths:
+      - 'include/rex/filesystem.h'
+      - 'include/rex/filesystem/**'
+      - 'src/core/cvar.cpp'
+      - 'src/core/filesystem*'
+      - 'src/core/logging.cpp'
+      - 'src/core/mapped_memory_*'
+      - 'src/core/memory*'
+      - 'src/core/mutex.cpp'
+      - 'src/core/platform/env_*'
+      - 'src/core/string_buffer.cpp'
+      - 'src/core/utf8.cpp'
+      - 'src/filesystem/**'
+      - 'tests/long-paths/**'
+      - '.github/workflows/long-paths-tests.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'include/rex/filesystem.h'
+      - 'include/rex/filesystem/**'
+      - 'src/core/cvar.cpp'
+      - 'src/core/filesystem*'
+      - 'src/core/logging.cpp'
+      - 'src/core/mapped_memory_*'
+      - 'src/core/memory*'
+      - 'src/core/mutex.cpp'
+      - 'src/core/platform/env_*'
+      - 'src/core/string_buffer.cpp'
+      - 'src/core/utf8.cpp'
+      - 'src/filesystem/**'
+      - 'tests/long-paths/**'
+      - '.github/workflows/long-paths-tests.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  files:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - name: Submodules the test needs
+        run: >
+          git submodule update --init --depth 1 thirdparty/fmt thirdparty/spdlog
+          thirdparty/utfcpp thirdparty/tomlplusplus thirdparty/cli11 thirdparty/simde
+      - name: Install ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: >
+          cmake -G Ninja -S tests/long-paths -B build/long-paths -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+      - run: cmake --build build/long-paths --parallel 4
+      - run: ctest --test-dir build/long-paths --output-on-failure

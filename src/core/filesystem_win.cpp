@@ -62,9 +62,13 @@ std::filesystem::path GetUserFolder() {
   return result;
 }
 
+std::error_code LastHostError() {
+  return std::error_code(static_cast<int>(GetLastError()), std::system_category());
+}
+
 bool CreateEmptyFile(const std::filesystem::path& path) {
-  auto handle =
-      CreateFileW(path.c_str(), 0, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  auto handle = CreateFileW(HostApiPath(path).c_str(), 0, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
     return false;
   }
@@ -77,7 +81,8 @@ FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode) {
   // Dumb, but OK.
   const auto wmode = rex::string::to_utf16(mode);
   FILE* file = nullptr;
-  if (_wfopen_s(&file, path.c_str(), reinterpret_cast<const wchar_t*>(wmode.c_str())) != 0) {
+  if (_wfopen_s(&file, HostApiPath(path).c_str(),
+                reinterpret_cast<const wchar_t*>(wmode.c_str())) != 0) {
     return nullptr;
   }
   return file;
@@ -203,8 +208,9 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path
   }
   // We assume we've already created the file in the caller.
   DWORD creation_disposition = OPEN_EXISTING;
-  HANDLE handle = CreateFileW(path.c_str(), open_access, share_mode, nullptr, creation_disposition,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  HANDLE handle =
+      CreateFileW(HostApiPath(path).c_str(), open_access, share_mode, nullptr, creation_disposition,
+                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
     // TODO(benvanik): pick correct response.
     return nullptr;
@@ -217,7 +223,7 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path
 bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
   *out_info = FileInfo{};
   WIN32_FILE_ATTRIBUTE_DATA data = {};
-  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+  if (!GetFileAttributesExW(HostApiPath(path).c_str(), GetFileExInfoStandard, &data)) {
     return false;
   }
   if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -239,7 +245,7 @@ std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
   std::vector<FileInfo> result;
 
   WIN32_FIND_DATAW ffd;
-  HANDLE handle = FindFirstFileW((path / "*").c_str(), &ffd);
+  HANDLE handle = FindFirstFileW(HostApiPath(path / "*").c_str(), &ffd);
   if (handle == INVALID_HANDLE_VALUE) {
     return result;
   }

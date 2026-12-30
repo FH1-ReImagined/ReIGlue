@@ -40,11 +40,11 @@ StfsContainerDevice::~StfsContainerDevice() {
 
 std::unique_ptr<StfsHeader> StfsContainerDevice::ReadPackageHeader(
     const std::filesystem::path& file_path) {
-  if (!std::filesystem::exists(file_path)) {
+  if (!std::filesystem::exists(HostApiPath(file_path))) {
     return nullptr;
   }
 
-  if (std::filesystem::file_size(file_path) < sizeof(StfsHeader)) {
+  if (std::filesystem::file_size(HostApiPath(file_path)) < sizeof(StfsHeader)) {
     return nullptr;
   }
 
@@ -69,12 +69,12 @@ std::unique_ptr<StfsHeader> StfsContainerDevice::ReadPackageHeader(
 
 bool StfsContainerDevice::Initialize() {
   // Resolve a valid STFS file if a directory is given.
-  if (std::filesystem::is_directory(host_path_) && !ResolveFromFolder(host_path_)) {
+  if (std::filesystem::is_directory(HostApiPath(host_path_)) && !ResolveFromFolder(host_path_)) {
     REXFS_ERROR("Could not resolve an STFS container given path {}", rex::path_to_utf8(host_path_));
     return false;
   }
 
-  if (!std::filesystem::exists(host_path_)) {
+  if (!std::filesystem::exists(HostApiPath(host_path_))) {
     REXFS_ERROR("Path to STFS container does not exist: {}", rex::path_to_utf8(host_path_));
     return false;
   }
@@ -130,7 +130,7 @@ StfsContainerDevice::Error StfsContainerDevice::OpenFiles() {
   // the files in the .data folder and can discard the header.
   auto data_fragment_path = host_path_;
   data_fragment_path += ".data";
-  if (!std::filesystem::exists(data_fragment_path)) {
+  if (!std::filesystem::exists(HostApiPath(data_fragment_path))) {
     REXFS_ERROR("STFS container is multi-file, but path {} does not exist.",
                 rex::path_to_utf8(data_fragment_path));
     return Error::kErrorFileMismatch;
