@@ -18,6 +18,7 @@
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/graphics/shared_memory.h>
+#include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
 
@@ -348,6 +349,18 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
 void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   uint32_t bucket = range->page_first << page_size_log2_ >> watch_bucket_size_log2_;
   WatchNode* node = range->node_first;
+  if (node == nullptr) [[unlikely]] {
+    // ReIGlue 1820: already free. Going on would put it on the free list twice, and a later watch
+    // would take its callback for the next free range.
+    if (!stale_unwatch_count_++) {
+      REXGPU_ERROR(
+          "Shared memory: a watch of {:08X} to {:08X} was cancelled a second time (a stale "
+          "handle); skipped. This is a bug, logged once",
+          range->page_first << page_size_log2_, ((range->page_last + 1) << page_size_log2_) - 1);
+    }
+    assert_always("A watch range that is already free was unlinked");
+    return;
+  }
   int64_t nodes = 0;
   while (node != nullptr) {
     ++nodes;
@@ -368,6 +381,7 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   fh1_frame_cost::Sizes& sizes = fh1_frame_cost::GetSizes();
   fh1_frame_cost::Count(sizes.watch_ranges, -1);
   fh1_frame_cost::Count(sizes.watch_nodes, -nodes);
+  range->node_first = nullptr;
   range->next_free = watch_range_first_free_;
   watch_range_first_free_ = range;
 }
