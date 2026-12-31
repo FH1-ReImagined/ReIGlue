@@ -5,6 +5,8 @@
 add_subdirectory(unit)
 add_subdirectory(mnk-fast-taps)
 add_subdirectory(dynlib-loaded-only)
+# Host paths past Windows' MAX_PATH (1810, FH1 #1283); also builds on its own (long-paths-tests.yaml).
+add_subdirectory(long-paths)
 
 # Header-only FH1 raster policy: no game data, GPU, or runtime library needed.
 add_executable(fh1_screen_raster_test fh1_screen_raster_test.cpp)

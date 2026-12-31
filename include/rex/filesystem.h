@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include <rex/platform.h>
@@ -29,6 +30,31 @@ std::filesystem::path to_path(const std::string_view source);
 std::filesystem::path to_path(const std::u16string_view source);
 
 namespace filesystem {
+
+// Windows' extended-length form of an absolute path (1810, FH1 #1283): C:\dir\file becomes
+// \\?\C:\dir\file and \\server\share\file becomes \\?\UNC\server\share\file, which file calls
+// accept past MAX_PATH (260) whatever the PC's LongPathsEnabled setting says. Windows does not
+// normalize such a path, so forward slashes, repeated separators, "." and ".." are resolved here,
+// and the dots and spaces it would drop from the end of a name are dropped. Every other path comes
+// back as it is: one that has a \\?\, \\.\ or \??\ prefix, a relative or drive-relative one, a
+// device name. Text only, so it does the same on every host.
+std::u16string ExtendedLengthPath(std::u16string_view path);
+
+// `path` as a host file call should get it. On Windows a path near MAX_PATH takes its
+// extended-length form and a shorter one stays exactly as it is; elsewhere `path`. Only for the
+// call itself: keep, compare and log the plain path.
+std::filesystem::path HostApiPath(const std::filesystem::path& path);
+
+// The same for a call that walks down a folder (remove_all): on Windows always the extended-length
+// form, because the names below a short folder can pass MAX_PATH.
+std::filesystem::path HostTreePath(const std::filesystem::path& path);
+
+// std::filesystem::create_directories for a path of any length: true if it created the last
+// folder, false with `ec` clear if that was there.
+bool CreateDirectories(const std::filesystem::path& path, std::error_code& ec);
+
+// Why the host file call just made on this thread failed (GetLastError or errno).
+std::error_code LastHostError();
 
 // Get executable path.
 std::filesystem::path GetExecutablePath();

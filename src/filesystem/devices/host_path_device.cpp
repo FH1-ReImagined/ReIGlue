@@ -33,10 +33,14 @@ HostPathDevice::HostPathDevice(const std::string_view mount_path,
 HostPathDevice::~HostPathDevice() = default;
 
 bool HostPathDevice::Initialize() {
-  if (!std::filesystem::exists(host_path_)) {
+  if (!std::filesystem::exists(HostApiPath(host_path_))) {
     if (!read_only_) {
       // Create the path.
-      std::filesystem::create_directories(host_path_);
+      std::error_code ec;
+      CreateDirectories(host_path_, ec);
+      if (ec) {
+        throw std::filesystem::filesystem_error("HostPathDevice::Initialize", host_path_, ec);
+      }
     } else {
       REXFS_ERROR("Host path does not exist");
       return false;

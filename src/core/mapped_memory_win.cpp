@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory/mapped_memory.h>
@@ -137,8 +138,8 @@ std::unique_ptr<MappedMemory> MappedMemory::Open(const std::filesystem::path& pa
   auto mm = std::make_unique<Win32MappedMemory>();
   mm->view_access_ = view_access;
 
-  mm->file_handle = CreateFileW(path.c_str(), file_access, file_share, nullptr, create_mode,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
+  mm->file_handle = CreateFileW(rex::filesystem::HostApiPath(path).c_str(), file_access, file_share,
+                                nullptr, create_mode, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (mm->file_handle == Win32MappedMemory::kFileHandleInvalid) {
     return nullptr;
   }
@@ -252,8 +253,8 @@ class Win32ChunkedMappedMemoryWriter : public ChunkedMappedMemoryWriter {
       DWORD mapping_protect = PAGE_READWRITE;
       DWORD view_access = FILE_MAP_READ | FILE_MAP_WRITE;
 
-      file_handle_ = CreateFileW(path.c_str(), file_access, file_share, nullptr, create_mode,
-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+      file_handle_ = CreateFileW(rex::filesystem::HostApiPath(path).c_str(), file_access,
+                                 file_share, nullptr, create_mode, FILE_ATTRIBUTE_NORMAL, nullptr);
       if (file_handle_ == Win32MappedMemory::kFileHandleInvalid) {
         return false;
       }
