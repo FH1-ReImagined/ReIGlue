@@ -628,7 +628,9 @@ class TextureCache {
   // ReIGlue 1840: LoadTextureData for a 3D-as-2D wrapper (src/graphics/fh1_wrapper_load.h). False
   // only if the load failed and no recorded command names the wrapper's image: the caller destroys
   // it. True if it is loaded, and also if the load failed after its copy was recorded: the wrapper
-  // stays in use and WrapperReloadDue asks for another load.
+  // stays in use and WrapperReloadDue asks for another load. True too when nothing was loaded: in
+  // VR true stereo's right eye pass PrepareTextureLoad may skip the load, LoadTextureData returns
+  // true with nothing recorded, and the wrapper is used unloaded, as before 1840 (FH1 #1303).
   bool LoadWrapperData(Texture& wrapper);
   // Whether a wrapper must be loaded again, in the texture request phase. Not in VR true stereo's
   // right eye pass (patch 0396), which loads nothing again.

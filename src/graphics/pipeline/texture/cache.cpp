@@ -1204,9 +1204,9 @@ bool TextureCache::LoadWrapperData(Texture& wrapper) {
     static rex::log::RateLimiter kept_log(3, std::chrono::seconds(5));
     if (const auto line = kept_log.Admit(); line.log) {
       REXGPU_INFO(
-          "Texture cache: the load of a 3D texture's 2D wrapper failed after its copy was "
-          "recorded (the CPU wrote its memory meanwhile); kept, and loaded again on its next "
-          "use{}",
+          "Texture cache: a load of a 3D texture's 2D wrapper failed (usually the CPU wrote its "
+          "memory meanwhile); recorded commands name its image, so it is kept and loaded again on "
+          "its next use{}",
           line.Suffix());
     }
   }
