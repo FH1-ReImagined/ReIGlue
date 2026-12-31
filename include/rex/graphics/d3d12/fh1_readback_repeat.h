@@ -24,11 +24,10 @@
 // buffer per key, buffer sizes, Map and creation failures, the scaled path's early returns and
 // failed waits.
 //
-// FH1 #1229, open: on an Intel UHD at about 6 fps in photo mode, the first saved photo of a session
-// (its file and its thumbnail, two first-seen resolves copied after a wait in both paths) was a
-// frame with the "TAKING PHOTO" box in 3 of 7 sessions with the switch on and 0 of 6 off. As both
-// pictures are fresh copies, the game composed them from an older source on the GPU; what the
-// skip changes there is not known yet. Two test aids for the next measurement:
+// FH1 #1300 is not caused by this: at 5 to 6 fps in photo mode on an Intel UHD a saved photo can
+// show the "TAKING PHOTO" box, with the switch off (3 of 18 photos) and on (2 of 18). The game drew
+// the box before it made the photo in the bad frames that were recorded; the copy into guest memory
+// was right. Two test aids from that search stay, off by default:
 // FORZA_TEST_D3D12_READBACK_LOG (KeyLogFilter, a line per resolve readback) and
 // FORZA_TEST_D3D12_READBACK_SKIP_BARRIER=1 (a skipped resolve still records the shared memory's
 // barrier to COPY_SOURCE, without a copy).
