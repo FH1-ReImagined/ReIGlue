@@ -245,6 +245,9 @@ class D3D12TextureCache final : public TextureCache {
     };
 
     ID3D12Resource* GetOrCreate3DAs2DResource(D3D12_RESOURCE_STATES end_state);
+    // ReIGlue 1840: loads the wrapper again if its last load failed after its copy was recorded
+    // (GetOrCreate3DAs2DResource then transitions it). In the texture request phase only.
+    void Reload3DAs2DIfDue();
 
     explicit D3D12Texture(D3D12TextureCache& texture_cache, const TextureKey& key,
                           ID3D12Resource* resource, D3D12_RESOURCE_STATES resource_state,

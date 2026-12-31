@@ -31,6 +31,7 @@
 #include <rex/graphics/vulkan/fh1_gpu_profile.h>
 #include <rex/graphics/vulkan/texture_cache.h>
 #include <rex/logging.h>
+#include <rex/logging/rate_limit.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/mem_alloc.h>
 #include <rex/ui/vulkan/ui_samplers.h>
@@ -658,10 +659,12 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
       }
       VulkanTexture* texture = static_cast<VulkanTexture*>(binding->texture);
       if (texture) {
+        texture->Reload3DAs2DIfDue();
         texture->GetOrCreate3DAs2DImageView(false, binding->host_swizzle);
       }
       VulkanTexture* texture_signed = static_cast<VulkanTexture*>(binding->texture_signed);
       if (texture_signed) {
+        texture_signed->Reload3DAs2DIfDue();
         texture_signed->GetOrCreate3DAs2DImageView(true, binding->host_swizzle);
       }
     }
@@ -2413,21 +2416,18 @@ VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(bool i
         new VulkanTexture(vulkan_texture_cache, key_2d, image_2d, allocation_2d, false));
     texture_3d_as_2d_->SetForceLoad3DTiling(true);
 
-    if (!vulkan_texture_cache.LoadTextureData(*texture_3d_as_2d_)) {
-      REXGPU_ERROR("VulkanTextureCache: Failed to load 3D-as-2D wrapper data");
+    // ReIGlue 1840: false only if no recorded command names the image. A load that failed after
+    // its copy was recorded keeps the wrapper: that copy is replayed later, when the submission
+    // is made (vulkan_threaded_submission: on another thread).
+    if (!vulkan_texture_cache.LoadWrapperData(*texture_3d_as_2d_)) {
+      static rex::log::RateLimiter failure_log(3, std::chrono::seconds(5));
+      if (const auto line = failure_log.Admit(); line.log) {
+        REXGPU_ERROR("VulkanTextureCache: Failed to load 3D-as-2D wrapper data{}", line.Suffix());
+      }
       texture_3d_as_2d_.reset();
       return VK_NULL_HANDLE;
     }
-
-    if (!vulkan_texture_cache.command_processor_.PushImageMemoryBarrier(
-            texture_3d_as_2d_->image(), ui::vulkan::util::InitializeSubresourceRange(),
-            VK_PIPELINE_STAGE_TRANSFER_BIT, vulkan_texture_cache.guest_shader_pipeline_stages_,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
-      texture_3d_as_2d_.reset();
-      return VK_NULL_HANDLE;
-    }
-    texture_3d_as_2d_->SetUsage(Usage::kGuestShaderSampled);
+    Transition3DAs2DToSampled();
   }
 
   const HostFormatPair& host_format_pair = vulkan_texture_cache.GetHostFormatPair(key());
@@ -2465,6 +2465,33 @@ VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(bool i
   }
 
   return cached_view;
+}
+
+void VulkanTextureCache::VulkanTexture::Reload3DAs2DIfDue() {
+  VulkanTextureCache& vulkan_texture_cache = static_cast<VulkanTextureCache&>(texture_cache());
+  if (!texture_3d_as_2d_ || !vulkan_texture_cache.WrapperReloadDue(*texture_3d_as_2d_)) {
+    return;
+  }
+  // Commands name the image already, so whatever comes of it, the wrapper stays.
+  vulkan_texture_cache.LoadWrapperData(*texture_3d_as_2d_);
+  Transition3DAs2DToSampled();
+}
+
+void VulkanTextureCache::VulkanTexture::Transition3DAs2DToSampled() {
+  VulkanTextureCache& vulkan_texture_cache = static_cast<VulkanTextureCache&>(texture_cache());
+  const Usage old_usage = texture_3d_as_2d_->SetUsage(Usage::kGuestShaderSampled);
+  if (old_usage == Usage::kGuestShaderSampled) {
+    return;
+  }
+  VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+  VkAccessFlags src_access_mask, dst_access_mask;
+  VkImageLayout old_layout, new_layout;
+  vulkan_texture_cache.GetTextureUsageMasks(old_usage, src_stage_mask, src_access_mask, old_layout);
+  vulkan_texture_cache.GetTextureUsageMasks(Usage::kGuestShaderSampled, dst_stage_mask,
+                                            dst_access_mask, new_layout);
+  vulkan_texture_cache.command_processor_.PushImageMemoryBarrier(
+      texture_3d_as_2d_->image(), ui::vulkan::util::InitializeSubresourceRange(), src_stage_mask,
+      dst_stage_mask, src_access_mask, dst_access_mask, old_layout, new_layout);
 }
 
 VulkanTextureCache::VulkanTextureCache(const RegisterFile& register_file,

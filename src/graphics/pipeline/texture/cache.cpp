@@ -11,10 +11,12 @@
 
 #include "../../fh1_frame_cost.h"
 #include "../../fh1_shadow_ceiling.h"
+#include "../../fh1_wrapper_load.h"
 #include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 
 #include <rex/assert.h>
@@ -29,6 +31,7 @@
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
+#include <rex/logging/rate_limit.h>
 #include <rex/math.h>
 
 REXCVAR_DEFINE_INT32(texture_cache_memory_limit_render_to_texture, 24, "GPU",
@@ -226,6 +229,26 @@ TextureCache::TextureCache(const RegisterFile& register_file, SharedMemory& shar
   assert_true(draw_resolution_scale_x <= kMaxDrawResolutionScaleAlongAxis);
   assert_true(draw_resolution_scale_y >= 1);
   assert_true(draw_resolution_scale_y <= kMaxDrawResolutionScaleAlongAxis);
+
+  // ReIGlue 1840 (test only): FORZA_TEST_WRAPPER_LOAD_FAIL, read once.
+  [[maybe_unused]] static const bool wrapper_load_aid_read = [] {
+    const char* const value = std::getenv("FORZA_TEST_WRAPPER_LOAD_FAIL");
+    switch (fh1_wrapper_load::Parse(value, &fh1_wrapper_load::storage)) {
+      case fh1_wrapper_load::Parsed::kSet:
+        fh1_wrapper_load::active = &fh1_wrapper_load::storage;
+        REXGPU_WARN("{}", fh1_wrapper_load::storage.StartLine());
+        break;
+      case fh1_wrapper_load::Parsed::kJunk:
+        REXGPU_WARN(
+            "FORZA_TEST_WRAPPER_LOAD_FAIL={}: only <n> or <n>:destroy (n from 1 to {}) turn it "
+            "on; it stays off",
+            value, uint32_t(fh1_wrapper_load::kMaxEvery));
+        break;
+      default:
+        break;
+    }
+    return true;
+  }();
 
   if (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) {
     constexpr uint32_t kScaledResolvePageDwordCount = SharedMemory::kBufferSize / 4096 / 32;
@@ -497,6 +520,19 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
   if (!LoadTextureDataFromResidentMemoryImpl(texture, pending_load.load_base,
                                              pending_load.load_mips)) {
     return false;
+  }
+  // ReIGlue 1840: from here on recorded commands name the texture's host image.
+  texture.SetLoadRecorded();
+  // ReIGlue 1840 (test only, FORZA_TEST_WRAPPER_LOAD_FAIL): this wrapper load fails here, as if the
+  // CPU had written its memory. Null unless the switch is on.
+  if (fh1_wrapper_load::TestAid* const aid = fh1_wrapper_load::active) [[unlikely]] {
+    if (texture.force_load_3d_tiling() && aid->Fails()) {
+      if (aid->CountLineDue()) {
+        REXGPU_WARN("{}", aid->CountLine());
+      }
+      texture_became_outdated_.store(true, std::memory_order_release);
+      return false;
+    }
   }
 
   // Mark the ranges as uploaded and watch them. This is needed for scaled
@@ -1154,6 +1190,27 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   }
 
   return CommitPreparedTextureLoad(pending_load);
+}
+
+bool TextureCache::LoadWrapperData(Texture& wrapper) {
+  const bool loaded = LoadTextureData(wrapper);
+  const fh1_wrapper_load::After after = fh1_wrapper_load::Decide(loaded, wrapper.load_recorded());
+  wrapper.SetWrapperReloadPending(after == fh1_wrapper_load::After::kKeepAndRetry);
+  if (after == fh1_wrapper_load::After::kKeepAndRetry) {
+    // Test only (FORZA_TEST_WRAPPER_LOAD_FAIL=<n>:destroy): the fault this rule prevents.
+    if (fh1_wrapper_load::active && fh1_wrapper_load::active->destroy) [[unlikely]] {
+      return false;
+    }
+    static rex::log::RateLimiter kept_log(3, std::chrono::seconds(5));
+    if (const auto line = kept_log.Admit(); line.log) {
+      REXGPU_INFO(
+          "Texture cache: the load of a 3D texture's 2D wrapper failed after its copy was "
+          "recorded (the CPU wrote its memory meanwhile); kept, and loaded again on its next "
+          "use{}",
+          line.Suffix());
+    }
+  }
+  return after != fh1_wrapper_load::After::kDestroy;
 }
 
 void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
