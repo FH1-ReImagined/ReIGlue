@@ -52,6 +52,7 @@
 
 namespace rex::graphics::vulkan {
 class Fh1Dlss;
+class Fh1ShadowLease;
 
 class VulkanCommandProcessor : public CommandProcessor {
  public:
@@ -164,6 +165,18 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool CompileGlslToSpirv(VkShaderStageFlagBits stage, std::string_view source,
                           std::vector<uint32_t>& spirv_out, std::string& error_out) const;
 
+  // FH1 (1580): the shadow lease wrote [address, + length) back into guest memory: mirrored to the
+  // UI cache's scaled copy, as a stock resolve in this format and endian is.
+  bool Fh1MirrorWrittenBack(uint32_t address, uint32_t length, const reg::RB_COPY_DEST_INFO& info) {
+    return Fh1SynchronizeResolve(address, length, &info);
+  }
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT, _EVICT_IDLE and _EVICT_ON): an eviction
+  // pass of the texture caches (both with the scene/UI split) once the submissions so far are done.
+  void Fh1EvictionPassForTest() {
+    const uint64_t after = GetCurrentSubmission() - (submission_open_ ? 0 : 1);
+    if (texture_cache_) texture_cache_->Fh1EvictionPassForTest(after);
+    if (fh1_other_textures_) fh1_other_textures_->Fh1EvictionPassForTest(after);
+  }
   // Returns the deferred drawing command list for the currently open
   // submission.
   DeferredCommandBuffer& deferred_command_buffer() {
@@ -837,7 +850,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool Fh1RasterReadback(VkDescriptorSet descriptor_set, uint32_t tile_count,
                          uint32_t source_offset_bytes, uint32_t written_address,
                          uint32_t written_length);
-  bool Fh1SynchronizeResolve(uint32_t address, uint32_t length);
+  // `written_back` (FH1 1580): the shadow lease wrote the range back into guest memory in this
+  // format and endian, not the resolve in the registers.
+  bool Fh1SynchronizeResolve(uint32_t address, uint32_t length,
+                             const reg::RB_COPY_DEST_INFO* written_back = nullptr);
   void Fh1NoteResolve(uint32_t address, uint32_t length);
   // FH1 (1510, #1221): Direct3D's clear view drawn on its 1x owner (rex/graphics/fh1_clear_view.h).
   // The verdict for the draw being recorded, from its registers, the host state and (with
@@ -1302,6 +1318,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   // 0681 (test only): null unless FORZA_TEST_PHOTO_LIVE or FORZA_TEST_DUMP_RESOLVE is set. Last,
   // so that no other member's offset moves.
   Fh1TestAids* fh1_test_aids_ = nullptr;
+  // FH1 (1580): null unless vulkan_shadow_lease is on (src/graphics/vulkan/fh1_shadow_lease.h).
+  // After the test aids, for the same reason.
+  Fh1ShadowLease* fh1_shadow_lease_ = nullptr;
 };
 
 }  // namespace rex::graphics::vulkan
