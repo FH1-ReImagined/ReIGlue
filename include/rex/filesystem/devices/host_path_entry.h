@@ -12,6 +12,7 @@
 #pragma once
 
 #include <string>
+#include <system_error>
 
 #include <rex/filesystem.h>
 #include <rex/filesystem/entry.h>
@@ -32,6 +33,10 @@ class HostPathEntry : public Entry {
 
   const std::filesystem::path& host_path() const { return host_path_; }
 
+  // Logs why the host file of an entry in the tree could not be opened, once per file: the guest
+  // only gets "no such file" for it (1810, FH1 #1283).
+  static void LogOpenFailure(const std::filesystem::path& host_path, std::error_code ec);
+
   X_STATUS Open(uint32_t desired_access, File** out_file) override;
   bool Truncate() override;
 
@@ -46,6 +51,8 @@ class HostPathEntry : public Entry {
 
  private:
   friend class HostPathDevice;
+
+  static constexpr size_t kMaxOpenFailuresLogged = 256;
 
   std::unique_ptr<Entry> CreateEntryInternal(const std::string_view name,
                                              uint32_t attributes) override;

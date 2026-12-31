@@ -5,6 +5,8 @@
 add_subdirectory(unit)
 add_subdirectory(mnk-fast-taps)
 add_subdirectory(dynlib-loaded-only)
+# Host paths past Windows' MAX_PATH (1810, FH1 #1283); also builds on its own (long-paths-tests.yaml).
+add_subdirectory(long-paths)
 
 # Header-only FH1 raster policy: no game data, GPU, or runtime library needed.
 add_executable(fh1_screen_raster_test fh1_screen_raster_test.cpp)
@@ -59,9 +61,14 @@ add_executable(fh1_test_a2m_test fh1_test_a2m_test.cpp)
 target_include_directories(fh1_test_a2m_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.test_a2m COMMAND fh1_test_a2m_test)
 
-# FH1 (1600, #1235): FORZA_TEST_DXBC_SWITCH's values, hashes, forms and lines, header only.
+# FH1 (1600, #1235): FORZA_TEST_DXBC_SWITCH's values, hashes and lines, header only.
 add_executable(fh1_test_dxbc_switch_test fh1_test_dxbc_switch_test.cpp)
 add_test(NAME fh1.test_dxbc_switch COMMAND fh1_test_dxbc_switch_test)
+
+# FH1 (1830, #1235, #1256): the DXBC control-flow form by card, setting and test aid, and its start
+# line, header only.
+add_executable(fh1_dxbc_form_test fh1_dxbc_form_test.cpp)
+add_test(NAME fh1.dxbc_form COMMAND fh1_dxbc_form_test)
 
 # FH1 (1200, #995): which occlusion query events end a query in a tiled frame, header only.
 add_executable(occlusion_query_ends_test occlusion_query_ends_test.cpp)
@@ -235,6 +242,33 @@ target_compile_options(resolve_into_textures_test PRIVATE
 set_target_properties(resolve_into_textures_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
 add_test(NAME gpu.resolve_into_textures COMMAND resolve_into_textures_test)
+
+# 1820: a texture destroyed while another thread's write fires its watch, and a watch cancelled
+# twice, on the real TextureCache and SharedMemory (no GPU). Its own process: Memory maps 4.5GB.
+add_executable(texture_watch_lock_test texture_watch_lock_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/pack_format.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/util.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/info_formats.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/shared_memory.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/register_file.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/registers.cpp
+    ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp)
+target_include_directories(texture_watch_lock_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    $<TARGET_PROPERTY:rexgpu-xenos,INCLUDE_DIRECTORIES>)
+target_compile_definitions(texture_watch_lock_test PRIVATE
+    $<TARGET_PROPERTY:rexgpu-xenos,COMPILE_DEFINITIONS>)
+target_link_libraries(texture_watch_lock_test PRIVATE rexruntime xxHash::xxhash Threads::Threads)
+target_compile_options(texture_watch_lock_test PRIVATE
+    -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
+    -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS)
+set_target_properties(texture_watch_lock_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+add_test(NAME gpu.texture_watch_lock COMMAND texture_watch_lock_test)
+# Without the lock and the guard the free list becomes a loop and the test never ends:
+# fail fast instead of holding the job.
+set_tests_properties(gpu.texture_watch_lock PROPERTIES TIMEOUT 60)
 
 # PPC instruction tests (requires PPC toolchain)
 add_subdirectory(ppc)

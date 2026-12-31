@@ -234,15 +234,20 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
       return X_STATUS_FILE_IS_A_DIRECTORY;
     }
 
-    // If the cached entry does not exist on host anymore, invalidate it.
+    // If the cached entry does not exist on host anymore, invalidate it. Delete() would take a file
+    // that is there after all with it, so both checks have to miss it.
     if (parent_entry) {
       const auto* host_path_entry = dynamic_cast<const HostPathEntry*>(parent_entry);
       if (host_path_entry) {
         const auto file_path = host_path_entry->host_path() / rex::to_path(entry->name());
         std::error_code ec;  // a failed check keeps the entry rather than throwing
-        if (!std::filesystem::exists(file_path, ec) && !ec) {
-          entry->Delete();
-          entry = nullptr;
+        if (!std::filesystem::exists(HostApiPath(file_path), ec) && !ec) {
+          FileInfo file_info;
+          if (!GetInfo(file_path, &file_info)) {
+            HostPathEntry::LogOpenFailure(file_path, LastHostError());
+            entry->Delete();
+            entry = nullptr;
+          }
         }
       }
     }

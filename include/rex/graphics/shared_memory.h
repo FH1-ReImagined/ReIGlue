@@ -114,8 +114,16 @@ class SharedMemory {
   WatchHandle WatchMemoryRange(uint32_t start, uint32_t length, WatchCallback callback,
                                void* callback_context, void* callback_data,
                                uint64_t callback_argument);
-  // Unregisters previously registered watched memory range.
+  // Unregisters previously registered watched memory range. A watch that fires cancels itself, on
+  // any thread that writes guest memory: hold the global critical region from reading the stored
+  // handle to this call, and have the callback clear it.
   void UnwatchMemoryRange(WatchHandle handle);
+  // ReIGlue 1820: how many times a watch was cancelled whose range was already free (a stale
+  // handle; the cancel is skipped and the first one logged). 0 unless there is a bug.
+  uint32_t stale_unwatch_count() {
+    auto global_lock = global_critical_region_.Acquire();
+    return stale_unwatch_count_;
+  }
 
   // Checks if the range has been updated, uploads new data if needed and
   // ensures the host GPU memory backing the range are resident. Returns true if
@@ -253,17 +261,17 @@ class SharedMemory {
   // Watched range placed by other GPU subsystems.
   struct WatchRange {
     union {
-      struct {
-        WatchCallback callback;
-        void* callback_context;
-        void* callback_data;
-        uint64_t callback_argument;
-        WatchNode* node_first;
-        uint32_t page_first;
-        uint32_t page_last;
-      };
+      WatchCallback callback;
       WatchRange* next_free;
     };
+    void* callback_context;
+    void* callback_data;
+    uint64_t callback_argument;
+    // Null while the range is on the free list (ReIGlue 1820): a watched range has at least one
+    // node. Not in the union, so that it can be tested.
+    WatchNode* node_first;
+    uint32_t page_first;
+    uint32_t page_last;
   };
   // Node for faster checking of watches when pages have been written to - all
   // 512 MB are split into smaller equally sized buckets, and then ranges are
@@ -303,11 +311,12 @@ class SharedMemory {
   uint32_t watch_node_current_pool_allocated_ = 0;
   WatchRange* watch_range_first_free_ = nullptr;
   WatchNode* watch_node_first_free_ = nullptr;
+  uint32_t stale_unwatch_count_ = 0;
   // Triggers the watches (global and per-range), removing triggered range
   // watches.
   void FireWatches(uint32_t page_first, uint32_t page_last, bool invalidated_by_gpu);
   // Unlinks and frees the range and its nodes. Call this in the global critical
-  // region.
+  // region. A range that is already free is left alone and reported.
   void UnlinkWatchRange(WatchRange* range);
 };
 
