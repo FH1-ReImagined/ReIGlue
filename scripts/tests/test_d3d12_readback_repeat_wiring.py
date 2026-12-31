@@ -104,6 +104,11 @@ def test_mode_worked_out_once_before_the_readback():
     wait_range = at(flat, "IsReadbackWaitRange(written_address,written_length)")
     decide = at(flat, "fh1_readback_repeat::Decide(rb.repeat,some_mode,")
     assert mode < wait_range < decide
+    # The setting reaches the decision as it was read: its value is the third argument.
+    setting = at(flat, "constboolskip_repeats=REXCVAR_GET(d3d12_readback_skip_repeats);")
+    assert setting < decide
+    assert at(flat, "fh1_readback_repeat::Decide(rb.repeat,some_mode,skip_repeats);") == decide
+    assert flat.count("skip_repeats") == 3  # the name read, the variable, the argument
     # Nothing of the readback before the decision: no buffer, no barrier, no copy, no dispatch.
     before = flat[:decide]
     for recorded in (

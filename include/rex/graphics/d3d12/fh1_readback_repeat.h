@@ -5,11 +5,12 @@
 //
 // "some" copies a resolve into guest memory only on a cache miss: the first resolve of a key
 // (address, length, source and format) and the first one after the key was evicted (60 frames
-// unused). A miss waits for the GPU and reads the copy it has just recorded, never the other
-// slot's. So once a key's resolve is in guest memory, the GPU copies of its later resolves are
-// never read; Direct3D 12 still recorded one for every resolve of every frame (about 88 a frame
-// in FH1's benchmark: 6.8 ms of a 22 ms GPU frame on a GTX 1650 Ti, 12 ms on an Intel UHD), and
-// kept a second buffer per key for them. Vulkan returns before that work (0065).
+// unused, or any key while more than kMaxReadbackBuffers, 256, are held). A miss waits for the GPU
+// and reads the copy it has just recorded, never the other slot's. So once a key's resolve is in
+// guest memory, the GPU copies of its later resolves are never read; Direct3D 12 still recorded one
+// for every resolve of every frame (about 88 a frame in FH1's benchmark: 6.8 ms of a 22 ms GPU
+// frame on a GTX 1650 Ti, 12 ms on an Intel UHD), and kept a second buffer per key for them. Vulkan
+// returns before that work (0065).
 //
 // A skipped resolve leaves the key's other slot holding an older copy. "some" never reads it;
 // "fast" would (it reads the other slot, a frame late), so if the mode changes while a key has
@@ -17,12 +18,12 @@
 // (kCopyFresh), which is newer than what "fast" would have read before. "full" (and a range in
 // readback_resolve_wait_range) always waits and reads the new copy.
 //
-// THE INVARIANT (with d3d12_readback_skip_repeats on): for any order of modes, the resolves
-// copied into guest memory are the old path's; the skip leaves out only copies "some" never reads
-// (Decide, tested against a model of the old path). The model leaves out what else the skipped
-// work did: the shared memory's COPY_SOURCE barrier and the copy itself on the GPU, the second
-// buffer per key, buffer sizes, Map and creation failures, the scaled path's early returns and
-// failed waits.
+// THE INVARIANT (with d3d12_readback_skip_repeats on): for any order of modes, the resolves copied
+// into guest memory are the old path's, with one exception: the newer copy of kCopyFresh above. The
+// skip leaves out only copies "some" never reads (Decide, tested against a model of the old path).
+// The model leaves out what else the skipped work did: the shared memory's COPY_SOURCE barrier and
+// the copy itself on the GPU, the second buffer per key, buffer sizes, Map and creation failures,
+// the scaled path's early returns and failed waits.
 //
 // FH1 #1300 is not caused by this: at 5 to 6 fps in photo mode on an Intel UHD a saved photo can
 // show the "TAKING PHOTO" box, with the switch off (3 of 18 photos) and on (2 of 18). The game drew
