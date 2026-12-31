@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -28,6 +29,7 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
+#include <rex/logging/rate_limit.h>
 #include <rex/perf/counter.h>
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
@@ -753,11 +755,13 @@ void D3D12TextureCache::RequestTextures(uint32_t used_texture_mask) {
       }
       D3D12Texture* texture = static_cast<D3D12Texture*>(binding->texture);
       if (texture) {
+        texture->Reload3DAs2DIfDue();
         texture->GetOrCreate3DAs2DResource(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       }
       D3D12Texture* texture_signed = static_cast<D3D12Texture*>(binding->texture_signed);
       if (texture_signed) {
+        texture_signed->Reload3DAs2DIfDue();
         texture_signed->GetOrCreate3DAs2DResource(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       }
@@ -2086,8 +2090,14 @@ ID3D12Resource* D3D12TextureCache::D3D12Texture::GetOrCreate3DAs2DResource(
       new D3D12Texture(d3d12_cache, key_2d, resource_2d.Get(), initial_state, false));
   texture_3d_as_2d_->SetForceLoad3DTiling(true);
 
-  if (!d3d12_cache.LoadTextureData(*texture_3d_as_2d_)) {
-    REXGPU_ERROR("D3D12TextureCache: Failed to load 3D-as-2D wrapper data");
+  // ReIGlue 1840: false only if no recorded command names the resource. A load that failed after
+  // its copy was recorded keeps the wrapper: its destructor releases the resource at once, and the
+  // deferred command list holds a plain pointer to it.
+  if (!d3d12_cache.LoadWrapperData(*texture_3d_as_2d_)) {
+    static rex::log::RateLimiter failure_log(3, std::chrono::seconds(5));
+    if (const auto line = failure_log.Admit(); line.log) {
+      REXGPU_ERROR("D3D12TextureCache: Failed to load 3D-as-2D wrapper data{}", line.Suffix());
+    }
     texture_3d_as_2d_.reset();
     return nullptr;
   }
@@ -2095,6 +2105,14 @@ ID3D12Resource* D3D12TextureCache::D3D12Texture::GetOrCreate3DAs2DResource(
   d3d12_cache.command_processor_.PushTransitionBarrier(
       texture_3d_as_2d_->resource(), texture_3d_as_2d_->SetResourceState(end_state), end_state);
   return texture_3d_as_2d_->resource();
+}
+
+void D3D12TextureCache::D3D12Texture::Reload3DAs2DIfDue() {
+  auto& d3d12_cache = static_cast<D3D12TextureCache&>(texture_cache());
+  if (texture_3d_as_2d_ && d3d12_cache.WrapperReloadDue(*texture_3d_as_2d_)) {
+    // Commands name the resource already, so whatever comes of it, the wrapper stays.
+    d3d12_cache.LoadWrapperData(*texture_3d_as_2d_);
+  }
 }
 
 uint32_t D3D12TextureCache::FindOrCreateTextureDescriptor(D3D12Texture& texture,

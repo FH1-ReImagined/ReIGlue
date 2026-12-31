@@ -234,6 +234,9 @@ class VulkanTextureCache final : public TextureCache {
 
     VkImageView GetView(bool is_signed, uint32_t host_swizzle, bool is_array = true);
     VkImageView GetOrCreate3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
+    // ReIGlue 1840: loads the wrapper again if its last load failed after its copy was recorded.
+    // In the texture request phase only.
+    void Reload3DAs2DIfDue();
 
    private:
     union ViewKey {
@@ -282,6 +285,9 @@ class VulkanTextureCache final : public TextureCache {
           return VK_COMPONENT_SWIZZLE_IDENTITY;
       }
     }
+
+    // Makes the loaded wrapper readable by the guest shaders.
+    void Transition3DAs2DToSampled();
 
     VkImageView storage_view_ = VK_NULL_HANDLE;
     VkImage image_;

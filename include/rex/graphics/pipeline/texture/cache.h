@@ -273,6 +273,15 @@ class TextureCache {
     bool force_load_3d_tiling() const { return force_load_3d_tiling_; }
     void SetForceLoad3DTiling(bool force) { force_load_3d_tiling_ = force; }
 
+    // ReIGlue 1840: whether a load of this texture has recorded its copy, so that commands name
+    // the host image (it must then not be destroyed before they are done). Never cleared.
+    bool load_recorded() const { return load_recorded_; }
+    void SetLoadRecorded() { load_recorded_ = true; }
+    // ReIGlue 1840: a 3D-as-2D wrapper whose last load failed and that is to be loaded again when
+    // it is next requested (LoadWrapperData).
+    bool wrapper_reload_pending() const { return wrapper_reload_pending_; }
+    void SetWrapperReloadPending(bool pending) { wrapper_reload_pending_ = pending; }
+
     uint64_t GetHostMemoryUsage() const { return host_memory_usage_; }
 
     uint64_t last_usage_submission_index() const { return last_usage_submission_index_; }
@@ -344,6 +353,8 @@ class TextureCache {
     Texture* used_next_;
     bool in_usage_list_;
     bool force_load_3d_tiling_ = false;
+    bool load_recorded_ = false;
+    bool wrapper_reload_pending_ = false;
 
     // These are to be accessed within the global critical region to synchronize
     // with shared memory.
@@ -614,6 +625,18 @@ class TextureCache {
     return load_shader_info_[load_shader_index];
   }
   bool LoadTextureData(Texture& texture);
+  // ReIGlue 1840: LoadTextureData for a 3D-as-2D wrapper (src/graphics/fh1_wrapper_load.h). False
+  // only if the load failed and no recorded command names the wrapper's image: the caller destroys
+  // it. True if it is loaded, and also if the load failed after its copy was recorded: the wrapper
+  // stays in use and WrapperReloadDue asks for another load. True too when nothing was loaded: in
+  // VR true stereo's right eye pass PrepareTextureLoad may skip the load, LoadTextureData returns
+  // true with nothing recorded, and the wrapper is used unloaded, as before 1840 (FH1 #1303).
+  bool LoadWrapperData(Texture& wrapper);
+  // Whether a wrapper must be loaded again, in the texture request phase. Not in VR true stereo's
+  // right eye pass (patch 0396), which loads nothing again.
+  bool WrapperReloadDue(const Texture& wrapper) {
+    return wrapper.wrapper_reload_pending() && !shared_memory().fh1_keep_uploaded();
+  }
   // Writes the texture data (for base, mips or both - but not neither) from the
   // shared memory or the scaled resolve memory. The shared memory management is
   // done outside this function, the implementation just needs to load the data
