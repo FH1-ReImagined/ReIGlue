@@ -14,6 +14,8 @@
 #include <functional>
 #include <utility>
 
+#include "fh1_shadow_lease.h"
+
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
@@ -1000,6 +1002,11 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
     // Request the index buffer memory.
     // TODO(Triang3l): Shared memory request cache.
     last_guest_index_range_ = {guest_index_base, guest_index_buffer_needed_bytes};
+    // FH1 (1580): the shadow lease's tripwire counts an index fetch from a leased range (Vulkan
+    // only; null otherwise: one test per index buffer fetched from guest memory).
+    if (fh1_shadow_lease::State* const lease = fh1_shadow_lease::active) [[unlikely]] {
+      lease->SharedRead(guest_index_base, guest_index_buffer_needed_bytes);
+    }
     if (!shared_memory_.RequestRange(guest_index_base, guest_index_buffer_needed_bytes)) {
       REXGPU_ERROR(
           "PrimitiveProcessor: Failed to request index buffer 0x{:08X}, 0x{:X} "

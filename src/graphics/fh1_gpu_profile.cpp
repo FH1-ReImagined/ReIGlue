@@ -57,7 +57,7 @@ constexpr uint64_t UnlabelledKey(uint32_t tag) {
 
 const char* const kFixedNames[Fh1GpuProfileCore::kFixedCount] = {
     "other", "upload", "texture load", "rt transfer", "resolve copy", "resolve dump",
-    "resolve direct", "resolve clear", "readback", "swap", "fh1 effects",
+    "resolve direct", "resolve clear", "readback", "swap", "fh1 effects", "lease",
 #if REX_PLATFORM_MAC
     "query overflow", "resolve mirror 2x32", "resolve mirror other",
 #endif

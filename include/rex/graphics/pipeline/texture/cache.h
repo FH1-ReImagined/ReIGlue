@@ -276,6 +276,8 @@ class TextureCache {
     uint64_t GetHostMemoryUsage() const { return host_memory_usage_; }
 
     uint64_t last_usage_submission_index() const { return last_usage_submission_index_; }
+    // FH1 (1580): the next (more recently used) texture in the usage list, for the eviction walk.
+    Texture* fh1_used_next() const { return used_next_; }
     uint64_t last_usage_time() const { return last_usage_time_; }
     static constexpr uint32_t kOutdatedBitBase = UINT32_C(1) << 0;
     static constexpr uint32_t kOutdatedBitMips = UINT32_C(1) << 1;
@@ -366,6 +368,28 @@ class TextureCache {
   static bool GetResolveRowBand(const TextureKey& key,
                                 const texture_util::TextureGuestLayout& layout, uint32_t first,
                                 uint32_t end, uint32_t& row_first_out, uint32_t& row_count_out);
+
+  // FH1 (1580, the shadow lease, src/graphics/fh1_shadow_lease.h): the textures that were up to
+  // date and whose base level a resolve's MarkRangeAsResolved made out of date, as 1280 captures
+  // them, for the lease to write (not with 1280 on, which uses the same capture). Begin before the
+  // MarkRangeAsResolved, End after it, on the GPU thread.
+  void Fh1BeginLeaseCapture();
+  void Fh1EndLeaseCapture(std::vector<Texture*>& captured_out);
+  // A captured texture made up to date and watched again (false: its memory was written by the
+  // CPU meanwhile; it stays out of date).
+  bool Fh1MakeUpToDate(Texture& texture) {
+    return texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+  }
+  // Whether texture packs are on or not looked up yet (a replaced texture is not its memory).
+  bool Fh1TexturePacksMayReplace() const { return packs_state_ != 0; }
+  // FH1 (1580, test only, FORZA_TEST_SHADOW_LEASE_EVICT, _EVICT_IDLE and _EVICT_ON): the first
+  // CompletedSubmissionUpdated once `after_submission` is complete (the frame that asked: its
+  // textures can go) evicts as under the hard memory limit (every texture the GPU is done with),
+  // and logs what it evicted.
+  void Fh1EvictionPassForTest(uint64_t after_submission) {
+    fh1_evict_pass_ = true;
+    fh1_evict_after_ = after_submission;
+  }
 
  protected:
   // Rules of data access in load shaders:
@@ -755,6 +779,9 @@ class TextureCache {
     uint32_t row_count;
   };
   std::vector<ResolveTarget> resolve_targets_;
+  // FH1 (1580, test only): Fh1EvictForTest's request.
+  bool fh1_evict_pass_ = false;
+  uint64_t fh1_evict_after_ = 0;
   // Counts for the log.
   uint64_t resolve_into_current_count_ = 0;
   uint64_t resolve_into_current_rows_ = 0;

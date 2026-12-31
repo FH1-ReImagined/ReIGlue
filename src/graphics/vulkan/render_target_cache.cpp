@@ -11,6 +11,7 @@
 
 #include "../fh1_frame_cost.h"
 #include "../fh1_shadow_ceiling.h"
+#include "../fh1_shadow_lease.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -1465,6 +1466,15 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                                fh1_fractional_readback_);
   }
 
+  // FH1 (1580): the shadow lease (fh1_shadow_lease.h). Null unless vulkan_shadow_lease is on.
+  const bool fh1_lease = fh1_shadow_lease::active != nullptr;
+  if (fh1_lease) [[unlikely]] {
+    if (Fh1ShadowLeaseBefore(resolve_info, fh1_tile_moved, draw_resolution_scaled, shared_memory,
+                             texture_cache, written_address_out, written_length_out)) {
+      return true;
+    }
+  }
+
   // Copying.
   bool copied = false;
   if (copy_info.copy_dest_extent_length) {
@@ -1608,6 +1618,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
             texture_cache.BeginResolveIntoTextures(copy_info.copy_dest_extent_start,
                                                    copy_info.copy_dest_extent_length);
           }
+          if (fh1_lease) [[unlikely]] {
+            Fh1ShadowLeaseCaptureBegin(texture_cache);
+          }
           // Invalidate textures and mark the range as scaled if needed.
           texture_cache.MarkRangeAsResolved(copy_info.copy_dest_extent_start,
                                             copy_info.copy_dest_extent_length);
@@ -1616,6 +1629,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           copied = true;
           if (into_textures) {
             texture_cache.EndResolveIntoTextures();
+          }
+          if (fh1_lease) [[unlikely]] {
+            Fh1ShadowLeaseAfter(texture_cache, copy_info);
           }
         }
       }
