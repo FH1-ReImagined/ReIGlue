@@ -1,25 +1,24 @@
 // FH1 (1600, test only): FORZA_TEST_DXBC_SWITCH, the DXBC translator's control-flow form chosen per
 // guest shader (Forza Horizon 1: ReImagined #1235). Never for play.
 //
-// The DXBC translator wraps every translated guest shader in a loop, and with `dxbc_switch` (on by
-// default except on Intel) picks the label to run with a `switch` on the program counter; without
-// it, with a chain of `if`s. The green cockpit of #1235 (Direct3D 12 on a GeForce) went away with
-// `--dxbc_switch=false`, which changes the form of every shader at once. This switch names the
-// shaders, so a test can tell which one it is:
+// The DXBC translator wraps every translated guest shader in a loop, and picks the label to run
+// with a `switch` on the program counter or with a chain of `if`s. fh1_dxbc_form.h (1830) decides
+// which: if-chains on Intel and NVIDIA, else as `dxbc_switch` says. The translator's other `switch`
+// blocks are the same in both forms. This switch names the shaders
+// that get another form, so a test can tell which one is at fault:
 // - `off:<hash>[,<hash>...]`: those guest shaders (ucode hashes, hex) are translated with
-// if-chains,
-//   all others as `dxbc_switch` says;
-// - `on:<hash>[,<hash>...]`: those are translated with `switch` (for a run with
-//   `--dxbc_switch=false`), all others as the setting says.
-// Intel stays without `switch` either way (the translator's own rule). Anything else (and an empty
-// value) leaves it off, with a warning for a value that is not empty. Off (unset, the default),
-// `active` stays null: one test of it each time the translator asks for the form, nothing else,
-// no line.
+//   if-chains, all others as without the switch;
+// - `on:<hash>[,<hash>...]`: those are translated with `switch`, also on an NVIDIA card, all others
+//   as without the switch;
+// - `off:all` and `on:all` (1830): every guest shader, for a control run on the same build.
+// Intel keeps if-chains either way. Anything else (and an empty value) leaves it off, with a
+// warning for a value that is not empty. Off (unset, the default), `active` stays null: one test of
+// it each time the translator asks for the form, nothing else.
 //
 // The translations are not stored: the shader storage keeps the guest microcode and the pipeline
 // storage the pipeline descriptions, and both are translated again at every start with the forms
-// this switch gives; the driver's own cache is keyed by the bytecode, which differs between the
-// forms. So no translation or pipeline of another run is reused.
+// this switch gives, so no translation or pipeline of another run is reused. The driver has its own
+// cache; that it tells the two forms apart is inferred from their different bytecode.
 //
 // Read once when the Direct3D 12 command processor starts, before any guest shader is translated;
 // the state is never changed after that (the translation threads only read it). The parts without
@@ -38,23 +37,25 @@ constexpr size_t kMaxHashes = 64;
 
 enum class Parsed : uint8_t {
   kUnset,  // no variable, or an empty value: off, no line
-  kSet,    // off:<list> or on:<list>
+  kSet,    // off:<list>, on:<list>, off:all or on:all
   kJunk,   // anything else: off, with a warning
 };
 
 struct Choice {
-  bool force_on = false;         // on:<list> (switch for the listed shaders), else off:<list>
+  bool force_on = false;         // on: (switch for the shaders it covers), else off:
+  bool all = false;              // on:all or off:all: every guest shader, no hashes
   std::vector<uint64_t> hashes;  // guest ucode hashes
 
+  // Whether it picks the form of this shader.
   bool Lists(uint64_t hash) const {
+    if (all)
+      return true;
     for (uint64_t h : hashes) {
       if (h == hash)
         return true;
     }
     return false;
   }
-  // The form for a shader: the listed ones get the forced form, the others the setting's.
-  bool Decide(bool setting_on, uint64_t hash) const { return Lists(hash) ? force_on : setting_on; }
 };
 
 // One hash: 1-16 hex digits, an optional 0x, not 0.
@@ -100,6 +101,11 @@ inline Parsed Parse(const char* value, Choice* out) {
   } else {
     return Parsed::kJunk;
   }
+  if (text.compare(start, std::string::npos, "all") == 0) {
+    choice.all = true;
+    *out = std::move(choice);
+    return Parsed::kSet;
+  }
   while (true) {
     const size_t comma = text.find(',', start);
     const std::string item =
@@ -131,14 +137,10 @@ inline std::string HashList(const Choice& choice) {
   return text;
 }
 
-// The warning when it starts.
-inline std::string StartLine(const Choice& choice, bool setting_on) {
+// The variable as it was understood, for the start line (fh1_dxbc_form.h).
+inline std::string ValueText(const Choice& choice) {
   return std::string("FORZA_TEST_DXBC_SWITCH=") + (choice.force_on ? "on:" : "off:") +
-         HashList(choice) +
-         ": TEST SWITCH ON, never for play: these guest shaders are translated to DXBC " +
-         (choice.force_on ? "with switch statements" : "with if-chains") +
-         ", all others as dxbc_switch says (" + (setting_on ? "on" : "off") +
-         "); a line for each translation of a listed shader";
+         (choice.all ? "all" : HashList(choice));
 }
 
 // The line for each translation of a listed shader.

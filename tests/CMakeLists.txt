@@ -61,9 +61,14 @@ add_executable(fh1_test_a2m_test fh1_test_a2m_test.cpp)
 target_include_directories(fh1_test_a2m_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME fh1.test_a2m COMMAND fh1_test_a2m_test)
 
-# FH1 (1600, #1235): FORZA_TEST_DXBC_SWITCH's values, hashes, forms and lines, header only.
+# FH1 (1600, #1235): FORZA_TEST_DXBC_SWITCH's values, hashes and lines, header only.
 add_executable(fh1_test_dxbc_switch_test fh1_test_dxbc_switch_test.cpp)
 add_test(NAME fh1.test_dxbc_switch COMMAND fh1_test_dxbc_switch_test)
+
+# FH1 (1830, #1235, #1256): the DXBC control-flow form by card, setting and test aid, and its start
+# line, header only.
+add_executable(fh1_dxbc_form_test fh1_dxbc_form_test.cpp)
+add_test(NAME fh1.dxbc_form COMMAND fh1_dxbc_form_test)
 
 # FH1 (1200, #995): which occlusion query events end a query in a tiled frame, header only.
 add_executable(occlusion_query_ends_test occlusion_query_ends_test.cpp)

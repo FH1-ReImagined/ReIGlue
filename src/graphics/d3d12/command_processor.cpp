@@ -12,6 +12,7 @@
 #include "../vulkan/fh1_submission_watch.h"
 #include "../fh1_wine.h"
 #include "fh1_readback_lifetime.h"
+#include "../fh1_dxbc_form.h"
 #include "../fh1_frame_cost.h"
 #include "../fh1_frame_cost_csv.h"
 #include "../fh1_test_a2m.h"
@@ -30,7 +31,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/util/fh1_hud.h>
 REXCVAR_DECLARE(bool, forza_present_16_9);
-REXCVAR_DECLARE(bool, dxbc_switch);  // dxbc_translator.cpp (1600's start line)
+REXCVAR_DECLARE(bool, dxbc_switch);  // dxbc_translator.cpp (1830's start line)
 REXCVAR_DECLARE(double, forza_ultrawide_hud_edge_shift);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_x);
 REXCVAR_DECLARE(double, forza_ultrawide_hud_y);
@@ -1084,8 +1085,9 @@ bool D3D12CommandProcessor::SetupContext() {
     std::fflush(nullptr);
     std::_Exit(kShaderPrebuildRefusedExitCode);
   }
-  // 1600 (test only): FORZA_TEST_DXBC_SWITCH=off|on:<hash>[,<hash>...] (fh1_test_dxbc_switch.h),
-  // read once, before any guest shader is translated.
+  // 1600 (test only): FORZA_TEST_DXBC_SWITCH=off|on:<hash>[,<hash>...] or off|on:all
+  // (fh1_test_dxbc_switch.h), read once, before any guest shader is translated. Then, always, one
+  // line with the form in use and why (1830, fh1_dxbc_form.h).
   {
     const char* dxbc_switch_value = std::getenv("FORZA_TEST_DXBC_SWITCH");
     fh1_test_dxbc_switch::Choice dxbc_switch_choice;
@@ -1094,18 +1096,24 @@ bool D3D12CommandProcessor::SetupContext() {
         if (!fh1_test_dxbc_switch::active) {
           fh1_test_dxbc_switch::storage = std::move(dxbc_switch_choice);
           fh1_test_dxbc_switch::active = &fh1_test_dxbc_switch::storage;
-          REXGPU_WARN("{}", fh1_test_dxbc_switch::StartLine(fh1_test_dxbc_switch::storage,
-                                                            REXCVAR_GET(dxbc_switch)));
         }
         break;
       case fh1_test_dxbc_switch::Parsed::kJunk:
         REXGPU_WARN(
-            "FORZA_TEST_DXBC_SWITCH={}: only off:<hash>[,<hash>...] or on:<hash>[,<hash>...] "
-            "(guest shader hashes, hex) turn it on; it stays off",
+            "FORZA_TEST_DXBC_SWITCH={}: only off:<hash>[,<hash>...], on:<hash>[,<hash>...] (guest "
+            "shader hashes, hex), off:all or on:all turn it on; it stays off",
             dxbc_switch_value);
         break;
       default:
         break;
+    }
+    const std::string form_line =
+        fh1_dxbc_form::StartLine(uint32_t(GetD3D12Provider().GetAdapterVendorID()),
+                                 REXCVAR_GET(dxbc_switch), fh1_test_dxbc_switch::active);
+    if (fh1_test_dxbc_switch::active) {
+      REXGPU_WARN("{}", form_line);
+    } else {
+      REXGPU_INFO("{}", form_line);
     }
   }
   if (!CommandProcessor::SetupContext()) {
