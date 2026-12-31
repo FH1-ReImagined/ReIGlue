@@ -1378,8 +1378,18 @@ bool D3D12TextureCache::MakeScaledResolveRangeCurrent(uint32_t start_unscaled,
 void D3D12TextureCache::TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATES new_state) {
   assert_true(IsDrawResolutionScaled());
   ScaledResolveVirtualBuffer& buffer = GetCurrentScaledResolveBuffer();
+  // FH1 (1540): a UAV use of a buffer already in the UAV state (a resolve after a resolve, with no
+  // texture load or readback copy between them to transition it) gets no transition barrier, so
+  // the earlier resolve's writes (MarkCurrentScaledResolveRangeUAVWritesCommitNeeded) are ordered
+  // with a UAV barrier, as the shared memory does in CommitUAVWritesAndTransitionBuffer. Any other
+  // state change is a transition from the UAV state, which orders them itself.
+  const bool uav_barrier =
+      new_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && buffer.uav_barrier_pending();
   command_processor_.PushTransitionBarrier(buffer.resource(), buffer.SetResourceState(new_state),
                                            new_state);
+  if (uav_barrier) {
+    command_processor_.PushUAVBarrier(buffer.resource());
+  }
 }
 
 void D3D12TextureCache::CreateCurrentScaledResolveRangeUintPow2SRV(

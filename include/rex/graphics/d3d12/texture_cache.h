@@ -345,6 +345,9 @@ class D3D12TextureCache final : public TextureCache {
     }
     // After an aliasing barrier (which is even stronger than an UAV barrier).
     void ClearUAVBarrierPending() { uav_barrier_pending_ = false; }
+    // FH1 (1540): writes through a UAV that no barrier has ordered yet (read by
+    // TransitionCurrentScaledResolveRange before a UAV use that needs no transition).
+    bool uav_barrier_pending() const { return uav_barrier_pending_; }
 
    private:
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
